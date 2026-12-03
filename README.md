@@ -270,9 +270,9 @@ Whatever the kernel and the file system did. The states are the device after eve
 **Current Version:** `0.1.0`. The API may change before `1.0.0`.
 
 **What has been run, and where** (as of this version):
-- **In-process backend, failpoints, `outage::fs`**: the test suite passes on Windows x86_64 and on Linux x86_64, each with Rust 1.100 and with 1.85.
-- **macOS**: the crate builds and lints clean for `aarch64-apple-darwin`. Under Miri, interpreting that target from another host, the in-process tests pass (67 tests); the 9 tests that need real files do not run that way. No test has run natively on macOS yet.
-- **Kernel backend**: the log reader and the replay are tested on logs built in memory, and the subset generator is tested to return what the harness it was extracted from returns. The backend itself has not yet run on a real kernel: the device set-up (loop devices, `dmsetup`, `mkfs`, mounts) is written and untested.
+- **In-process backend, failpoints, `outage::fs`**: CI runs the test suite on Linux, macOS and Windows, each with stable Rust (1.100 when this was written) and with 1.85, and runs the in-process tests under Miri on Linux.
+- **Kernel backend**: CI runs it end to end on ext4 and on XFS, on GitHub's Ubuntu runner (kernel 7.0, the stock `dm-log-writes` module). In the first run a careful log passed every state checked (121 on ext4, 64 on XFS), and a log that never syncs its file was caught at its first acknowledgement on both. It has not run on any other file system, or on real hardware.
+- **Strict rule against a real file system**: on that runner a log that never syncs its directory passed every state checked, on ext4 and on XFS. The in-process strict rule fails it. That is the gap between what POSIX promises and what those two file systems did, and the reason there are two backends.
 - **Planted bugs**: stores with a missing fsync, a missing directory sync, a rename before the data sync, an in-place page update that can tear, and an ignored sync error are each caught; the careful version of each store passes every state of the model (`tests/planted_bugs.rs`).
 
 **Not in this version**:
