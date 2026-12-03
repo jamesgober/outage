@@ -1,0 +1,409 @@
+<h1 align="center">
+    <img width="99" alt="Rust logo" src="https://raw.githubusercontent.com/jamesgober/rust-collection/72baabd71f00e14aa9184efcb16fa3deddda3a0a/assets/rust-logo.svg">
+    <br>
+    <b>outage</b>
+    <br>
+    <sub><sup>API REFERENCE</sup></sub>
+</h1>
+<div align="center">
+    <sup>
+        <a href="../README.md" title="Project Home"><b>HOME</b></a>
+        <span>&nbsp;│&nbsp;</span>
+        <a href="./README.md" title="Documentation"><b>DOCS</b></a>
+        <span>&nbsp;│&nbsp;</span>
+        <span>API</span>
+    </sup>
+</div>
+
+<br>
+
+Version 0.1.0. Pre-1.0: the API may change in a minor version.
+
+## Table of Contents
+
+- [Running a crash test](#running-a-crash-test)
+  - [`check`](#check)
+  - [`Outage`](#outage)
+  - [`Acks`](#acks)
+  - [`Budget`](#budget)
+  - [`Model` and `Names`](#model-and-names)
+- [Results](#results)
+  - [`Report`](#report)
+  - [`Error`](#error)
+  - [`Failure`](#failure)
+  - [`Replay`](#replay)
+  - [`Image`](#image)
+- [`outage::fs`](#outagefs)
+  - [`File`](#file)
+  - [`OpenOptions`](#openoptions)
+  - [`Metadata`, `FileType`, `ReadDir`, `DirEntry`](#metadata-filetype-readdir-direntry)
+  - [Functions](#functions)
+  - [What differs from `std::fs`](#what-differs-from-stdfs)
+- [`outage::failpoint`](#outagefailpoint)
+  - [`hit` and `failpoint!`](#hit-and-failpoint)
+  - [`scope` and `global_scope`](#scope-and-global_scope)
+  - [`When` and `Action`](#when-and-action)
+  - [Points the simulated disk reaches](#points-the-simulated-disk-reaches)
+- [`outage::kernel`](#outagekernel)
+  - [`Kernel` and `FileSystem`](#kernel-and-filesystem)
+  - [`Log` and `Entry`](#log-and-entry)
+  - [`Replayer`](#replayer)
+  - [`subsets`](#subsets)
+- [`VERSION`](#version)
+
+---
+
+## Running a crash test
+
+### `check`
+
+```rust
+pub fn check<A, W, C, EW, EC>(workload: W, check: C) -> Result<Report, Error>
+where
+    W: FnOnce(&Path, &mut Acks<A>) -> Result<(), EW>,
+    C: Fn(&Path, &[A]) -> Result<(), EC>,
+    EW: Display,
+    EC: Display,
+```
+
+Runs `workload` once on a fresh simulated disk, then runs `check` on crash states of what it did, with the default rules (`Model::strict()`), the default `Budget` and seed 0.
+
+- `workload` receives the directory to build the store in and the `Acks` to push to. Its error ends the run as `Error::Workload`.
+- `check` receives the same directory as a crash left it, and the acknowledgements pushed before the crash. Returning `Err`, or panicking, fails that state.
+- `A` is any type the test chooses for an acknowledgement.
+
+```rust
+use std::io::Write;
+use outage::fs;
+
+let report = outage::check(
+    |dir, acks| {
+        let mut file = fs::File::create(dir.join("value"))?;
+        file.write_all(b"42")?;
+        file.sync_all()?;
+        fs::File::open(dir)?.sync_all()?;
+        acks.push("value is 42");
+        std::io::Result::Ok(())
+    },
+    |dir, _acked: &[&str]| match fs::read(dir.join("value")) {
+        Ok(bytes) if bytes == b"42" => Ok(()),
+        other => Err(format!("value is {other:?}")),
+    },
+)?;
+assert!(report.exhaustive);
+```
+
+**Errors**: see [`Error`](#error).
+
+### `Outage`
+
+A configured crash test. `Outage::new()` is the in-process backend with the defaults.
+
+| Method | Effect |
+|---|---|
+| `new()` | In-process backend, `Model::strict()`, `Budget::default()`, seed 0 |
+| `model(Model)` | The crash rules of the in-process backend |
+| `budget(Budget)` | How many states are checked |
+| `seed(u64)` | The seed of the random states |
+| `replay(Replay)` | Check only the one state a `Failure` named |
+| `kernel(Kernel)` | Use the Linux kernel backend |
+| `run(workload, check)` | Run; same closures and result as [`check`](#check) |
+
+```rust
+use outage::{Budget, Model, Outage};
+
+let result = Outage::new()
+    .model(Model::ordered().block(4096))
+    .budget(Budget::new(128, 50_000))
+    .seed(3)
+    .run(workload, check);
+```
+
+With `kernel`, `model` and `budget` do not apply; the kernel backend has its own settings on `Kernel`.
+
+### `Acks`
+
+What the workload has been told is durable, in order.
+
+| Method | Effect |
+|---|---|
+| `push(ack)` | Records that the store acknowledged `ack` just now. Every crash state from here on is checked against it |
+| `len()` | How many were pushed |
+| `is_empty()` | Whether none was pushed |
+
+Crash points before the first `push` are not checked. A run with no `push` at all is `Error::NoAcknowledgement`.
+
+To let the check accept an operation that was in flight at the crash, push before it as well as after it:
+
+```rust
+acks.push(Ack::Replacing { to: 7 });
+store.put(7)?;
+acks.push(Ack::Replaced { to: 7 });
+```
+
+### `Budget`
+
+| Item | Meaning |
+|---|---|
+| `Budget::default()` | 64 states per crash point, 20,000 checks per run |
+| `Budget::new(per_point, total)` | Those two limits; zero is taken as one |
+| `Budget::exhaustive()` | No limit: every state of the model at every crash point |
+| `per_point()`, `total()` | The limits |
+
+A crash point with no more than `per_point` states has all of them checked. The number of states at a crash point is the product of the choices there and grows with every unsynced block, so `exhaustive()` is for small workloads.
+
+### `Model` and `Names`
+
+| Item | Meaning |
+|---|---|
+| `Model::strict()` | 512-byte blocks, `Names::Strict`. The default |
+| `Model::ordered()` | 512-byte blocks, `Names::Ordered` |
+| `block(bytes)` | The unit that reaches the disk whole or not at all; `0` is taken as `1` |
+| `block_size()`, `names()` | The settings |
+| `Names::Strict` | A name change is durable when its directory is synced |
+| `Names::Ordered` | Name changes are durable in order at any sync |
+
+The rules themselves are in [CRASH-MODEL.md](./CRASH-MODEL.md).
+
+---
+
+## Results
+
+### `Report`
+
+What a run that found no failure covered. Fields:
+
+| Field | Meaning |
+|---|---|
+| `operations` | Recorded operations, acknowledgements included (kernel backend: log entries) |
+| `acknowledgements` | Acknowledgements pushed |
+| `crash_points` | Crash points walked |
+| `states_checked` | States the check ran on |
+| `duplicates_skipped` | States skipped because the same disk was already checked against the same acknowledgements |
+| `exhaustive` | Whether every state of the model at every crash point was checked |
+| `seed` | The seed |
+
+`Display` prints them on one line.
+
+### `Error`
+
+| Variant | Meaning | What to do |
+|---|---|---|
+| `Failed(Box<Failure>)` | A crash state fails the check | This is the finding; read the `Failure` |
+| `Workload(String)` | The workload returned an error | Fix the workload; nothing was checked |
+| `CheckFailsWithoutCrash(String)` | The check fails on the final disk with no crash | The workload and the check disagree; fix one of them |
+| `NoAcknowledgement` | Nothing was pushed | Push an acknowledgement |
+| `NoSuchState(Replay)` | `replay` named a state this run does not have | Use the seed and the workload of the run that failed |
+| `Unsupported(&str)` | The backend is not available here | Use the in-process backend |
+| `Io(io::Error)` | A step of the harness failed: a device command, a mount, an unreadable log | Read the message |
+
+`Debug` prints the same text as `Display`, so `unwrap()` in a test shows the report.
+
+### `Failure`
+
+| Method | Returns |
+|---|---|
+| `message()` | What the check returned, or its panic message |
+| `point()` | The crash point: the crash happens just after this recorded operation (from 0) |
+| `acknowledged()` | How many acknowledgements preceded the crash |
+| `lost()` | One line per loss: a write lost or torn, a length not updated, a name change not made durable |
+| `replay()` | The state as first found, for `Outage::replay`; `None` on the kernel backend |
+| `image()` | The failing disk (in-process backend) |
+| `kept_at()` | Where the failing device image was kept (kernel backend) |
+
+`Display` prints the whole report, including the recorded operations up to the crash with what became of each.
+
+### `Replay`
+
+```rust
+pub struct Replay { pub point: usize, pub state: usize }
+```
+
+One crash state of a run by number. `Outage::new().seed(s).replay(r).run(workload, check)` checks that state alone, given the same workload and the seed `s` the failure printed.
+
+### `Image`
+
+The files and directories of one crash state.
+
+| Method | Returns |
+|---|---|
+| `entries()` | Every path with its bytes (`None` for a directory), in path order, `/` separated |
+| `read(path)` | The bytes of one file, if the state has it |
+| `write_to(dir)` | Writes the state into a real directory, to inspect it with other tools |
+
+---
+
+## `outage::fs`
+
+A stand-in for the part of `std::fs` that storage code uses. A path under a simulated disk is served by it and every change is recorded; any other path goes to the real `std::fs`.
+
+### `File`
+
+| Method | As `std::fs::File` |
+|---|---|
+| `open`, `create`, `create_new`, `options` | yes |
+| `sync_all`, `sync_data` | yes; on a simulated disk a directory handle syncs that directory's names, and the two calls are the same |
+| `set_len`, `metadata`, `try_clone` | yes |
+| `Read`, `Write`, `Seek` for `File` and `&File` | yes |
+| `std::os::unix::fs::FileExt` (`read_at`, `write_at`, ...) | yes, on Unix |
+| `std::os::windows::fs::FileExt` (`seek_read`, `seek_write`) | yes, on Windows |
+| `From<std::fs::File>` | wraps a real file |
+
+### `OpenOptions`
+
+`new`, `read`, `write`, `append`, `truncate`, `create`, `create_new`, `open`, as in `std`. Platform extensions (`custom_flags`, `mode`, `share_mode`) are not provided.
+
+### `Metadata`, `FileType`, `ReadDir`, `DirEntry`
+
+This module's own types.
+
+- `Metadata`: `len()`, `is_dir()`, `is_file()`, `file_type()`.
+- `FileType`: `is_dir()`, `is_file()`.
+- `ReadDir`: an iterator of `io::Result<DirEntry>`; on a simulated disk in name order.
+- `DirEntry`: `path()`, `file_name()`, `metadata()`, `file_type()`.
+
+### Functions
+
+`read_dir`, `metadata`, `exists`, `create_dir`, `create_dir_all`, `remove_file`, `remove_dir`, `remove_dir_all`, `rename`, `read`, `read_to_string`, `write`, `copy`, each as in `std::fs`.
+
+`rename` between a simulated disk and another file system is refused with `ErrorKind::CrossesDevices`.
+
+### What differs from `std::fs`
+
+- On a simulated disk a directory can be opened with `File::open` on every host, so that it can be synced.
+- The simulated disk has POSIX name rules on every host.
+- Links, permissions, timestamps and locks are not provided.
+- `Path::exists`, `Path::is_dir` and `Path::metadata` call `std::fs` directly; use `fs::exists` and `fs::metadata`.
+- A handle from before a crash fails every later operation.
+
+---
+
+## `outage::failpoint`
+
+Named points where a test makes the code under test fail. Independent of the simulated disk.
+
+### `hit` and `failpoint!`
+
+```rust
+pub fn hit(name: &str) -> io::Result<()>
+```
+
+Reaches the point `name`. Returns `Ok(())` unless a test armed the point and its trigger matches this hit. With nothing armed anywhere in the process it is one atomic load. `outage::failpoint!("name")` is `hit("name")?`.
+
+**Errors**: the armed `Action::Error` kind, with a message naming the point. **Panics**: when armed with `Action::Panic` and the trigger matches.
+
+### `scope` and `global_scope`
+
+| Function | Points fire on | Notes |
+|---|---|---|
+| `scope()` | the calling thread only | Tests running in parallel do not see each other's points |
+| `global_scope()` | every thread | Only one exists at a time; a second call waits for the first to be dropped |
+
+`Scope::arm(name, when, action)` arms a point; `Scope::hits(name)` is how many times it was reached since. Dropping the scope disarms its points.
+
+```rust
+use outage::failpoint::{self, Action, When};
+
+let mut scope = failpoint::scope();
+scope.arm("publish.before_rename", When::Nth(2), Action::Error(std::io::ErrorKind::Other));
+// ... run the code under test ...
+assert!(scope.hits("publish.before_rename") >= 2);
+```
+
+### `When` and `Action`
+
+| `When` | Fires on |
+|---|---|
+| `Always` | every hit |
+| `Nth(n)` | hit `n` only (the first hit is 1) |
+| `From(n)` | hit `n` and every later one |
+| `First(n)` | the first `n` hits |
+
+| `Action` | Effect |
+|---|---|
+| `Error(io::ErrorKind)` | `hit` returns that error |
+| `Panic` | `hit` panics, standing for a crash of the process at that line |
+
+Triggers count hits. There is no probability, so a run repeats exactly.
+
+### Points the simulated disk reaches
+
+Before applying or recording the operation: `outage.fs.create` (a new file or directory), `outage.fs.write`, `outage.fs.set_len`, `outage.fs.sync` (a file), `outage.fs.sync_dir`, `outage.fs.rename`, `outage.fs.remove`. An operation that fails this way did not happen and is not recorded.
+
+---
+
+## `outage::kernel`
+
+The Linux backend, and a reader and replayer for `dm-log-writes` logs that build on every platform.
+
+### `Kernel` and `FileSystem`
+
+| Method | Meaning | Default |
+|---|---|---|
+| `Kernel::new(work, mount_point)` | Image files go in `work`; the file system is mounted at `mount_point` | |
+| `file_system(FileSystem)` | `Ext4` or `Xfs` | `Ext4` |
+| `size(bytes)` | The device's size | 512 MiB |
+| `log_size(bytes)` | The log's size; it must hold every byte written to the device | 2 GiB |
+| `subsets(cap)` | The most subsets per run of cached writes; `0` for prefix states only | 16 |
+| `tears(per_write)` | Cut each cached write short at up to this many sector boundaries | 0 |
+| `mount_point()` | Where the file system is mounted | |
+
+Needs root (it runs `losetup`, `dmsetup`, `mkfs`, `mount`, `umount`, `modprobe` directly as root or through `sudo -n`), the `dm-log-writes` module, and for XFS a device of at least 300 MiB.
+
+```rust
+use outage::{Outage, kernel::{FileSystem, Kernel}};
+
+let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage")
+    .file_system(FileSystem::Xfs)
+    .subsets(64);
+let result = Outage::new().kernel(kernel).run(workload, check);
+```
+
+Off Linux, `run` returns `Error::Unsupported` and runs nothing.
+
+### `Log` and `Entry`
+
+`Log::open(path)` reads every entry header of a version 1 `dm-log-writes` log. `entries()` gives them in order; `sector_size()` the log's sector size; `apply(image, entry)` writes one entry to a device image (a discard as zeroes).
+
+`Entry`: `offset()`, `len()`, `is_empty()`, `is_flush()`, `is_fua()`, `is_discard()`, `mark()`, and `is_cached_write()` (a write that is not FUA and not a flush, discard or mark: one the device may still have had in its cache).
+
+**Errors**: `ErrorKind::InvalidData` for a file that is not such a log, or one whose entries run past its end.
+
+### `Replayer`
+
+Replays a log into crash states, with the mount step left to the caller.
+
+| Method | Meaning |
+|---|---|
+| `Replayer::new(work, size)` | Images of `size` bytes built in `work` |
+| `subsets(cap)`, `tears(per_write)`, `seed(seed)` | As on `Kernel` |
+| `run(&log, &acks, check_image)` | Calls `check_image(image_path, acked)` for each state |
+
+Acknowledgement `n` is the mark `a<n>` in the log. An image that passes is removed; the failing one is kept and named by `Failure::kept_at`.
+
+```rust
+use outage::kernel::{Log, Replayer};
+
+let log = Log::open(std::path::Path::new("log.img"))?;
+let report = Replayer::new("work", 512 << 20)
+    .subsets(64)
+    .run(&log, &acks, |image, acked| mount_and_check(image, acked))?;
+```
+
+### `subsets`
+
+```rust
+pub fn subsets(k: usize, cap: usize, seed: u64) -> Vec<Vec<usize>>
+```
+
+Which members of a run of `k` cached writes a crash before their flush could have kept, besides none and all: every proper subset when they fit `cap`, otherwise each alone, all but each one, then seeded random subsets.
+
+---
+
+## `VERSION`
+
+```rust
+pub const VERSION: &str
+```
+
+The crate's version, from `Cargo.toml`.

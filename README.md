@@ -1,0 +1,367 @@
+<h1 align="center">
+    <img width="99" alt="Rust logo" src="https://raw.githubusercontent.com/jamesgober/rust-collection/72baabd71f00e14aa9184efcb16fa3deddda3a0a/assets/rust-logo.svg">
+    <br>
+    <b>outage</b>
+    <br>
+    <sub>
+        <sup>CRASH-CONSISTENCY TEST KIT FOR STORAGE CODE</sup>
+    </sub>
+</h1>
+
+<p align="center">
+    <a href="https://crates.io/crates/outage"><img src="https://img.shields.io/crates/v/outage.svg" alt="Crates.io"></a>
+    <a href="https://crates.io/crates/outage" alt="Download"><img alt="Crates.io Downloads" src="https://img.shields.io/crates/d/outage?color=%230099ff"></a>
+    <a href="https://docs.rs/outage"><img src="https://docs.rs/outage/badge.svg" alt="Documentation"></a>
+    <a href="https://github.com/jamesgober/outage/actions"><img alt="GitHub CI" src="https://github.com/jamesgober/outage/actions/workflows/ci.yml/badge.svg"></a>
+    <a href="https://github.com/rust-lang/rfcs/blob/master/text/2495-min-rust-version.md"><img alt="MSRV" src="https://img.shields.io/badge/MSRV-1.85%2B-blue"></a>
+    <a href="#license"><img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg" alt="License"></a>
+</p>
+
+<p align="center">
+    <b>Cut the power at every point of a storage workload, and check what the store promised.</b>
+    <br>
+    <i>A test-time tool. It is never part of a release build.</i>
+</p>
+
+<br>
+
+<p>
+    A storage engine says "this is durable" and returns. Whether that is true depends on which writes it synced, in which order, and whether it synced the directory after a rename. Code that gets one of these wrong passes every ordinary test, because ordinary tests never lose power. The data is lost months later, on someone else's machine.
+</p>
+
+<p>
+    <strong>outage</strong> records what a workload does to the disk, builds the disk states a power cut could leave behind, and runs the store's own recovery on each one. It checks a single rule: everything the store acknowledged before the crash is still there and intact. When a state breaks the rule, the report names the crash point, the writes that were lost, and how to check that one state again.
+</p>
+
+<p>
+    It has two backends behind one API. The in-process backend runs on Linux, macOS and Windows with no root, no FUSE and no kernel module: the code under test does its file operations through a module shaped like <code>std::fs</code>. The kernel backend runs the unmodified code on a real ext4 or XFS file system over a <code>dm-log-writes</code> device on Linux.
+</p>
+
+---
+
+## Features
+
+### **Crash states**
+- **Lost writes** - a write that was never synced can vanish, whole.
+- **Torn writes** - a write that covers several blocks can reach the disk in part, at any block boundary.
+- **Reordering** - a later write can survive where an earlier one did not, when they are different blocks.
+- **Lost names** - a created, renamed or removed name is durable only when its directory is synced (or, under the weaker rule, at the next sync of anything).
+- **Every crash point** - between any two recorded operations, from the first acknowledgement on.
+
+### **Exploration**
+- **Bounded by default** - at most 64 states per crash point and 20,000 checks per run; crash points with fewer states are checked in full.
+- **Exhaustive mode** - every state the model allows, for small workloads. The report says whether the run was exhaustive.
+- **Repeatable** - the states depend only on the recorded operations and a seed. A failure names one state by number and `replay` checks it alone.
+- **Reduced failures** - the first failure is at the earliest failing crash point explored, cut down to the losses that are needed for it.
+
+### **Two backends**
+- **In process** - a simulated disk with written-down rules. Works wherever Rust does.
+- **Kernel** - a real file system on `dm-log-writes`: the device after every logged write, flush and FUA write, and subsets of the writes still cached before each flush. io_uring, direct I/O and memory maps included, because nothing is replaced.
+
+### **Failpoints**
+- **Named points** - `outage::failpoint::hit("name")?` in the code under test; a test arms it to return an error or panic on the nth hit.
+- **No shared state between tests** - a point is armed for the arming thread unless the test asks for a process-wide scope.
+- **Disk errors the same way** - the simulated disk reaches `outage.fs.write`, `outage.fs.sync` and the others before every operation.
+
+### **Reliability & Safety**
+- **No unsafe code** - `#![forbid(unsafe_code)]`.
+- **No dependencies** - nothing is added to the test build of the crate under test but outage itself.
+
+---
+
+## **Why outage?**
+
+### **The model is written down**
+A crash test is only as good as its idea of what a crash does. outage's in-process rules fit on one page (below, and in [docs/CRASH-MODEL.md](docs/CRASH-MODEL.md)), each with what it leaves out. One of them is tighter than "any subset of unsynced writes": a block holds what it held at some moment, so a later write to a block never survives without the earlier writes to that same block. No page cache or drive cache writes a block back that way, and a test that generates such states reports bugs that cannot happen.
+
+### **One import, not a rewrite**
+The code under test keeps calling `fs::File::create`, `fs::rename`, `file.sync_all()`. Under a cfg that only the crash tests set, `fs` is `outage::fs` instead of `std::fs`. Paths outside a simulated disk go to the real file system, so the same build still passes the crate's ordinary tests.
+
+### **A real kernel when it matters**
+The simulated disk follows what POSIX promises, which is less than most file systems do. The kernel backend shows what one kernel and one file system actually did with the same workload, and it is the only way to test code whose I/O does not go through `std::fs`.
+
+### **What already exists**
+Being fair to the alternatives:
+- [`turmoil-fs`](https://crates.io/crates/turmoil-fs) simulates a file system inside turmoil simulations, with a seeded crash per run. If your code already runs under turmoil, use it. outage has no async runtime, runs on Windows, and explores many states per crash point.
+- [`unsynced`](https://crates.io/crates/unsynced) records operations through a wrapper or strace and enumerates subsets of unsynced operations; it also crashes during recovery, which outage 0.1 does not.
+- [`powercut`](https://crates.io/crates/powercut) builds one state per acknowledgement on the real file system, which works for code that cannot be shimmed.
+- ALICE (OSDI 2014), CrashMonkey (OSDI 2018) and LazyFS (VLDB 2024) are the research tools this follows; none is a Rust library.
+- For failpoints alone, [`fail`](https://crates.io/crates/fail) is the established crate.
+
+---
+
+<br>
+
+## Installation
+
+outage goes into the crate under test behind a cfg, so that a normal build does not contain it:
+
+```toml
+[target.'cfg(outage)'.dependencies]
+outage = "0.1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)'] }
+```
+
+In each file that touches the file system:
+
+```rust
+#[cfg(not(outage))]
+use std::fs;
+#[cfg(outage)]
+use outage::fs;
+```
+
+Run the crash tests with the cfg set:
+
+```bash
+RUSTFLAGS="--cfg outage" cargo test --test crash
+```
+
+Without the flag, the crate compiles the same `std::fs` calls it always did, and outage is not in its dependency graph (`cargo tree -e normal` shows it only with the flag).
+
+A crate that only wants the kernel backend, or that tests stores written directly against `outage::fs`, can use a plain `[dev-dependencies]` entry instead.
+
+---
+
+<br>
+
+## Quick Start
+
+```rust
+use std::io::Write;
+use outage::fs;
+
+// A log that appends a record, syncs the file, and only then reports it.
+let report = outage::check(
+    // The workload: drive the store, push what it acknowledged.
+    |dir, acks| {
+        let mut log = fs::File::create(dir.join("log"))?;
+        fs::File::open(dir)?.sync_all()?; // make the new name durable
+        for record in 1u8..=4 {
+            log.write_all(&[record; 8])?;
+            log.sync_data()?;
+            acks.push(record); // "record is durable"
+        }
+        std::io::Result::Ok(())
+    },
+    // The check: reopen on a crash state, verify what was acknowledged before it.
+    |dir, acked: &[u8]| {
+        let bytes = fs::read(dir.join("log")).map_err(|e| e.to_string())?;
+        for record in acked {
+            let at = (usize::from(*record) - 1) * 8;
+            if bytes.get(at..at + 8) != Some(&[*record; 8][..]) {
+                return Err(format!("record {record} is gone"));
+            }
+        }
+        Ok(())
+    },
+)
+.unwrap();
+println!("{report}");
+```
+
+```text
+10 crash states checked at 10 crash points (14 operations, 4 acknowledgements, 9 duplicates skipped, every state of the model, seed 0)
+```
+
+Remove the `log.sync_data()?;` line and the same test fails:
+
+```text
+outage: a crash state fails the check
+  the check said:  record 1 is gone
+  crash point:     just after operation 3 of 10 (ack #0)
+  acknowledged:    1 before the crash
+  rules:           512-byte blocks; a name is durable when its directory is synced
+  the crash took:
+    - operation 2: write log @0 +8 (its bytes did not reach the disk)
+  recorded operations up to the crash:
+       0  create log                                   durable
+       1  sync directory .
+       2  write log @0 +8                              pending, LOST
+       3  ack #0
+  check it again:  Outage::new().seed(0).replay(Replay { point: 3, state: 0 })
+                   (the state as first found, before it was reduced)
+```
+
+Both outputs are what `cargo run --example quick_start` prints.
+
+### **Choosing the rules, the budget and the seed**
+
+```rust
+use outage::{Budget, Model, Outage};
+
+let result = Outage::new()
+    .model(Model::strict().block(4096)) // 4096-byte blocks, strict names
+    .budget(Budget::exhaustive())       // every state; small workloads only
+    .seed(7)
+    .run(workload, check);
+```
+
+`Model::ordered()` is the rule for code that has no way to sync a directory. That includes anything built on the standard library on Windows, where opening a directory as a file is refused.
+
+### **The kernel backend**
+
+```rust
+use outage::{Outage, kernel::{FileSystem, Kernel}};
+
+// Linux, root or passwordless sudo, the dm-log-writes module.
+let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage")
+    .file_system(FileSystem::Ext4)
+    .subsets(64);
+let result = Outage::new().kernel(kernel).run(workload, check);
+```
+
+The workload and the check are the same closures; they receive the mount point.
+
+### **Failpoints**
+
+```rust
+// In the code under test, behind the same cfg:
+#[cfg(outage)]
+outage::failpoint::hit("compaction.before_rename")?;
+
+// In a test:
+use outage::failpoint::{self, Action, When};
+let mut scope = failpoint::scope();
+scope.arm("compaction.before_rename", When::Nth(2), Action::Error(std::io::ErrorKind::Other));
+scope.arm("outage.fs.sync", When::From(5), Action::Error(std::io::ErrorKind::Other));
+```
+
+---
+
+## The crash model
+
+### In process
+
+Every recorded operation takes effect at once for the running code and stays pending until a sync covers it. A crash can happen between any two recorded operations. Then:
+
+| | Rule |
+|---|---|
+| **Blocks** | A file is a sequence of blocks (512 bytes by default). Each block independently keeps the first few of the pending operations that touch it: none, all, or any prefix. A block never has a later write without the earlier writes to that same block. |
+| **Length** | A file's length is what it was after some prefix of its pending operations, chosen apart from its blocks. Bytes inside the length that no surviving write covers read as zero. |
+| **File sync** | `sync_all` and `sync_data` make that file's bytes and length durable, and nothing else. The two are not told apart. |
+| **Names, strict** (default) | A create, rename or removal is durable only when its directory is synced (a rename between directories: the destination). Each directory keeps a prefix, in order, of its pending name changes. A rename is one change. A file whose name did not survive is gone, whatever was synced through its handle. |
+| **Names, ordered** | All pending name changes form one sequence; any sync makes the earlier ones durable; a crash keeps a prefix of the rest. |
+
+The strict rule is what POSIX promises and no more. Many file systems do more, so a failure found under it may not reproduce on your machine. It is still code relying on something no standard promises, and the standard advice (sync the directory) fixes it.
+
+### Kernel
+
+Whatever the kernel and the file system did. The states are the device after every logged entry, and the device with only some of the writes that were still cached before a flush, applied in log order.
+
+### What outage does not tell you
+
+- Whether a drive honours a flush. A device that acknowledges a flush and then loses the data is found only by cutting real power to real hardware.
+- Anything about I/O that bypasses `outage::fs` in the in-process backend: memory maps, io_uring, IOCP, direct I/O through raw handles, writes by another process. Use the kernel backend for those.
+- `Path::exists`, `Path::is_dir` and `Path::metadata` call `std::fs` directly and never see a simulated disk. Use `fs::exists` and `fs::metadata`.
+- What APFS or NTFS do. There is no kernel backend for macOS or Windows.
+- A directory that keeps a later name change without an earlier one of its own (a file system without ordered metadata).
+- Bit rot, misdirected writes, tears inside a block (set the block size to 1 for those), stale bytes in a grown file, hard links, permissions and file locks.
+- A crash during recovery: the check's own writes are applied, not explored.
+- Thread interleavings. Operations are recorded in the order the disk saw them; a multi-threaded workload may record a different order on another run. The states of one recorded order are repeatable from the seed.
+- A minimal workload. The report gives the earliest failing crash point and the fewest losses at it; outage cannot remove operations from the middle of what the store did.
+
+---
+
+## **Status: first release**
+
+**Current Version:** `0.1.0`. The API may change before `1.0.0`.
+
+**What has been run, and where** (as of this version):
+- **In-process backend, failpoints, `outage::fs`**: the test suite passes on Windows x86_64 and on Linux x86_64, each with Rust 1.100 and with 1.85.
+- **macOS**: the crate builds and lints clean for `aarch64-apple-darwin`. Under Miri, interpreting that target from another host, the in-process tests pass (67 tests); the 9 tests that need real files do not run that way. No test has run natively on macOS yet.
+- **Kernel backend**: the log reader and the replay are tested on logs built in memory, and the subset generator is tested to return what the harness it was extracted from returns. The backend itself has not yet run on a real kernel: the device set-up (loop devices, `dmsetup`, `mkfs`, mounts) is written and untested.
+- **Planted bugs**: stores with a missing fsync, a missing directory sync, a rename before the data sync, an in-place page update that can tear, and an ignored sync error are each caught; the careful version of each store passes every state of the model (`tests/planted_bugs.rs`).
+
+**Not in this version**:
+- crashes during recovery;
+- injected device errors on the kernel backend (`dm-error`);
+- a name rule for file systems without ordered metadata.
+
+---
+
+## **Documentation & Resources**
+
+### **Documentation**
+- **[Documentation Index](docs/README.md)** - where everything is
+- **[Crash Model](docs/CRASH-MODEL.md)** - the rules of each backend, with what each leaves out
+- **[API Reference](docs/API.md)** - every public item, with examples
+
+### **External Resources**
+- **[API Documentation](https://docs.rs/outage)** - rustdoc
+- **[Examples Directory](examples/)** - `quick_start` and `planted_bugs`
+
+### **Getting Started Guides**
+- **[Quick start](examples/quick_start.rs)** - the example above as a program
+- **[Planted bugs](examples/planted_bugs.rs)** - five broken stores and what outage reports for each
+
+---
+
+### **Troubleshooting**
+
+<details>
+  <summary><b>Every scenario fails with "the name change did not reach the disk"?</b></summary>
+    <p>The code never syncs the directory after creating or renaming a file. If that is deliberate (the standard library cannot sync a directory on Windows), run with <code>Model::ordered()</code>. Otherwise sync the directory: open it and call <code>sync_all</code>.</p>
+</details>
+
+<details>
+  <summary><b>The run fails with "the check fails on the final disk without any crash"?</b></summary>
+    <p>The check rejects the disk the workload left behind with no crash at all, so no crash state would mean anything. Either the check is too strict or the workload pushed an acknowledgement for something the store did not do.</p>
+</details>
+
+<details>
+  <summary><b>The store cannot find files that the workload just created?</b></summary>
+    <p>Something reaches the file system without going through <code>outage::fs</code>: a <code>Path::exists</code> or <code>Path::is_dir</code>, a second <code>use std::fs</code>, or a dependency that opens files itself. Those calls see the real file system, where the simulated disk's directory does not exist.</p>
+</details>
+
+<details>
+  <summary><b>The run takes too long, or the report says "a bounded sample"?</b></summary>
+    <p>The number of states grows with every unsynced block. Lower <code>Budget::new(per_point, total)</code>, shorten the workload, or raise the block size. "A bounded sample" means a budget cut the exploration at one crash point or more; it is not a failure.</p>
+</details>
+
+<details>
+  <summary><b>The kernel backend fails at <code>modprobe dm-log-writes</code>?</b></summary>
+    <p>The module is not built for every kernel. On Ubuntu it is in the <code>linux-modules-extra</code> package for the running kernel.</p>
+</details>
+
+---
+
+### **Version Compatibility**
+- **Rust**: 1.85+ (2024 edition)
+- **Platforms**: the in-process backend has no platform-specific code beyond the standard positioned-I/O traits; the kernel backend is Linux only
+- **API Stability**: pre-1.0; minor versions may change the API
+
+### **Development Setup**
+```bash
+git clone https://github.com/jamesgober/outage.git
+cd outage
+cargo test
+cargo run --example planted_bugs
+cargo clippy --all-targets -- -D warnings
+```
+
+## **Contributing**
+
+Bug reports are most useful with the report outage printed and the seed. Before a pull request: `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must be clean.
+
+<hr>
+
+<div id="license">
+    <h2>License</h2>
+    <p><b>outage</b> is dual-licensed under either of:</p>
+    <ul>
+        <li><b>Apache License, Version 2.0</b> &mdash; see <a href="./LICENSE-APACHE" title="Apache-2.0 License">LICENSE-APACHE</a> or <a href="http://www.apache.org/licenses/LICENSE-2.0" title="Apache-2.0 License" target="_blank">apache.org/licenses/LICENSE-2.0</a></li>
+        <li><b>MIT License</b> &mdash; see <a href="./LICENSE-MIT" title="MIT License">LICENSE-MIT</a> or <a href="https://opensource.org/licenses/MIT" title="MIT License" target="_blank">opensource.org/licenses/MIT</a></li>
+    </ul>
+    <p>at your option.</p>
+    <h3>Contribution</h3>
+    <p>Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in <b>outage</b> by you, as defined in the Apache-2.0 license, shall be dual-licensed as above, without any additional terms or conditions.</p>
+    <p>Unless required by applicable law or agreed to in writing, software distributed under the Licenses is distributed on an <b>"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND</b>, either express or implied.</p>
+</div>
+
+<div align="center">
+  <h2></h2>
+  <sup>COPYRIGHT <small>&copy;</small> 2026 <strong>JAMES GOBER.</strong></sup>
+</div>

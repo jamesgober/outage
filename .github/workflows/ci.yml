@@ -1,0 +1,194 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  # Run every JS action on Node.js 24 ahead of GitHub's forced migration,
+  # silencing "Node.js 20 actions are deprecated" runner warnings.
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }} / ${{ matrix.rust }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        rust: [stable, "1.85"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Toolchain and system
+        shell: bash
+        run: |
+          rustc -V
+          cargo -V
+          uname -a || true
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Test
+        run: cargo test --all-features
+      - name: Examples
+        shell: bash
+        run: |
+          cargo run --example quick_start
+          cargo run --example planted_bugs
+      - name: Doc
+        run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+
+  # The in-process backend under Miri. The crate has no unsafe code, so this
+  # is a check of how it uses the standard library (threads, atomics, thread
+  # locals) more than of its own memory safety. Tests that need real files or
+  # spawn `cp` are left to the native jobs: Miri runs no child processes.
+  miri:
+    name: Miri (in-process backend)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MIRIFLAGS: "-Zmiri-disable-isolation"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Miri
+        run: >
+          cargo miri test --lib --test planted_bugs --test harness --
+          --skip kernel::log
+          --skip kernel::replay::tests::test_replay
+          --skip real_paths
+          --skip real_directory
+
+  # A target no runner tests natively: static Linux.
+  musl:
+    name: Check (x86_64-unknown-linux-musl)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --target x86_64-unknown-linux-musl --all-targets --all-features -- -D warnings
+
+  # The kernel backend, end to end, on a real device: a file system on a
+  # dm-log-writes target that logs a FUA write when it completes, any other
+  # write at the next flush, every flush, and each acknowledgement as a mark.
+  # The device is rebuilt as it stood after every logged entry, and for
+  # subsets of the writes cached before each flush; each state is mounted and
+  # checked (tests/kernel.rs). The test sets the device up itself, through
+  # sudo: loop devices, dmsetup, mkfs, mount.
+  kernel:
+    name: Kernel backend (dm-log-writes, ${{ matrix.fs }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ext4, xfs]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the test
+        run: cargo test --test kernel --no-run
+      # Without the module there is nothing to test, and the job says so and
+      # fails: it must never pass by skipping.
+      - name: The dm-log-writes module
+        run: |
+          set -eu
+          uname -r
+          if [ "${{ matrix.fs }}" = xfs ]; then
+            bash .github/scripts/apt-install.sh --update xfsprogs
+          fi
+          if ! sudo modprobe dm-log-writes; then
+            echo "dm-log-writes is not loaded; trying linux-modules-extra-$(uname -r)"
+            bash .github/scripts/apt-install.sh --update "linux-modules-extra-$(uname -r)" || true
+          fi
+          if ! sudo modprobe dm-log-writes; then
+            echo "::error::this runner's kernel ($(uname -r)) has no dm-log-writes module: the kernel backend cannot be tested here"
+            exit 1
+          fi
+          if ! sudo dmsetup targets | grep -q '^log-writes'; then
+            echo "::error::dm-log-writes loaded, and device-mapper lists no log-writes target"
+            sudo dmsetup targets
+            exit 1
+          fi
+          sudo dmsetup targets | grep '^log-writes'
+      - name: Crash states on a real file system
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt/outage
+          OUTAGE_KERNEL_WORK="$RUNNER_TEMP/outage" \
+          OUTAGE_KERNEL_MNT=/mnt/outage \
+          OUTAGE_KERNEL_FS="${{ matrix.fs }}" \
+            cargo test --test kernel -- --ignored --test-threads=1 --nocapture \
+            2>&1 | tee "$RUNNER_TEMP/kernel.log"
+          # All three ran: a filter or a rename must not turn this into a
+          # run of nothing.
+          grep -q "test result: ok. 3 passed; 0 failed" "$RUNNER_TEMP/kernel.log"
+      - name: Nothing left mounted or mapped
+        if: always()
+        run: |
+          findmnt /mnt/outage && { echo "::error::/mnt/outage is still mounted"; exit 1; } || true
+          sudo dmsetup ls
+          sudo losetup -a
+      - name: Keep the evidence of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-${{ matrix.fs }}
+          path: |
+            ${{ runner.temp }}/kernel.log
+            ${{ runner.temp }}/outage/**/outage-state.img
+            ${{ runner.temp }}/outage/**/outage-log.img
+          if-no-files-found: ignore
+
+  package:
+    name: Package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Package and build what was packaged
+        run: cargo package
+
+  security:
+    name: Security (audit + deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+      - name: Generate lockfile
+        run: cargo generate-lockfile
+      - name: Audit
+        run: cargo audit
+      - name: Deny
+        run: cargo deny check

@@ -1,0 +1,30 @@
+<h1 align="center">
+    <img width="99" alt="Rust logo" src="https://raw.githubusercontent.com/jamesgober/rust-collection/72baabd71f00e14aa9184efcb16fa3deddda3a0a/assets/rust-logo.svg">
+    <br>
+    <b>outage</b>
+    <br>
+    <sub><sup>DOCUMENTATION</sup></sub>
+</h1>
+<div align="center">
+    <sup>
+        <a href="../README.md" title="Project Home"><b>HOME</b></a>
+        <span>&nbsp;│&nbsp;</span>
+        <span>DOCS</span>
+        <span>&nbsp;│&nbsp;</span>
+        <a href="./API.md" title="API Reference"><b>API</b></a>
+    </sup>
+</div>
+
+<br>
+
+| Document | What it covers |
+|---|---|
+| [Crash model](./CRASH-MODEL.md) | The rules a crash follows on each backend and on each platform, why each rule is what it is, and what is left out |
+| [API reference](./API.md) | Every public item with its behaviour, errors and examples |
+| [Changelog](../CHANGELOG.md) | What changed in each version |
+
+## Where to start
+
+1. Read the quick start in the [project README](../README.md).
+2. Read the [crash model](./CRASH-MODEL.md) before trusting a pass or a failure: a pass means "no explored state of this model breaks the rule", and the model's limits are part of that sentence.
+3. Run `cargo run --example planted_bugs` to see what a report looks like for five known bugs.

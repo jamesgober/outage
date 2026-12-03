@@ -1,0 +1,85 @@
+# =============================================================================
+#  R E P S   ·   outage
+# =============================================================================
+[package]
+name    = "outage"
+version = "0.1.0"
+
+# Minimum Supported Rust Version (MSRV)
+rust-version = "1.85"
+edition = "2024"
+
+# License
+license = "Apache-2.0 OR MIT"
+
+# Readme
+readme = "README.md"
+
+# Description
+description = "Crash-consistency test kit for storage code: records file operations, builds the disk states a power cut could leave, and checks recovery on each."
+
+# Keywords (5 max)
+keywords = ["crash", "durability", "fsync", "testing", "fault-injection"]
+
+# Categories
+categories = ["development-tools::testing", "filesystem", "database-implementations"]
+
+# Links
+homepage      = "https://github.com/jamesgober/outage"
+repository    = "https://github.com/jamesgober/outage"
+documentation = "https://docs.rs/outage"
+
+# Authors
+authors = ["James Gober <me@jamesgober.com>"]
+
+# Only what a crate consumer needs is packaged.
+include = [
+    "/src/**/*",
+    "/tests/**/*",
+    "/examples/**/*",
+    "/docs/**/*",
+    "/Cargo.toml",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lib]
+name = "outage"
+path = "src/lib.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)'] }
+
+
+# FEATURE FLAGS
+# #################################
+[features]
+default = []
+
+
+# DEPENDENCIES
+# #################################
+# None. outage is built into other crates' test builds, so everything it
+# needs (the simulated disk, the log reader, the seeded generator) is here.
+[dependencies]
+
+
+# DEV DEPENDENCIES
+# #################################
+[dev-dependencies]
+
+
+# RELEASE PROFILE
+# #################################
+[profile.release]
+opt-level     = 3
+lto           = "fat"
+codegen-units = 1
+panic         = "abort"
+strip         = "symbols"
