@@ -12,6 +12,7 @@ pub const TARGET: Target = Target {
     name: "emdb",
     packages: &["emdb"],
     also: None,
+    known: None,
     durable_by: "`Emdb::flush()`",
     run,
 };

@@ -21,6 +21,7 @@ pub const TARGET: Target = Target {
     name: "page-db",
     packages: &["page-db"],
     also: None,
+    known: None,
     durable_by: "`PageFile::write_page`, then `PageFile::sync()` (direct I/O, 4,096-byte pages)",
     run,
 };

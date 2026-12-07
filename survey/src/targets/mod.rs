@@ -28,6 +28,9 @@ pub struct Target {
     pub packages: &'static [&'static str],
     /// A version the lock file does not hold (the SQLite library's).
     pub also: Option<fn() -> String>,
+    /// Set when docs/SURVEY.md already says this target fails, and why: the
+    /// run then expects the failure and prints it.
+    pub known: Option<&'static str>,
     /// The call after which the workload acknowledges a record.
     pub durable_by: &'static str,
     pub run: fn(&Mode) -> Verdict,

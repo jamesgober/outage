@@ -16,6 +16,7 @@ pub const TARGET: Target = Target {
     name: "wal-db",
     packages: &["wal-db"],
     also: None,
+    known: None,
     durable_by: "`append_and_sync` (segmented log, 16 KiB segments)",
     run,
 };

@@ -138,15 +138,27 @@ fn all(run: &Run, names: &[String]) -> Result<ExitCode, String> {
         rows.push((*target, parse(&text)));
     }
 
+    // A failure docs/SURVEY.md already describes is printed like a pass: it
+    // is public. Any other failure is new. With no power cut nothing is
+    // expected to fail.
+    let stated = |target: &Target| matches!(run, Run::Kernel { .. }) && target.known.is_some();
     let failed = rows
         .iter()
-        .filter(|(_, v)| matches!(v, Verdict::Fail { .. }))
+        .filter(|(t, v)| matches!(v, Verdict::Fail { .. }) && !stated(t))
         .count();
     let errors = rows
         .iter()
         .filter(|(_, v)| matches!(v, Verdict::Error(_)))
         .count();
-    let passed = rows.len() - failed - errors;
+    // A target the page says fails, and that passed: the page is out of date.
+    let stale = rows
+        .iter()
+        .filter(|(t, v)| matches!(v, Verdict::Pass { .. }) && stated(t))
+        .count();
+    let passed = rows
+        .iter()
+        .filter(|(_, v)| matches!(v, Verdict::Pass { .. }))
+        .count();
     let show_failures = match run {
         Run::Dry => true,
         Run::Kernel { show_failures, .. } => *show_failures,
@@ -178,6 +190,10 @@ fn all(run: &Run, names: &[String]) -> Result<ExitCode, String> {
                 "passes".to_owned(),
                 format!("{states} at {crash_points} crash points ({entries} log entries)"),
             ),
+            Verdict::Fail { message, .. } if stated(target) => (
+                format!("**fails**, as docs/SURVEY.md says: {message}"),
+                String::new(),
+            ),
             Verdict::Fail { message, .. } => (format!("**fails**: {message}"), String::new()),
             Verdict::Error(_) => ("not run".to_owned(), String::new()),
         };
@@ -204,7 +220,8 @@ fn all(run: &Run, names: &[String]) -> Result<ExitCode, String> {
             std::fs::write(path, &result).map_err(|e| format!("{path}: {e}"))?;
         }
         println!(
-            "{what}: {passed} passed, {failed} failed the check, {errors} did not reach a verdict."
+            "{what}: {passed} passed, {failed} failed the check and are not in docs/SURVEY.md, \
+             {errors} did not reach a verdict."
         );
         println!(
             "Which ones is not printed here: the maintainer of a crate hears of a failure first."
@@ -212,7 +229,12 @@ fn all(run: &Run, names: &[String]) -> Result<ExitCode, String> {
         return Ok(ExitCode::from(1));
     }
     print!("{result}");
-    Ok(ExitCode::from(if failed > 0 {
+    if stale > 0 {
+        println!(
+            "\n{stale} target(s) passed that docs/SURVEY.md says fail: the page is out of date."
+        );
+    }
+    Ok(ExitCode::from(if failed > 0 || stale > 0 {
         1
     } else if errors > 0 {
         2

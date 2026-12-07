@@ -15,6 +15,7 @@ pub const TARGET: Target = Target {
     name: "redb",
     packages: &["redb"],
     also: None,
+    known: None,
     durable_by: "`WriteTransaction::commit()` (`Durability::Immediate`, the default)",
     run,
 };

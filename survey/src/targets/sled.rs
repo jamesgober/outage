@@ -1,4 +1,8 @@
-//! sled: one insert per record, then `flush()`.
+//! sled 0.34.7: one insert per record, then `flush()`.
+//!
+//! This one fails, and docs/SURVEY.md says how and why: on Linux `flush()`
+//! in this version returns before anything is fsynced. That is a known, open
+//! report against sled (spacejam/sled#1452), not something found here.
 
 use std::path::Path;
 
@@ -10,6 +14,7 @@ pub const TARGET: Target = Target {
     name: "sled",
     packages: &["sled"],
     also: None,
+    known: Some("on Linux, flush() returns before anything is fsynced"),
     durable_by: "`Db::flush()`",
     run,
 };

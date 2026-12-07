@@ -19,6 +19,7 @@ pub const TARGET: Target = Target {
     name: "okaywal",
     packages: &["okaywal"],
     also: None,
+    known: None,
     durable_by: "`EntryWriter::commit()`",
     run,
 };

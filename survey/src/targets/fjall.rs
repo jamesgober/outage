@@ -12,6 +12,7 @@ pub const TARGET: Target = Target {
     name: "fjall",
     packages: &["fjall"],
     also: None,
+    known: None,
     durable_by: "`Database::persist(PersistMode::SyncAll)`",
     run,
 };

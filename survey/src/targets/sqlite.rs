@@ -22,6 +22,7 @@ pub const ROLLBACK: Target = Target {
     name: "SQLite (rollback journal)",
     packages: &["rusqlite"],
     also: Some(library),
+    known: None,
     durable_by: "`COMMIT`, `journal_mode=DELETE`, `synchronous=EXTRA`",
     run: |mode| drive(mode, |d, a| workload(d, "DELETE", "EXTRA", a), check),
 };
@@ -31,6 +32,7 @@ pub const WAL: Target = Target {
     name: "SQLite (write-ahead log)",
     packages: &["rusqlite"],
     also: Some(library),
+    known: None,
     durable_by: "`COMMIT`, `journal_mode=WAL`, `synchronous=FULL`",
     run: |mode| drive(mode, |d, a| workload(d, "WAL", "FULL", a), check),
 };

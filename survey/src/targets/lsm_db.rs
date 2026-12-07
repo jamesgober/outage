@@ -12,6 +12,7 @@ pub const TARGET: Target = Target {
     name: "lsm-db",
     packages: &["lsm-db"],
     also: None,
+    known: None,
     durable_by: "`Lsm::put` (feature `durability`)",
     run,
 };
