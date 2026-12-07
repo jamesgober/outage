@@ -163,6 +163,34 @@ jobs:
             ${{ runner.temp }}/outage/**/outage-log.img
           if-no-files-found: ignore
 
+  # The worked example in cases/wal-db: wal-db 1.4.0 and 1.4.1 from
+  # crates.io, each patched to do its file calls through outage::fs, each
+  # run through the same crash test. The runner exits 1 unless every outcome
+  # is the one the folder's README states (1.4.0 fails on the Windows code
+  # path under the ordered rule, 1.4.1 passes).
+  case:
+    name: Case (wal-db, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cases/wal-db
+      - name: Format and clippy
+        run: |
+          cargo fmt --manifest-path cases/wal-db/Cargo.toml -- --check
+          cargo clippy --manifest-path cases/wal-db/Cargo.toml -- -D warnings
+      - name: Run the case
+        run: cargo run --manifest-path cases/wal-db/Cargo.toml
+
   package:
     name: Package
     runs-on: ubuntu-latest

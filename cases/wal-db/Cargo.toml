@@ -1,0 +1,12 @@
+# Reruns one finding against the wal-db releases it is about. Not part of
+# the outage crate: `cargo run --manifest-path cases/wal-db/Cargo.toml`.
+[package]
+name = "wal-db-case"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+
+[workspace]
