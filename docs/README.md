@@ -22,9 +22,10 @@
 | [Crash model](./CRASH-MODEL.md) | The rules a crash follows on each backend and on each platform, why each rule is what it is, and what is left out |
 | [API reference](./API.md) | Every public item with its behaviour, errors and examples |
 | [Changelog](../CHANGELOG.md) | What changed in each version |
+| [A real finding](../cases/wal-db/README.md) | wal-db 1.4.0 and 1.4.1 from crates.io: what outage found, what the fix changed, and what was never shown |
 
 ## Where to start
 
 1. Read the quick start in the [project README](../README.md).
 2. Read the [crash model](./CRASH-MODEL.md) before trusting a pass or a failure: a pass means "no explored state of this model breaks the rule", and the model's limits are part of that sentence.
-3. Run `cargo run --example planted_bugs` to see what a report looks like for five known bugs.
+3. Run `cargo run --example planted_bugs` to see what a report looks like for six known bugs.

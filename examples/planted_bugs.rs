@@ -12,7 +12,7 @@ mod toys;
 use std::path::Path;
 
 use outage::{Acks, Error, Report};
-use toys::{CellFlavor, Log, LogFlavor, PageFlavor};
+use toys::{CellFlavor, FoldFlavor, Log, LogFlavor, PageFlavor};
 
 fn show(title: &str, result: Result<Report, Error>) {
     println!("== {title}");
@@ -98,6 +98,33 @@ fn page_run(flavor: PageFlavor) -> Result<Report, Error> {
     )
 }
 
+fn fold_run(flavor: FoldFlavor) -> Result<Report, Error> {
+    outage::check(
+        |dir: &Path, acks: &mut Acks<u64>| {
+            let mut journal = toys::fold_create(dir)?;
+            for index in 0..4u64 {
+                toys::fold_append(&mut journal, index, index + 100)?;
+                acks.push(index + 100);
+            }
+            std::io::Result::Ok(())
+        },
+        // Opening the store is its recovery, and recovery writes: outage
+        // cuts those writes too.
+        move |dir: &Path, acked: &[u64]| {
+            let found = toys::fold_open(dir, flavor)
+                .map_err(|e| format!("the store does not open: {e}"))?;
+            match acked
+                .iter()
+                .zip(found.iter().chain(std::iter::repeat(&0)))
+                .find(|(a, f)| a != f)
+            {
+                None => Ok(()),
+                Some((want, _)) => Err(format!("value {want} was acknowledged and is gone")),
+            }
+        },
+    )
+}
+
 fn main() {
     show("a log that syncs every append", log_run(LogFlavor::Careful));
     show(
@@ -121,4 +148,12 @@ fn main() {
         page_run(PageFlavor::Careful),
     );
     show("a page overwritten in place", page_run(PageFlavor::InPlace));
+    show(
+        "a journal folded into a data file at open, data synced first",
+        fold_run(FoldFlavor::Careful),
+    );
+    show(
+        "a journal emptied at open before the rebuilt data is synced",
+        fold_run(FoldFlavor::TruncatesBeforeSync),
+    );
 }

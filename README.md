@@ -47,12 +47,14 @@
 - **Reordering** - a later write can survive where an earlier one did not, when they are different blocks.
 - **Lost names** - a created, renamed or removed name is durable only when its directory is synced (or, under the weaker rule, at the next sync of anything).
 - **Every crash point** - between any two recorded operations, from the first acknowledgement on.
+- **A second crash, during recovery** - when the check writes to the disk (a store's recovery usually does), those writes are cut as well and the check runs again on what a second power cut leaves.
 
 ### **Exploration**
 - **Bounded by default** - at most 64 states per crash point and 20,000 checks per run; crash points with fewer states are checked in full.
 - **Exhaustive mode** - every state the model allows, for small workloads. The report says whether the run was exhaustive.
 - **Repeatable** - the states depend only on the recorded operations and a seed. A failure names one state by number and `replay` checks it alone.
 - **Reduced failures** - the first failure is at the earliest failing crash point explored, cut down to the losses that are needed for it.
+- **Recovery has its own budget** - 16 states per crash point inside recovery and 20,000 checks per run by default, spread evenly over the workload's crash states. A check that only reads costs nothing more.
 
 ### **Two backends**
 - **In process** - a simulated disk with written-down rules. Works wherever Rust does.
@@ -83,7 +85,7 @@ The simulated disk follows what POSIX promises, which is less than most file sys
 ### **What already exists**
 Being fair to the alternatives:
 - [`turmoil-fs`](https://crates.io/crates/turmoil-fs) simulates a file system inside turmoil simulations, with a seeded crash per run. If your code already runs under turmoil, use it. outage has no async runtime, runs on Windows, and explores many states per crash point.
-- [`unsynced`](https://crates.io/crates/unsynced) records operations through a wrapper or strace and enumerates subsets of unsynced operations; it also crashes during recovery, which outage 0.1 does not.
+- [`unsynced`](https://crates.io/crates/unsynced) records operations through a wrapper or strace and enumerates subsets of unsynced operations, and it crashes during recovery as outage does since 0.2. Recording through strace needs no change to the code under test, which outage's in-process backend cannot offer.
 - [`powercut`](https://crates.io/crates/powercut) builds one state per acknowledgement on the real file system, which works for code that cannot be shimmed.
 - ALICE (OSDI 2014), CrashMonkey (OSDI 2018) and LazyFS (VLDB 2024) are the research tools this follows; none is a Rust library.
 - For failpoints alone, [`fail`](https://crates.io/crates/fail) is the established crate.
@@ -98,7 +100,7 @@ outage goes into the crate under test behind a cfg, so that a normal build does 
 
 ```toml
 [target.'cfg(outage)'.dependencies]
-outage = "0.1"
+outage = "0.2"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)'] }
@@ -181,11 +183,46 @@ outage: a crash state fails the check
        1  sync directory .
        2  write log @0 +8                              pending, LOST
        3  ack #0
-  check it again:  Outage::new().seed(0).replay(Replay { point: 3, state: 0 })
+  check it again:  Outage::new().seed(0).replay(Replay::new(3, 0))
                    (the state as first found, before it was reduced)
 ```
 
 Both outputs are what `cargo run --example quick_start` prints.
+
+### **A crash during recovery**
+
+A store that repairs itself when it is opened writes while it recovers, and a second power cut can interrupt that. The check above only reads, so there is nothing to cut. When the check does write, outage records those operations, cuts them the same way, and runs the check again on each state a second crash could leave.
+
+`cargo run --example planted_bugs` includes a store whose recovery folds a journal into a data file and empties the journal before it has synced the data. Every crash state of its workload passes, because recovery that runs to its end leaves nothing wrong. The second crash finds it:
+
+```text
+outage: a crash during recovery leaves a state that fails the check
+  the check said:  value 100 was acknowledged and is gone
+  first crash:     just after operation 7 of 17 (ack #0)
+  acknowledged:    1 before the crash
+  rules:           512-byte blocks; a name is durable when its directory is synced
+  the first crash took: nothing that was pending
+  recovery ran on that state and the check passed; then a second crash cut recovery
+  second crash:    just after recovery operation 1 of 4 (set_len journal to 0)
+  the second crash took:
+    - recovery operation 0: write data @0 +16 (its bytes did not reach the disk)
+  recorded operations up to the first crash:
+       0  create data                                  durable
+       1  sync data
+       2  create journal                               durable
+       3  sync journal
+       4  sync directory .
+       5  write journal @0 +24                         durable
+       6  sync journal
+       7  ack #0
+  recovery's operations up to the second crash:
+       0  write data @0 +16                            pending, LOST
+       1  set_len journal to 0                         pending, reached the disk
+  check it again:  Outage::new().seed(0).replay(Replay::new(7, 0).during_recovery(1, 4))
+                   (the state as first found, before it was reduced)
+```
+
+This is on by default. `Outage::recovery(Budget)` sizes it and `Outage::without_recovery_crashes()` turns it off.
 
 ### **Choosing the rules, the budget and the seed**
 
@@ -195,6 +232,7 @@ use outage::{Budget, Model, Outage};
 let result = Outage::new()
     .model(Model::strict().block(4096)) // 4096-byte blocks, strict names
     .budget(Budget::exhaustive())       // every state; small workloads only
+    .recovery(Budget::exhaustive())     // and every second crash during recovery
     .seed(7)
     .run(workload, check);
 ```
@@ -244,6 +282,7 @@ Every recorded operation takes effect at once for the running code and stays pen
 | **File sync** | `sync_all` and `sync_data` make that file's bytes and length durable, and nothing else. The two are not told apart. |
 | **Names, strict** (default) | A create, rename or removal is durable only when its directory is synced (a rename between directories: the destination). Each directory keeps a prefix, in order, of its pending name changes. A rename is one change. A file whose name did not survive is gone, whatever was synced through its handle. |
 | **Names, ordered** | All pending name changes form one sequence; any sync makes the earlier ones durable; a crash keeps a prefix of the rest. |
+| **Recovery** | The operations the check does on a crash state follow the same rules, with that state as the durable disk. A second crash can come after any of its writes, length changes or name changes. One level: the recovery after the second crash is not cut again. |
 
 The strict rule is what POSIX promises and no more. Many file systems do more, so a failure found under it may not reproduce on your machine. It is still code relying on something no standard promises, and the standard advice (sync the directory) fixes it.
 
@@ -259,24 +298,25 @@ Whatever the kernel and the file system did. The states are the device after eve
 - What APFS or NTFS do. There is no kernel backend for macOS or Windows.
 - A directory that keeps a later name change without an earlier one of its own (a file system without ordered metadata).
 - Bit rot, misdirected writes, tears inside a block (set the block size to 1 for those), stale bytes in a grown file, hard links, permissions and file locks.
-- A crash during recovery: the check's own writes are applied, not explored.
+- More than one crash during recovery. The in-process backend cuts recovery once; the kernel backend runs the check once per state and does not cut it at all.
 - Thread interleavings. Operations are recorded in the order the disk saw them; a multi-threaded workload may record a different order on another run. The states of one recorded order are repeatable from the seed.
 - A minimal workload. The report gives the earliest failing crash point and the fewest losses at it; outage cannot remove operations from the middle of what the store did.
 
 ---
 
-## **Status: first release**
+## **Status**
 
-**Current Version:** `0.1.0`. The API may change before `1.0.0`.
+**Current Version:** `0.2.0`. The API may change before `1.0.0`.
 
 **What has been run, and where** (as of this version):
 - **In-process backend, failpoints, `outage::fs`**: CI runs the test suite on Linux, macOS and Windows, each with stable Rust (1.100 when this was written) and with 1.85, and runs the in-process tests under Miri on Linux.
 - **Kernel backend**: CI runs it end to end on ext4 and on XFS, on GitHub's Ubuntu runner (kernel 7.0, the stock `dm-log-writes` module). In the first run a careful log passed every state checked (121 on ext4, 64 on XFS), and a log that never syncs its file was caught at its first acknowledgement on both. It has not run on any other file system, or on real hardware.
 - **Strict rule against a real file system**: on that runner a log that never syncs its directory passed every state checked, on ext4 and on XFS. The in-process strict rule fails it. That is the gap between what POSIX promises and what those two file systems did, and the reason there are two backends.
-- **Planted bugs**: stores with a missing fsync, a missing directory sync, a rename before the data sync, an in-place page update that can tear, and an ignored sync error are each caught; the careful version of each store passes every state of the model (`tests/planted_bugs.rs`).
+- **Planted bugs**: stores with a missing fsync, a missing directory sync, a rename before the data sync, an in-place page update that can tear, an ignored sync error, and a recovery that empties its journal before syncing what it rebuilt are each caught; the careful version of each store passes every state of the model (`tests/planted_bugs.rs`). The last one passes when recovery is not cut and is caught only by a second crash.
+- **A finding in a published crate**: [cases/wal-db](cases/wal-db/) reruns, with one command, a `truncate_after` in wal-db 1.4.0 that returned without having flushed anything on Windows, and shows 1.4.1 passing. It says what was shown and what was not: nobody demonstrated loss on a real NTFS disk.
 
 **Not in this version**:
-- crashes during recovery;
+- more than one crash during recovery, and any crash during recovery on the kernel backend;
 - injected device errors on the kernel backend (`dm-error`);
 - a name rule for file systems without ordered metadata.
 
@@ -295,7 +335,8 @@ Whatever the kernel and the file system did. The states are the device after eve
 
 ### **Getting Started Guides**
 - **[Quick start](examples/quick_start.rs)** - the example above as a program
-- **[Planted bugs](examples/planted_bugs.rs)** - five broken stores and what outage reports for each
+- **[Planted bugs](examples/planted_bugs.rs)** - six broken stores and what outage reports for each
+- **[A real finding](cases/wal-db/)** - wal-db 1.4.0 and 1.4.1 from crates.io, rerun with one command
 
 ---
 
@@ -309,6 +350,11 @@ Whatever the kernel and the file system did. The states are the device after eve
 <details>
   <summary><b>The run fails with "the check fails on the final disk without any crash"?</b></summary>
     <p>The check rejects the disk the workload left behind with no crash at all, so no crash state would mean anything. Either the check is too strict or the workload pushed an acknowledgement for something the store did not do.</p>
+</details>
+
+<details>
+  <summary><b>The report says "a crash during recovery" and the store looks right?</b></summary>
+    <p>The check ran twice: once on a crash state, and again after a second crash cut what the first run wrote. If the check itself leaves something behind (a lock file, a scratch file it refuses to overwrite), the second run trips over it. Make the check accept what its own interrupted run left, or call <code>without_recovery_crashes()</code>. If the writes are the store's own recovery, the report is about the store.</p>
 </details>
 
 <details>

@@ -158,6 +158,9 @@ impl Replayer {
             duplicates_skipped: 0,
             exhaustive: false,
             seed: self.seed,
+            recovery_crash_points: 0,
+            recovery_states_checked: 0,
+            recovery_exhaustive: false,
         };
         let mut passed = 0usize;
         let mut run_end = 0usize;
@@ -334,6 +337,7 @@ impl Replayer {
                 .to_owned(),
             image: None,
             kept_at: Some(kept_at.to_path_buf()),
+            recovery: None,
         }
     }
 }

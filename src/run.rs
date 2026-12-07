@@ -13,6 +13,7 @@ use crate::{
     disk::{self, Disk, Event, Mount, Op, Tree},
     explore,
     model::{Model, Names, Pending, Slot},
+    rng::Rng,
 };
 
 /// What the workload has been told is durable, in order.
@@ -141,13 +142,49 @@ impl Budget {
 }
 
 /// One crash state of a run, by number: enough to check it again alone.
+///
+/// ```
+/// use outage::Replay;
+///
+/// let first = Replay::new(12, 3);
+/// assert_eq!((first.point, first.state, first.recovery), (12, 3, None));
+/// // A state that needs a second crash, inside recovery.
+/// let second = first.during_recovery(2, 1);
+/// assert_eq!(second.recovery, Some((2, 1)));
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Replay {
     /// The crash point: the crash happens just after this recorded
     /// operation (numbered from 0).
     pub point: usize,
     /// The state's number among those generated at that point.
     pub state: usize,
+    /// For a state that needs a second crash, during recovery: the crash
+    /// point among the operations recovery did on the first state, and the
+    /// state's number there.
+    pub recovery: Option<(usize, usize)>,
+}
+
+impl Replay {
+    /// State number `state` at crash point `point` of the workload.
+    #[must_use]
+    pub fn new(point: usize, state: usize) -> Self {
+        Self {
+            point,
+            state,
+            recovery: None,
+        }
+    }
+
+    /// The state a second crash leaves: recovery ran on this state, and was
+    /// cut just after its own operation `point`, in state number `state`
+    /// there.
+    #[must_use]
+    pub fn during_recovery(mut self, point: usize, state: usize) -> Self {
+        self.recovery = Some((point, state));
+        self
+    }
 }
 
 /// What a run that found no failure covered.
@@ -170,6 +207,15 @@ pub struct Report {
     pub exhaustive: bool,
     /// The seed of the random choices.
     pub seed: u64,
+    /// Crash points inside recovery: operations of the check itself after
+    /// which a second crash was tried, over all the crash states it ran on.
+    pub recovery_crash_points: usize,
+    /// States of a second crash, during recovery, that the check ran on.
+    pub recovery_states_checked: usize,
+    /// Whether, for every crash state of the workload, every state of a
+    /// second crash during recovery was checked too. `false` when a budget
+    /// cut either exploration, and when crashes during recovery are off.
+    pub recovery_exhaustive: bool,
 }
 
 impl fmt::Display for Report {
@@ -189,7 +235,21 @@ impl fmt::Display for Report {
                 "a bounded sample"
             },
             self.seed
-        )
+        )?;
+        if self.recovery_states_checked > 0 {
+            write!(
+                f,
+                "; {} more after a second crash at {} points inside recovery ({})",
+                self.recovery_states_checked,
+                self.recovery_crash_points,
+                if self.recovery_exhaustive {
+                    "every state of the model"
+                } else {
+                    "a bounded sample"
+                }
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -265,6 +325,45 @@ pub struct Failure {
     pub(crate) rules: String,
     pub(crate) image: Option<Image>,
     pub(crate) kept_at: Option<PathBuf>,
+    pub(crate) recovery: Option<RecoveryCrash>,
+}
+
+/// The second crash of a [`Failure`] that needs two: the one that cut
+/// recovery.
+///
+/// The first crash left a state the check accepted. The operations the check
+/// did on it (the store's recovery) were recorded, and a crash part-way
+/// through them left the state that fails.
+#[derive(Debug, Clone)]
+pub struct RecoveryCrash {
+    point: usize,
+    operations: usize,
+    at: String,
+    lost: Vec<String>,
+    trace: Vec<String>,
+}
+
+impl RecoveryCrash {
+    /// The second crash point: just after this operation of recovery
+    /// (numbered from 0).
+    #[must_use]
+    pub fn point(&self) -> usize {
+        self.point
+    }
+
+    /// How many operations recovery did on the first crash state when
+    /// nothing cut it.
+    #[must_use]
+    pub fn operations(&self) -> usize {
+        self.operations
+    }
+
+    /// What the second crash took of recovery's own pending operations, one
+    /// line each.
+    #[must_use]
+    pub fn lost(&self) -> &[String] {
+        &self.lost
+    }
 }
 
 impl Failure {
@@ -291,9 +390,19 @@ impl Failure {
     /// What the crash took, one line each: writes lost or torn, lengths not
     /// updated, names not made durable. After reduction, restoring any one
     /// of them makes the check pass or changes how it fails.
+    ///
+    /// For a failure with a second crash this is what the first one took.
     #[must_use]
     pub fn lost(&self) -> &[String] {
         &self.lost
+    }
+
+    /// The second crash, when the failure needs one: the state the first
+    /// crash left passes the check, and a crash during the recovery the
+    /// check did on it leaves the state that fails.
+    #[must_use]
+    pub fn during_recovery(&self) -> Option<&RecoveryCrash> {
+        self.recovery.as_ref()
     }
 
     /// How to check this state again alone ([`Outage::replay`]); `None` for
@@ -303,7 +412,8 @@ impl Failure {
         self.replay
     }
 
-    /// The failing disk (in-process backend).
+    /// The failing disk (in-process backend). After a second crash, the
+    /// disk that one left.
     #[must_use]
     pub fn image(&self) -> Option<&Image> {
         self.image.as_ref()
@@ -318,12 +428,27 @@ impl Failure {
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "outage: a crash state fails the check")?;
+        let twice = self.recovery.is_some();
+        if twice {
+            writeln!(
+                f,
+                "outage: a crash during recovery leaves a state that fails the check"
+            )?;
+        } else {
+            writeln!(f, "outage: a crash state fails the check")?;
+        }
         writeln!(f, "  the check said:  {}", self.message)?;
         writeln!(
             f,
-            "  crash point:     just after operation {} of {} ({})",
-            self.point, self.operations, self.at
+            "  {}just after operation {} of {} ({})",
+            if twice {
+                "first crash:     "
+            } else {
+                "crash point:     "
+            },
+            self.point,
+            self.operations,
+            self.at
         )?;
         writeln!(
             f,
@@ -331,25 +456,68 @@ impl fmt::Display for Failure {
             self.acknowledged
         )?;
         writeln!(f, "  rules:           {}", self.rules)?;
-        if self.lost.is_empty() {
-            writeln!(f, "  the crash took:  nothing that was pending")?;
+        let took = if twice {
+            "the first crash took:"
         } else {
-            writeln!(f, "  the crash took:")?;
+            "the crash took:"
+        };
+        if self.lost.is_empty() {
+            writeln!(f, "  {took:<16} nothing that was pending")?;
+        } else {
+            writeln!(f, "  {took}")?;
             for line in &self.lost {
                 writeln!(f, "    - {line}")?;
             }
         }
+        if let Some(second) = &self.recovery {
+            writeln!(
+                f,
+                "  recovery ran on that state and the check passed; then a second crash cut recovery"
+            )?;
+            writeln!(
+                f,
+                "  second crash:    just after recovery operation {} of {} ({})",
+                second.point, second.operations, second.at
+            )?;
+            if second.lost.is_empty() {
+                writeln!(f, "  the second crash took: nothing that was pending")?;
+            } else {
+                writeln!(f, "  the second crash took:")?;
+                for line in &second.lost {
+                    writeln!(f, "    - {line}")?;
+                }
+            }
+        }
         if !self.trace.is_empty() {
-            writeln!(f, "  recorded operations up to the crash:")?;
+            writeln!(
+                f,
+                "  recorded operations up to the {}crash:",
+                if twice { "first " } else { "" }
+            )?;
             for line in &self.trace {
                 writeln!(f, "    {line}")?;
             }
         }
+        if let Some(second) = &self.recovery {
+            if !second.trace.is_empty() {
+                writeln!(f, "  recovery's operations up to the second crash:")?;
+                for line in &second.trace {
+                    writeln!(f, "    {line}")?;
+                }
+            }
+        }
         if let Some(r) = self.replay {
+            let state = match r.recovery {
+                None => format!("Replay::new({}, {})", r.point, r.state),
+                Some((point, state)) => format!(
+                    "Replay::new({}, {}).during_recovery({point}, {state})",
+                    r.point, r.state
+                ),
+            };
             writeln!(
                 f,
-                "  check it again:  Outage::new().seed({}).replay(Replay {{ point: {}, state: {} }})",
-                self.seed, r.point, r.state
+                "  check it again:  Outage::new().seed({}).replay({state})",
+                self.seed
             )?;
             writeln!(
                 f,
@@ -473,8 +641,16 @@ pub struct Outage {
     budget: Budget,
     seed: u64,
     replay: Option<Replay>,
+    recovery: Option<Budget>,
     backend: Backend,
 }
+
+/// The default budget of crashes during recovery: 16 states per crash point
+/// inside recovery, 20,000 checks in all.
+const RECOVERY: Budget = Budget {
+    per_point: 16,
+    total: 20_000,
+};
 
 impl Default for Outage {
     fn default() -> Self {
@@ -484,7 +660,8 @@ impl Default for Outage {
 
 impl Outage {
     /// The in-process backend with [`Model::strict`], the default
-    /// [`Budget`] and seed 0.
+    /// [`Budget`], crashes during recovery within their own default budget
+    /// (see [`Outage::recovery`]) and seed 0.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -492,6 +669,7 @@ impl Outage {
             budget: Budget::default(),
             seed: 0,
             replay: None,
+            recovery: Some(RECOVERY),
             backend: Backend::InProcess,
         }
     }
@@ -519,10 +697,52 @@ impl Outage {
     }
 
     /// Checks only the one state a [`Failure`] named, instead of exploring.
-    /// Use the seed the failure printed.
+    /// Use the seed the failure printed, and the model and budgets of the
+    /// run that failed.
     #[must_use]
     pub fn replay(mut self, replay: Replay) -> Self {
         self.replay = Some(replay);
+        self
+    }
+
+    /// Sets how many states of a second crash, during recovery, are checked
+    /// (in-process backend).
+    ///
+    /// When the check passes on a crash state, the operations it did there
+    /// are the store's recovery, and they were recorded like the workload's.
+    /// outage cuts them too: at each of recovery's own writes, length
+    /// changes and name changes it builds the states a second crash could
+    /// leave, and runs the check again on each, with the same
+    /// acknowledgements. A check that only reads has nothing to cut and
+    /// costs nothing more.
+    ///
+    /// `budget.per_point()` bounds the states at one crash point inside
+    /// recovery. `budget.total()` bounds these checks over the whole run,
+    /// and is spread evenly over the workload's crash states: when one
+    /// state's share does not cover all of its second crashes, a seeded
+    /// sample of them is checked. The default is 16 per point and 20,000 in
+    /// all. One level only: the recovery after the second crash is not cut
+    /// again.
+    ///
+    /// ```
+    /// use outage::{Budget, Outage};
+    ///
+    /// let every = Outage::new()
+    ///     .budget(Budget::exhaustive())
+    ///     .recovery(Budget::exhaustive());
+    /// # let _ = every;
+    /// ```
+    #[must_use]
+    pub fn recovery(mut self, budget: Budget) -> Self {
+        self.recovery = Some(budget);
+        self
+    }
+
+    /// Turns crashes during recovery off: the check runs once per crash
+    /// state of the workload and its own writes are not cut, as in 0.1.
+    #[must_use]
+    pub fn without_recovery_crashes(mut self) -> Self {
+        self.recovery = None;
         self
     }
 
@@ -541,6 +761,11 @@ impl Outage {
     /// left it and the acknowledgements pushed before the crash; it reopens
     /// the store and returns `Err` if any of them does not hold. A check
     /// that panics counts as failing.
+    ///
+    /// The check can run twice on what is almost the same disk: once on a
+    /// crash state, and again on that state after a second crash cut the
+    /// writes of the first run (see [`Outage::recovery`]). It must not
+    /// treat traces of its own earlier, interrupted run as damage.
     ///
     /// # Errors
     ///
@@ -579,12 +804,24 @@ impl Outage {
             return Err(Error::NoAcknowledgement);
         }
         if self.replay.is_none() {
-            check_tree(&root, last, &acks, &check).map_err(Error::CheckFailsWithoutCrash)?;
+            check_tree(&root, last, &acks, &check)
+                .0
+                .map_err(Error::CheckFailsWithoutCrash)?;
         }
 
         let mut pending = Pending::new(Tree::empty());
         let mut passed = 0usize;
         let mut seen: HashSet<(usize, u128)> = HashSet::new();
+        let mut cuts = match (self.replay, self.recovery) {
+            (None, Some(budget)) => Some(Cuts {
+                budget,
+                left: budget.total,
+                states_left: states_ahead(&events, &self.model, self.budget),
+                rng: Rng::new(self.seed ^ 0x5EC0_4D5C_4A54_C0DE),
+                seen: HashSet::new(),
+            }),
+            _ => None,
+        };
         let mut report = Report {
             operations: events.len(),
             acknowledgements: acks.len(),
@@ -593,6 +830,9 @@ impl Outage {
             duplicates_skipped: 0,
             exhaustive: true,
             seed: self.seed,
+            recovery_crash_points: 0,
+            recovery_states_checked: 0,
+            recovery_exhaustive: cuts.is_some(),
         };
         for (point, event) in events.iter().enumerate() {
             pending.advance(point, event, &self.model);
@@ -612,19 +852,20 @@ impl Outage {
             );
             report.exhaustive &= plan.complete;
             let acked = acks.get(..passed).unwrap_or(&acks);
-            if let Some(r) = self.replay {
-                let digits = plan.states.get(r.state).ok_or(Error::NoSuchState(r))?;
-                let tree = pending.image(&self.model, &slots, digits);
-                report.states_checked = 1;
-                report.exhaustive = false;
-                return match check_tree(&root, tree.clone(), acked, &check) {
-                    Ok(()) => Ok(report),
-                    Err(message) => Err(Error::Failed(Box::new(self.failure(
-                        &events, &pending, &slots, digits, point, passed, message, r, tree,
-                    )))),
-                };
+            let run = |tree: Tree| check_tree(&root, tree, acked, &check);
+            let at = At {
+                events: &events,
+                pending: &pending,
+                slots: &slots,
+                point,
+                passed,
+                check: &run,
+            };
+            if let Some(replay) = self.replay {
+                return self.replay_one(&at, &plan, replay, report);
             }
             for (state, digits) in plan.states.iter().enumerate() {
+                let share = cuts.as_mut().map_or(0, Cuts::share);
                 let tree = pending.image(&self.model, &slots, digits);
                 if !seen.insert((passed, tree.digest())) {
                     report.duplicates_skipped += 1;
@@ -632,86 +873,347 @@ impl Outage {
                 }
                 if report.states_checked >= self.budget.total {
                     report.exhaustive = false;
+                    report.recovery_exhaustive = false;
                     return Ok(report);
                 }
                 report.states_checked += 1;
-                let Err(message) = check_tree(&root, tree, acked, &check) else {
+                let base = cuts.is_some().then(|| tree.clone());
+                let (outcome, recovery) = run(tree);
+                if let Err(message) = outcome {
+                    let fails =
+                        |digits: &[u32]| run(pending.image(&self.model, &slots, digits)).0.err();
+                    let (digits, message) = reduce(&slots, digits.clone(), message, fails);
+                    let tree = pending.image(&self.model, &slots, &digits);
+                    return Err(Error::Failed(Box::new(self.failure(
+                        &at,
+                        &digits,
+                        message,
+                        Replay::new(point, state),
+                        tree,
+                        None,
+                    ))));
+                }
+                let (Some(cuts), Some(base)) = (cuts.as_mut(), base) else {
                     continue;
                 };
-                let fails = |digits: &[u32]| {
-                    let tree = pending.image(&self.model, &slots, digits);
-                    check_tree(&root, tree, acked, &check).err()
-                };
-                let (digits, message) = reduce(&slots, digits.clone(), message, fails);
-                let tree = pending.image(&self.model, &slots, &digits);
-                return Err(Error::Failed(Box::new(self.failure(
-                    &events,
-                    &pending,
-                    &slots,
-                    &digits,
-                    point,
-                    passed,
-                    message,
-                    Replay { point, state },
-                    tree,
-                ))));
+                let found = self.cut_recovery(
+                    cuts,
+                    &mut report,
+                    &at,
+                    &seen,
+                    &base,
+                    &recovery,
+                    share,
+                    state,
+                );
+                if let Some(cut) = found {
+                    return Err(Error::Failed(Box::new(
+                        self.twice(&at, digits, state, &recovery, cut),
+                    )));
+                }
             }
         }
+        report.recovery_exhaustive &= report.exhaustive;
         match self.replay {
             Some(r) => Err(Error::NoSuchState(r)),
             None => Ok(report),
         }
     }
 
+    /// Checks the one state `replay` names at this crash point.
+    fn replay_one(
+        &self,
+        at: &At<'_>,
+        plan: &explore::Plan,
+        replay: Replay,
+        mut report: Report,
+    ) -> Result<Report, Error> {
+        let digits = plan
+            .states
+            .get(replay.state)
+            .ok_or(Error::NoSuchState(replay))?;
+        let tree = at.pending.image(&self.model, at.slots, digits);
+        report.states_checked = 1;
+        report.exhaustive = false;
+        let (outcome, recovery) = (at.check)(tree.clone());
+        if let Err(message) = outcome {
+            return Err(Error::Failed(Box::new(self.failure(
+                at,
+                digits,
+                message,
+                Replay::new(replay.point, replay.state),
+                tree,
+                None,
+            ))));
+        }
+        let Some((point, state)) = replay.recovery else {
+            return Ok(report);
+        };
+        // The second crash: recovery just ran on the first state; cut it.
+        let cut_at = recovery
+            .get(point)
+            .filter(|e| matches!(e.op, Op::File { .. } | Op::Name(_)))
+            .ok_or(Error::NoSuchState(replay))?;
+        let mut pending = Pending::new(tree);
+        for (q, event) in recovery.iter().enumerate().take(point + 1) {
+            pending.advance(q, event, &self.model);
+        }
+        let slots = pending.slots(&self.model);
+        let second = explore::plan(
+            &pending,
+            &slots,
+            self.recovery.unwrap_or(RECOVERY).per_point,
+            second_seed(self.seed, replay.point, replay.state, point),
+        );
+        let second_digits = second.states.get(state).ok_or(Error::NoSuchState(replay))?;
+        let second_tree = pending.image(&self.model, &slots, second_digits);
+        report.recovery_crash_points = 1;
+        report.recovery_states_checked = 1;
+        match (at.check)(second_tree.clone()).0 {
+            Ok(()) => Ok(report),
+            Err(message) => {
+                let (lost, trace) = describe(
+                    &recovery,
+                    &pending,
+                    &slots,
+                    second_digits,
+                    point,
+                    "recovery operation",
+                );
+                let crash = RecoveryCrash {
+                    point,
+                    operations: recovery.len(),
+                    at: cut_at.what.clone(),
+                    lost,
+                    trace,
+                };
+                Err(Error::Failed(Box::new(self.failure(
+                    at,
+                    digits,
+                    message,
+                    replay,
+                    second_tree,
+                    Some(crash),
+                ))))
+            }
+        }
+    }
+
+    /// Cuts the recovery the check did on `base`, a crash state of the
+    /// workload that passed: checks the states of a second crash, within
+    /// `share` checks. Returns the first that fails, reduced.
     #[allow(clippy::too_many_arguments)]
+    fn cut_recovery(
+        &self,
+        cuts: &mut Cuts,
+        report: &mut Report,
+        at: &At<'_>,
+        seen: &HashSet<(usize, u128)>,
+        base: &Tree,
+        recovery: &[Event],
+        share: usize,
+        state: usize,
+    ) -> Option<Cut> {
+        // Recovery's crash points: after each operation that changes the
+        // disk. A crash just after a sync leaves nothing that a crash at
+        // the point before it could not.
+        let mut pending = Pending::new(base.clone());
+        let mut points: Vec<(usize, Pending, Vec<Slot>, explore::Plan)> = Vec::new();
+        for (q, event) in recovery.iter().enumerate() {
+            pending.advance(q, event, &self.model);
+            if !matches!(event.op, Op::File { .. } | Op::Name(_)) {
+                continue;
+            }
+            let slots = pending.slots(&self.model);
+            let plan = explore::plan(
+                &pending,
+                &slots,
+                cuts.budget.per_point,
+                second_seed(self.seed, at.point, state, q),
+            );
+            points.push((q, pending.clone(), slots, plan));
+        }
+        if points.is_empty() {
+            return None;
+        }
+        let mut complete = points.iter().all(|p| p.3.complete);
+        let mut order: Vec<(usize, usize)> = points
+            .iter()
+            .enumerate()
+            .flat_map(|(i, p)| (0..p.3.states.len()).map(move |s| (i, s)))
+            .collect();
+        if order.len() > share {
+            // More second crashes than this state's share: shuffle them by
+            // the seed and check as many as the share allows.
+            let mut rng = Rng::new(second_seed(self.seed, at.point, state, usize::MAX));
+            for i in (1..order.len()).rev() {
+                let j = rng.below(i as u64 + 1) as usize;
+                order.swap(i, j);
+            }
+        }
+        let mut visited = vec![false; points.len()];
+        let mut spent = 0usize;
+        let mut found = None;
+        for (i, s) in order {
+            let Some((q, pending, slots, plan)) = points.get(i) else {
+                continue;
+            };
+            let Some(digits) = plan.states.get(s) else {
+                continue;
+            };
+            let tree = pending.image(&self.model, slots, digits);
+            let key = (at.passed, tree.digest());
+            if let Some(v) = visited.get_mut(i) {
+                *v = true;
+            }
+            if seen.contains(&key) || cuts.seen.contains(&key) {
+                continue;
+            }
+            if spent >= share || cuts.left == 0 {
+                complete = false;
+                break;
+            }
+            let _ = cuts.seen.insert(key);
+            spent += 1;
+            cuts.left -= 1;
+            report.recovery_states_checked += 1;
+            let Err(message) = (at.check)(tree).0 else {
+                continue;
+            };
+            let fails = |digits: &[u32]| {
+                (at.check)(pending.image(&self.model, slots, digits))
+                    .0
+                    .err()
+            };
+            let (digits, message) = reduce(slots, digits.clone(), message, fails);
+            found = Some(Cut {
+                point: *q,
+                state: s,
+                digits,
+                message,
+                pending: pending.clone(),
+                slots: slots.clone(),
+            });
+            break;
+        }
+        report.recovery_crash_points += visited.iter().filter(|v| **v).count();
+        if !complete {
+            report.recovery_exhaustive = false;
+        }
+        found
+    }
+
+    /// Runs the check on the workload crash state `first`. When it passes
+    /// and recovery starts with the same operations as `like`, returns
+    /// recovery's pending state after them and the choices a crash has
+    /// there.
+    fn recut(&self, at: &At<'_>, first: &[u32], like: &[Event]) -> Option<(Pending, Vec<Slot>)> {
+        let base = at.pending.image(&self.model, at.slots, first);
+        let (outcome, recovery) = (at.check)(base.clone());
+        let same = outcome.is_ok()
+            && recovery.len() >= like.len()
+            && recovery.iter().zip(like).all(|(a, b)| a.what == b.what);
+        if !same {
+            return None;
+        }
+        let mut pending = Pending::new(base);
+        for (q, event) in recovery.iter().enumerate().take(like.len()) {
+            pending.advance(q, event, &self.model);
+        }
+        let slots = pending.slots(&self.model);
+        Some((pending, slots))
+    }
+
+    /// The failure of a second crash. Restores what the first crash took as
+    /// far as recovery still does the same operations and the same second
+    /// crash still fails, then describes both crashes.
+    fn twice(
+        &self,
+        at: &At<'_>,
+        digits: &[u32],
+        state: usize,
+        recovery: &[Event],
+        cut: Cut,
+    ) -> Failure {
+        let like = recovery.get(..=cut.point).unwrap_or(recovery);
+        let fits = |slots: &[Slot]| {
+            slots.len() == cut.digits.len()
+                && slots.iter().zip(&cut.digits).all(|(s, d)| *d < s.radix())
+        };
+        let again = |first: &[u32]| -> Option<String> {
+            let (pending, slots) = self.recut(at, first, like)?;
+            if !fits(&slots) {
+                return None;
+            }
+            (at.check)(pending.image(&self.model, &slots, &cut.digits))
+                .0
+                .err()
+        };
+        let (first, message) = reduce(at.slots, digits.to_vec(), cut.message.clone(), again);
+        let (pending, slots) = self
+            .recut(at, &first, like)
+            .filter(|(_, slots)| fits(slots))
+            .unwrap_or((cut.pending, cut.slots));
+        let tree = pending.image(&self.model, &slots, &cut.digits);
+        let (lost, trace) = describe(
+            recovery,
+            &pending,
+            &slots,
+            &cut.digits,
+            cut.point,
+            "recovery operation",
+        );
+        let crash = RecoveryCrash {
+            point: cut.point,
+            operations: recovery.len(),
+            at: recovery
+                .get(cut.point)
+                .map(|e| e.what.clone())
+                .unwrap_or_default(),
+            lost,
+            trace,
+        };
+        self.failure(
+            at,
+            &first,
+            message,
+            Replay::new(at.point, state).during_recovery(cut.point, cut.state),
+            tree,
+            Some(crash),
+        )
+    }
+
     fn failure(
         &self,
-        events: &[Event],
-        pending: &Pending,
-        slots: &[Slot],
+        at: &At<'_>,
         digits: &[u32],
-        point: usize,
-        acknowledged: usize,
         message: String,
         replay: Replay,
         tree: Tree,
+        recovery: Option<RecoveryCrash>,
     ) -> Failure {
-        let fates = fates(pending, slots, digits);
-        let mut lost = Vec::new();
-        let mut trace = Vec::new();
-        let first = point.saturating_sub(39);
-        if first > 0 {
-            trace.push(format!("... {first} earlier operations"));
-        }
-        for (index, event) in events.iter().enumerate().take(point + 1) {
-            let fate = fates.get(&index).map(String::as_str);
-            let status = match (&event.op, fate) {
-                (Op::Ack | Op::SyncFile { .. } | Op::SyncDir { .. }, _) => "",
-                (_, None) => "durable",
-                (_, Some("kept")) => "pending, reached the disk",
-                (_, Some(f)) if f.starts_with("torn") => "pending, TORN",
-                (_, Some(_)) => "pending, LOST",
-            };
-            if let Some(fate) = fate.filter(|f| *f != "kept") {
-                lost.push(format!("operation {index}: {} ({fate})", event.what));
-            }
-            if index >= first {
-                trace.push(format!("{index:>4}  {:<44} {status}", event.what));
-            }
-        }
+        let (lost, trace) = describe(
+            at.events,
+            at.pending,
+            at.slots,
+            digits,
+            at.point,
+            "operation",
+        );
         let names = match self.model.names() {
             Names::Strict => "a name is durable when its directory is synced",
             Names::Ordered => "names are durable in order at any sync",
         };
         Failure {
             message,
-            point,
-            operations: events.len(),
-            at: events
-                .get(point)
+            point: at.point,
+            operations: at.events.len(),
+            at: at
+                .events
+                .get(at.point)
                 .map(|e| e.what.clone())
                 .unwrap_or_default(),
-            acknowledged,
+            acknowledged: at.passed,
             lost,
             trace,
             replay: Some(replay),
@@ -719,20 +1221,145 @@ impl Outage {
             rules: format!("{}-byte blocks; {names}", self.model.block_size()),
             image: Some(Image { tree }),
             kept_at: None,
+            recovery,
         }
     }
 }
 
-/// Runs the check on one crash state mounted at `root`.
-fn check_tree<A, C, EC>(root: &Path, tree: Tree, acked: &[A], check: &C) -> Result<(), String>
+/// One crash point of the workload, and what checking a state there needs.
+struct At<'a> {
+    events: &'a [Event],
+    pending: &'a Pending,
+    slots: &'a [Slot],
+    point: usize,
+    /// Acknowledgements pushed up to this point.
+    passed: usize,
+    /// Runs the check on a disk with those acknowledgements: its verdict,
+    /// and the operations it did on the disk.
+    check: &'a dyn Fn(Tree) -> (Result<(), String>, Vec<Event>),
+}
+
+/// The budget of second crashes, spread over the run.
+struct Cuts {
+    budget: Budget,
+    /// Checks left.
+    left: usize,
+    /// An upper bound of the workload crash states still to come.
+    states_left: usize,
+    rng: Rng,
+    /// States checked after a second crash, with their acknowledgements.
+    seen: HashSet<(usize, u128)>,
+}
+
+impl Cuts {
+    /// The next workload crash state's share of the checks left: an even
+    /// split, the remainder handed out by the seed.
+    fn share(&mut self) -> usize {
+        let states = self.states_left.max(1);
+        let mut share = self.left / states;
+        let extra = (self.left % states) as u64;
+        if self.rng.below(states as u64) < extra {
+            share = share.saturating_add(1);
+        }
+        self.states_left = self.states_left.saturating_sub(1);
+        share
+    }
+}
+
+/// A second crash that fails the check.
+struct Cut {
+    /// The crash point among recovery's operations.
+    point: usize,
+    /// The state's number at that point, as first found.
+    state: usize,
+    /// Its choices, reduced.
+    digits: Vec<u32>,
+    message: String,
+    pending: Pending,
+    slots: Vec<Slot>,
+}
+
+/// The seed of the states of a second crash after recovery operation `q`,
+/// for the workload state `state` at `point`.
+fn second_seed(seed: u64, point: usize, state: usize, q: usize) -> u64 {
+    let a = Rng::new(seed ^ (point as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).next();
+    let b = Rng::new(a ^ (state as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)).next();
+    b ^ (q as u64).wrapping_mul(0x1656_67B1_9E37_79F9)
+}
+
+/// An upper bound of the crash states the record gives within `budget`.
+fn states_ahead(events: &[Event], model: &Model, budget: Budget) -> usize {
+    let mut pending = Pending::new(Tree::empty());
+    let mut acknowledged = false;
+    let mut states = 0usize;
+    for (point, event) in events.iter().enumerate() {
+        pending.advance(point, event, model);
+        acknowledged |= matches!(event.op, Op::Ack);
+        if !acknowledged {
+            continue;
+        }
+        let here = explore::count(&pending.slots(model)).min(budget.per_point as u128);
+        states = states.saturating_add(usize::try_from(here).unwrap_or(usize::MAX));
+        if states >= budget.total {
+            return budget.total;
+        }
+    }
+    states
+}
+
+/// What a crash just after operation `point` took, one line each, and the
+/// operations up to it with what became of them.
+fn describe(
+    events: &[Event],
+    pending: &Pending,
+    slots: &[Slot],
+    digits: &[u32],
+    point: usize,
+    label: &str,
+) -> (Vec<String>, Vec<String>) {
+    let fates = fates(pending, slots, digits);
+    let mut lost = Vec::new();
+    let mut trace = Vec::new();
+    let first = point.saturating_sub(39);
+    if first > 0 {
+        trace.push(format!("... {first} earlier operations"));
+    }
+    for (index, event) in events.iter().enumerate().take(point + 1) {
+        let fate = fates.get(&index).map(String::as_str);
+        let status = match (&event.op, fate) {
+            (Op::Ack | Op::SyncFile { .. } | Op::SyncDir { .. }, _) => "",
+            (_, None) => "durable",
+            (_, Some("kept")) => "pending, reached the disk",
+            (_, Some(f)) if f.starts_with("torn") => "pending, TORN",
+            (_, Some(_)) => "pending, LOST",
+        };
+        if let Some(fate) = fate.filter(|f| *f != "kept") {
+            lost.push(format!("{label} {index}: {} ({fate})", event.what));
+        }
+        if index >= first {
+            trace.push(format!("{index:>4}  {:<44} {status}", event.what));
+        }
+    }
+    (lost, trace)
+}
+
+/// Runs the check on one crash state mounted at `root`: its verdict, and
+/// the operations it did on the disk.
+fn check_tree<A, C, EC>(
+    root: &Path,
+    tree: Tree,
+    acked: &[A],
+    check: &C,
+) -> (Result<(), String>, Vec<Event>)
 where
     C: Fn(&Path, &[A]) -> Result<(), EC>,
     EC: fmt::Display,
 {
     let mount = Mount::new(root.to_path_buf(), tree);
     let outcome = catch_unwind(AssertUnwindSafe(|| check(root, acked)));
+    let events = mount.0.take_events();
     drop(mount);
-    match outcome {
+    let verdict = match outcome {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(e.to_string()),
         Err(panic) => {
@@ -743,7 +1370,8 @@ where
                 .unwrap_or("(no message)");
             Err(format!("the check panicked: {text}"))
         }
-    }
+    };
+    (verdict, events)
 }
 
 /// Restores what the crash took, piece by piece, keeping each restoration
@@ -915,4 +1543,73 @@ where
     EC: fmt::Display,
 {
     Outage::new().run(workload, check)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cuts(left: usize, states: usize) -> Cuts {
+        Cuts {
+            budget: Budget::new(4, left),
+            left,
+            states_left: states,
+            rng: Rng::new(1),
+            seen: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn test_shares_add_up_to_the_budget_in_even_parts() {
+        let mut cuts = cuts(1_000, 300);
+        let shares: Vec<usize> = (0..300)
+            .map(|_| {
+                let share = cuts.share();
+                cuts.left -= share;
+                share
+            })
+            .collect();
+        assert_eq!(shares.iter().sum::<usize>(), 1_000);
+        assert!(shares.iter().all(|s| (2..=5).contains(s)), "{shares:?}");
+    }
+
+    #[test]
+    fn test_a_budget_smaller_than_the_run_is_not_spent_on_its_first_states() {
+        let mut cuts = cuts(10, 200);
+        let shares: Vec<usize> = (0..200)
+            .map(|_| {
+                let share = cuts.share();
+                cuts.left -= share;
+                share
+            })
+            .collect();
+        assert_eq!(shares.iter().sum::<usize>(), 10);
+        assert!(shares.iter().all(|s| *s <= 1));
+        assert!(shares[100..].iter().sum::<usize>() >= 2, "{shares:?}");
+    }
+
+    #[test]
+    fn test_an_unspent_share_goes_back_to_the_states_that_follow() {
+        let mut spread = cuts(100, 10);
+        // Nine states spend nothing; the last may spend all of it.
+        for _ in 0..9 {
+            let _ = spread.share();
+        }
+        assert_eq!(spread.share(), 100);
+        assert_eq!(cuts(usize::MAX, 0).share(), usize::MAX);
+    }
+
+    #[test]
+    fn test_second_seed_depends_on_every_part() {
+        let base = second_seed(1, 2, 3, 4);
+        assert_eq!(base, second_seed(1, 2, 3, 4));
+        for other in [
+            second_seed(9, 2, 3, 4),
+            second_seed(1, 9, 3, 4),
+            second_seed(1, 2, 9, 4),
+            second_seed(1, 2, 3, 9),
+        ] {
+            assert_ne!(base, other);
+        }
+    }
 }

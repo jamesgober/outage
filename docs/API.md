@@ -17,7 +17,7 @@
 
 <br>
 
-Version 0.1.0. Pre-1.0: the API may change in a minor version.
+Version 0.2.0. Pre-1.0: the API may change in a minor version.
 
 ## Table of Contents
 
@@ -31,6 +31,7 @@ Version 0.1.0. Pre-1.0: the API may change in a minor version.
   - [`Report`](#report)
   - [`Error`](#error)
   - [`Failure`](#failure)
+  - [`RecoveryCrash`](#recoverycrash)
   - [`Replay`](#replay)
   - [`Image`](#image)
 - [`outage::fs`](#outagefs)
@@ -69,7 +70,7 @@ where
 Runs `workload` once on a fresh simulated disk, then runs `check` on crash states of what it did, with the default rules (`Model::strict()`), the default `Budget` and seed 0.
 
 - `workload` receives the directory to build the store in and the `Acks` to push to. Its error ends the run as `Error::Workload`.
-- `check` receives the same directory as a crash left it, and the acknowledgements pushed before the crash. Returning `Err`, or panicking, fails that state.
+- `check` receives the same directory as a crash left it, and the acknowledgements pushed before the crash. Returning `Err`, or panicking, fails that state. If it writes to the disk (a store's recovery usually does), those writes are cut too and the check runs again on what a second crash leaves: see [`Outage::recovery`](#outage).
 - `A` is any type the test chooses for an acknowledgement.
 
 ```rust
@@ -101,9 +102,11 @@ A configured crash test. `Outage::new()` is the in-process backend with the defa
 
 | Method | Effect |
 |---|---|
-| `new()` | In-process backend, `Model::strict()`, `Budget::default()`, seed 0 |
+| `new()` | In-process backend, `Model::strict()`, `Budget::default()`, crashes during recovery within `Budget::new(16, 20_000)`, seed 0 |
 | `model(Model)` | The crash rules of the in-process backend |
 | `budget(Budget)` | How many states are checked |
+| `recovery(Budget)` | How many states of a second crash, during recovery, are checked |
+| `without_recovery_crashes()` | Run the check once per state and do not cut its writes |
 | `seed(u64)` | The seed of the random states |
 | `replay(Replay)` | Check only the one state a `Failure` named |
 | `kernel(Kernel)` | Use the Linux kernel backend |
@@ -119,7 +122,19 @@ let result = Outage::new()
     .run(workload, check);
 ```
 
-With `kernel`, `model` and `budget` do not apply; the kernel backend has its own settings on `Kernel`.
+With `kernel`, `model`, `budget` and `recovery` do not apply; the kernel backend has its own settings on `Kernel`.
+
+**Crashes during recovery.** When the check passes on a crash state, the operations it did there were recorded. outage cuts them like the workload's: after each of recovery's writes, length changes and name changes it builds the states a second crash could leave, and runs the check on each with the same acknowledgements. For `recovery(budget)`, `per_point` bounds the states at one crash point inside recovery and `total` bounds these checks over the run, spread evenly over the workload's crash states. One level: the recovery after the second crash is not cut again. A check that only reads has nothing to cut.
+
+```rust
+// Every state of the workload, and every second crash of each.
+let result = Outage::new()
+    .budget(Budget::exhaustive())
+    .recovery(Budget::exhaustive())
+    .run(workload, check);
+```
+
+A check that leaves something behind and later takes it for damage (a lock file it refuses to open twice, say) fails after a second crash. The report names the second crash, so it is easy to tell from a real loss. Make the check tolerate its own interrupted run, or call `without_recovery_crashes()`.
 
 ### `Acks`
 
@@ -182,8 +197,11 @@ What a run that found no failure covered. Fields:
 | `duplicates_skipped` | States skipped because the same disk was already checked against the same acknowledgements |
 | `exhaustive` | Whether every state of the model at every crash point was checked |
 | `seed` | The seed |
+| `recovery_crash_points` | Crash points inside recovery after which a second crash was tried, over all states |
+| `recovery_states_checked` | States of a second crash the check ran on |
+| `recovery_exhaustive` | Whether every second crash of every workload state was checked. `false` when a budget cut either exploration, and when crashes during recovery are off |
 
-`Display` prints them on one line.
+`Display` prints them on one line; the recovery counts appear when there are any.
 
 ### `Error`
 
@@ -193,7 +211,7 @@ What a run that found no failure covered. Fields:
 | `Workload(String)` | The workload returned an error | Fix the workload; nothing was checked |
 | `CheckFailsWithoutCrash(String)` | The check fails on the final disk with no crash | The workload and the check disagree; fix one of them |
 | `NoAcknowledgement` | Nothing was pushed | Push an acknowledgement |
-| `NoSuchState(Replay)` | `replay` named a state this run does not have | Use the seed and the workload of the run that failed |
+| `NoSuchState(Replay)` | `replay` named a state this run does not have | Use the seed, the workload, the model and the budgets of the run that failed |
 | `Unsupported(&str)` | The backend is not available here | Use the in-process backend |
 | `Io(io::Error)` | A step of the harness failed: a device command, a mount, an unreadable log | Read the message |
 
@@ -206,20 +224,52 @@ What a run that found no failure covered. Fields:
 | `message()` | What the check returned, or its panic message |
 | `point()` | The crash point: the crash happens just after this recorded operation (from 0) |
 | `acknowledged()` | How many acknowledgements preceded the crash |
-| `lost()` | One line per loss: a write lost or torn, a length not updated, a name change not made durable |
+| `lost()` | One line per loss: a write lost or torn, a length not updated, a name change not made durable. With a second crash, what the first one took |
+| `during_recovery()` | The second crash, when the failure needs one: a [`RecoveryCrash`](#recoverycrash) |
 | `replay()` | The state as first found, for `Outage::replay`; `None` on the kernel backend |
-| `image()` | The failing disk (in-process backend) |
+| `image()` | The failing disk (in-process backend); after a second crash, the disk that one left |
 | `kept_at()` | Where the failing device image was kept (kernel backend) |
 
-`Display` prints the whole report, including the recorded operations up to the crash with what became of each.
+`Display` prints the whole report, including the recorded operations up to the crash with what became of each. With a second crash it prints both crashes and recovery's operations as well.
+
+### `RecoveryCrash`
+
+The second crash of a failure that needs two. The first crash left a state the check accepted; a crash part-way through the recovery the check did on it left the state that fails.
+
+| Method | Returns |
+|---|---|
+| `point()` | The second crash point: just after this operation of recovery (from 0) |
+| `operations()` | How many operations recovery did on the first state when nothing cut it |
+| `lost()` | One line per loss among recovery's own pending operations |
+
+```rust
+if let Err(outage::Error::Failed(failure)) = result {
+    if let Some(second) = failure.during_recovery() {
+        eprintln!("recovery was cut after its operation {}", second.point());
+    }
+}
+```
 
 ### `Replay`
 
 ```rust
-pub struct Replay { pub point: usize, pub state: usize }
+#[non_exhaustive]
+pub struct Replay {
+    pub point: usize,
+    pub state: usize,
+    pub recovery: Option<(usize, usize)>,
+}
 ```
 
-One crash state of a run by number. `Outage::new().seed(s).replay(r).run(workload, check)` checks that state alone, given the same workload and the seed `s` the failure printed.
+One crash state of a run by number.
+
+| Item | Meaning |
+|---|---|
+| `Replay::new(point, state)` | State number `state` at crash point `point` of the workload |
+| `during_recovery(point, state)` | The state a second crash leaves: recovery ran on the first state and was cut after its own operation `point`, in state number `state` there |
+| `recovery` | The second crash as `(point, state)`, if there is one |
+
+`Outage::new().seed(s).replay(r).run(workload, check)` checks that state alone, given the same workload, the seed `s` the failure printed, and the model and budgets of the run that failed.
 
 ### `Image`
 

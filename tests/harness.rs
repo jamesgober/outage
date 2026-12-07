@@ -243,17 +243,11 @@ fn test_a_failure_replays_to_the_same_failure() {
     assert_eq!(again.point(), found.point());
     // A state the run does not have.
     let none = Outage::new()
-        .replay(Replay {
-            point: found.point(),
-            state: 9_999,
-        })
+        .replay(Replay::new(found.point(), 9_999))
         .run(workload(), check);
     assert!(matches!(none, Err(Error::NoSuchState(_))));
     let none = Outage::new()
-        .replay(Replay {
-            point: 9_999,
-            state: 0,
-        })
+        .replay(Replay::new(9_999, 0))
         .run(workload(), check);
     assert!(matches!(none, Err(Error::NoSuchState(_))));
 }
@@ -429,4 +423,193 @@ fn test_ordered_names_keep_a_prefix_of_all_name_changes() {
         "`three` never survives without `one`"
     );
     assert_eq!(strict.len(), 6);
+}
+
+// ----- crashes during recovery ---------------------------------------------------------
+
+/// Six acknowledged, synced records in `data`.
+fn six_records(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    let mut file = fs::File::create(dir.join("data"))?;
+    fs::File::open(dir)?.sync_all()?;
+    for i in 1..=6u8 {
+        file.write_all(&[i; 100])?;
+        file.sync_all()?;
+        acks.push(i);
+    }
+    Ok(())
+}
+
+/// A check whose "recovery" writes three unsynced 600-byte pieces to a
+/// scratch file: many second-crash states. `seen` receives, per call, the
+/// acknowledgements it was given and whether the scratch file was already
+/// there (so the call is on a state a second crash left).
+fn scribbling_check(
+    seen: &std::cell::RefCell<Vec<(usize, bool)>>,
+) -> impl Fn(&Path, &[u8]) -> Result<(), String> + '_ {
+    move |dir, acked| {
+        let scratch = dir.join("scratch");
+        let second = fs::metadata(&scratch).is_ok();
+        seen.borrow_mut().push((acked.len(), second));
+        let mut file = fs::File::create(&scratch).map_err(|e| e.to_string())?;
+        for piece in 1..=3u8 {
+            file.write_all(&[piece; 600]).map_err(|e| e.to_string())?;
+        }
+        let data = fs::read(dir.join("data")).map_err(|e| e.to_string())?;
+        if data.len() < acked.len() * 100 {
+            return Err(format!(
+                "{} records acknowledged, {} bytes",
+                acked.len(),
+                data.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn test_a_check_that_only_reads_has_no_second_crashes() {
+    let report = Outage::new()
+        .budget(Budget::exhaustive())
+        .run(unsynced(3), always_ok)
+        .unwrap();
+    assert_eq!(report.recovery_states_checked, 0);
+    assert_eq!(report.recovery_crash_points, 0);
+    // Nothing to cut, so nothing was left out.
+    assert!(report.exhaustive && report.recovery_exhaustive);
+    assert!(!report.to_string().contains("second crash"), "{report}");
+}
+
+#[test]
+fn test_recovery_budget_bounds_the_second_crashes_and_spreads_them() {
+    let seen = std::cell::RefCell::new(Vec::new());
+    let report = Outage::new()
+        .budget(Budget::exhaustive())
+        .recovery(Budget::new(8, 30))
+        .run(six_records, scribbling_check(&seen))
+        .unwrap();
+    assert!(report.exhaustive, "{report}");
+    assert!(!report.recovery_exhaustive, "{report}");
+    assert!(report.recovery_states_checked <= 30, "{report}");
+    assert!(report.recovery_states_checked >= 6, "{report}");
+    assert!(
+        report.to_string().contains("after a second crash"),
+        "{report}"
+    );
+    // The share is spread over the run: states late in the workload get
+    // second crashes too, not only the first ones.
+    let seen = seen.borrow();
+    for acked in [1usize, 6] {
+        assert!(
+            seen.iter().any(|(a, second)| *a == acked && *second),
+            "no second crash with {acked} acknowledged: {seen:?}"
+        );
+    }
+}
+
+#[test]
+fn test_every_second_crash_is_checked_when_the_budgets_allow() {
+    let seen = std::cell::RefCell::new(Vec::new());
+    let report = Outage::new()
+        .budget(Budget::exhaustive())
+        .recovery(Budget::exhaustive())
+        .run(six_records, scribbling_check(&seen))
+        .unwrap();
+    assert!(report.exhaustive && report.recovery_exhaustive, "{report}");
+    assert!(report.recovery_states_checked > 12, "{report}");
+    let second = seen.borrow().iter().filter(|(_, second)| *second).count();
+    assert!(second > 0);
+}
+
+#[test]
+fn test_second_crashes_are_the_same_for_the_same_seed() {
+    let visit = |seed: u64| {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let report = Outage::new()
+            .seed(seed)
+            .recovery(Budget::new(4, 40))
+            .run(six_records, scribbling_check(&seen))
+            .unwrap();
+        (report, seen.into_inner())
+    };
+    assert_eq!(visit(3), visit(3));
+    let (report, _) = visit(4);
+    assert_eq!(report.seed, 4);
+}
+
+#[test]
+fn test_without_recovery_crashes_the_check_runs_once_per_state() {
+    let seen = std::cell::RefCell::new(Vec::new());
+    let report = Outage::new()
+        .without_recovery_crashes()
+        .run(six_records, scribbling_check(&seen))
+        .unwrap();
+    assert_eq!(report.recovery_states_checked, 0);
+    assert!(!report.recovery_exhaustive);
+    assert!(seen.borrow().iter().all(|(_, second)| !*second));
+    // One call on the final disk without a crash, one per state.
+    assert_eq!(seen.borrow().len(), report.states_checked + 1);
+}
+
+#[test]
+fn test_a_check_that_trips_over_its_own_interrupted_run_is_reported_as_such() {
+    // The check leaves a lock file behind and refuses to run when it finds
+    // one. Run once per state that is fine; after a second crash the lock
+    // file of the interrupted run is there. outage reports it as a failure
+    // of the second crash: the store (here, the check) cannot recover from
+    // its own interrupted recovery.
+    let workload = |dir: &Path, acks: &mut Acks<u8>| {
+        fs::write(dir.join("data"), b"x")?;
+        fs::File::open(dir.join("data"))?.sync_all()?;
+        fs::File::open(dir)?.sync_all()?;
+        acks.push(1);
+        std::io::Result::Ok(())
+    };
+    let check = |dir: &Path, _: &[u8]| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join("lock"))
+            .map(|_| ())
+            .map_err(|e| format!("locked: {}", e.kind()))
+    };
+    let Err(Error::Failed(failure)) = outage::check(workload, check) else {
+        panic!("the stale lock must be found");
+    };
+    let second = failure.during_recovery().expect("a second crash");
+    assert_eq!(second.point(), 0);
+    assert_eq!(second.operations(), 1);
+    assert!(second.lost().is_empty(), "{failure}");
+    assert!(failure.image().unwrap().read("lock").is_some());
+    assert!(
+        Outage::new()
+            .without_recovery_crashes()
+            .run(workload, check)
+            .is_ok()
+    );
+}
+
+#[test]
+fn test_replay_of_a_second_crash_the_run_does_not_have_is_refused() {
+    let seen = std::cell::RefCell::new(Vec::new());
+    let report = Outage::new()
+        .without_recovery_crashes()
+        .run(six_records, scribbling_check(&seen))
+        .unwrap();
+    assert!(report.crash_points > 0);
+    // Crash point 4 is the first acknowledgement; its state 0 exists.
+    let first = Replay::new(4, 0);
+    for missing in [
+        first.during_recovery(99, 0),
+        first.during_recovery(1, 9_999),
+    ] {
+        let result = Outage::new()
+            .replay(missing)
+            .run(six_records, scribbling_check(&seen));
+        assert!(matches!(result, Err(Error::NoSuchState(r)) if r == missing));
+    }
+    let one = Outage::new()
+        .replay(first.during_recovery(1, 0))
+        .run(six_records, scribbling_check(&seen))
+        .unwrap();
+    assert_eq!((one.states_checked, one.recovery_states_checked), (1, 1));
 }

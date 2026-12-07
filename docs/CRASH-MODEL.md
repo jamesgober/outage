@@ -29,6 +29,7 @@ A pass from outage means: no explored state of the model breaks the rule "what w
   - [Names, strict rule](#names-strict-rule)
   - [Names, ordered rule](#names-ordered-rule)
   - [Which states are explored](#which-states-are-explored)
+  - [A second crash, during recovery](#a-second-crash-during-recovery)
   - [What a failure report is](#what-a-failure-report-is)
   - [What the in-process backend cannot model](#what-the-in-process-backend-cannot-model)
 - [Kernel backend](#kernel-backend)
@@ -46,6 +47,8 @@ Two consequences:
 
 - Crash points before the first acknowledgement are not checked. Push one as soon as the store exists.
 - Before any crash state, the check is run on the final disk with every acknowledgement. If that fails, the run stops: the workload and the check disagree, and no crash state would mean anything.
+
+The check usually reopens the store, and reopening is the store's recovery. If recovery writes to the disk, the in-process backend treats those writes as a second workload and cuts them as well: see [A second crash, during recovery](#a-second-crash-during-recovery). So the check can run twice on what is almost the same disk, and it must not take what its own interrupted run left behind for damage.
 
 A check can be more than "these records exist". Push a value before an operation as well as after it ("about to replace X by Y", "replaced") and the check can accept either outcome while the operation is in flight and exactly one afterwards.
 
@@ -132,13 +135,32 @@ At a crash point the choices are independent: one per touched block (how many of
 
 Everything depends on the recorded sequence and the seed alone.
 
+### A second crash, during recovery
+
+A store that repairs itself when it is opened writes during recovery: it cuts a torn tail off, rebuilds an index, folds a journal into a data file. Those writes can be interrupted by a second power cut, and the store has to come back from that too.
+
+When the check passes on a crash state of the workload, the operations it did on that state were recorded like the workload's. outage then starts from that crash state as the durable disk, takes the check's operations as pending in the order they happened, and applies the same rules as above: blocks, length, file sync, names. Each state this gives is a disk a second crash could leave. The check runs on it with the same acknowledgements as before, because nothing new was acknowledged in between.
+
+- **Crash points.** After each of recovery's writes, length changes and name changes. A crash just after a sync leaves nothing that a crash at the point before it could not, so syncs are not crash points of their own.
+- **A check that only reads** records nothing, has no second crash, and costs nothing more.
+- **Budget.** `Outage::recovery(Budget)`: `per_point` bounds the states at one crash point inside recovery, `total` bounds these checks over the whole run. The default is 16 and 20,000. The total is spread evenly over the workload's crash states, so it is not spent on the first ones: each state gets an equal share of what is left, and when the share does not cover all of its second crashes, a seeded shuffle picks which are checked.
+- **Duplicates.** A second-crash state with the same files, bytes and names as a state already checked against the same acknowledgements is not checked again. A second crash that takes everything recovery did is the first state itself.
+- **One level.** The recovery that runs after the second crash is not cut again.
+- **Off switch.** `Outage::without_recovery_crashes()` runs the check once per state, as version 0.1 did.
+
+`Report::recovery_states_checked` and `Report::recovery_crash_points` count this work. `Report::recovery_exhaustive` is `true` only when every state of the workload had every one of its second crashes checked.
+
+A failure found this way says so. It reports the first crash (which passed), the point inside recovery where the second crash came, what the second crash took of recovery's pending operations, and both sequences of operations. The second crash is reduced the same way as a first one. The first crash is reduced as far as recovery still does the same operations and the same second crash still fails.
+
+What this does not cover: recovery that is correct for one second crash and wrong for two; and the kernel backend, where the check still runs once per state.
+
 ### What a failure report is
 
 Crash points are walked in order, so the reported one is the earliest at which an explored state fails. The failing state is then reduced: what the crash took is restored piece by piece, first a file at a time and then one choice at a time, and a restoration is kept if the check still fails. The report lists the losses that are left.
 
 That is the shortest prefix of the recorded operations and a set of losses at its end, none of which can be dropped on its own. It is not the smallest possible workload: outage cannot take operations out of the middle of what the store did.
 
-`Failure::replay` names the state as it was first found. `Outage::replay` with the same seed runs that one state again.
+`Failure::replay` names the state as it was first found. `Outage::replay` with the same seed, model and budgets runs that one state again. For a failure with a second crash it names both: `Replay::new(point, state).during_recovery(point, state)`.
 
 ### What the in-process backend cannot model
 
@@ -150,7 +172,7 @@ That is the shortest prefix of the recorded operations and a set of losses at it
 - Stale or garbage bytes in a grown file, as a file system that exposes unwritten blocks could show.
 - Hard links, symbolic links, permissions, timestamps, file locks.
 - Windows sharing rules.
-- A crash during recovery. The check's own writes are applied to the crash state and are not themselves explored.
+- A crash during the recovery that follows a second crash. One level of crash during recovery is explored, not two.
 - Thread interleavings. Operations are recorded in the order the disk saw them. A workload that writes from several threads may record a different order on another run; the states of one recorded order are repeatable.
 
 ## Kernel backend
@@ -186,6 +208,7 @@ The reader and the replay do not need the device: `Log::open` and `Replayer::run
 - How a physical device differs from a loop device.
 - A tear inside one logged write, unless `tears` is set; a tear inside a sector, never.
 - Injected device errors. A `dm-error` or `dm-flakey` scenario is not part of this version.
+- A crash during recovery. On this backend the check runs once per state and its own writes are not cut.
 
 ## By platform
 
@@ -201,4 +224,4 @@ The in-process model is the same everywhere. What differs by platform is the cod
 
 - **A drive that lies about a flush.** A device that acknowledges a flush and then loses the data is found only by cutting real power to real hardware, many times.
 - **Bit rot, misdirected writes, latent sector errors.**
-- **What happens after the crash state is recovered.** The check runs once per state.
+- **What happens after the store has recovered.** The check sees the store as recovery left it, and on the in-process backend as a second crash during recovery left it. Nothing runs the store further from there.

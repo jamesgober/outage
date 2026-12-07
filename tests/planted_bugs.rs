@@ -9,7 +9,7 @@ mod toys;
 use std::path::Path;
 
 use outage::{Acks, Budget, Error, Failure, Model, Outage, Report, failpoint};
-use toys::{CellFlavor, Log, LogFlavor, PageFlavor};
+use toys::{CellFlavor, FoldFlavor, Log, LogFlavor, PageFlavor};
 
 fn failed(result: Result<Report, Error>) -> Box<Failure> {
     match result {
@@ -287,4 +287,115 @@ fn test_torn_header_needs_a_tear_to_be_seen() {
         )
         .unwrap();
     assert!(report.exhaustive);
+}
+
+// ----- the journal folded at open: a bug only a crash during recovery shows --------------
+
+fn fold_workload() -> impl FnOnce(&Path, &mut Acks<u64>) -> std::io::Result<()> {
+    |dir, acks| {
+        let mut journal = toys::fold_create(dir)?;
+        for index in 0..4u64 {
+            toys::fold_append(&mut journal, index, index + 100)?;
+            acks.push(index + 100);
+        }
+        Ok(())
+    }
+}
+
+/// Opening the store runs its recovery, which rewrites the data file. Every
+/// acknowledged value is then in it, in order from the start.
+fn fold_check(flavor: FoldFlavor) -> impl Fn(&Path, &[u64]) -> Result<(), String> {
+    move |dir, acked| {
+        let found =
+            toys::fold_open(dir, flavor).map_err(|e| format!("the store does not open: {e}"))?;
+        match acked
+            .iter()
+            .zip(found.iter().chain(std::iter::repeat(&0)))
+            .find(|(a, f)| a != f)
+        {
+            None => Ok(()),
+            Some((want, _)) => Err(format!(
+                "value {want} was acknowledged and is gone: found {found:?}"
+            )),
+        }
+    }
+}
+
+#[test]
+fn test_careful_fold_passes_every_state_and_every_second_crash() {
+    let report = Outage::new()
+        .budget(Budget::exhaustive())
+        .recovery(Budget::exhaustive())
+        .run(fold_workload(), fold_check(FoldFlavor::Careful))
+        .unwrap();
+    assert!(report.exhaustive, "{report}");
+    assert!(report.recovery_exhaustive, "{report}");
+    assert!(report.recovery_states_checked > 0, "{report}");
+    assert!(report.recovery_crash_points > 0, "{report}");
+}
+
+#[test]
+fn test_truncate_before_sync_passes_when_recovery_is_never_cut() {
+    // Recovery that runs to its end leaves nothing wrong: with crashes
+    // during recovery off, every state of the model passes.
+    let report = Outage::new()
+        .budget(Budget::exhaustive())
+        .without_recovery_crashes()
+        .run(fold_workload(), fold_check(FoldFlavor::TruncatesBeforeSync))
+        .unwrap();
+    assert!(report.exhaustive, "{report}");
+    assert_eq!(report.recovery_states_checked, 0);
+    assert!(!report.recovery_exhaustive);
+}
+
+#[test]
+fn test_truncate_before_sync_is_caught_by_a_crash_during_recovery() {
+    let run = || outage::check(fold_workload(), fold_check(FoldFlavor::TruncatesBeforeSync));
+    let failure = failed(run());
+    assert!(
+        failure.message().contains("acknowledged and is gone"),
+        "{failure}"
+    );
+    let second = failure
+        .during_recovery()
+        .expect("the failure needs a second crash");
+    // The second crash took recovery's writes of the data file and kept the
+    // emptied journal.
+    assert!(
+        second.lost().iter().any(|l| l.contains("write data")),
+        "{failure}"
+    );
+    assert!(
+        !second.lost().iter().any(|l| l.contains("journal")),
+        "{failure}"
+    );
+    let text = failure.to_string();
+    assert!(text.contains("a crash during recovery"), "{text}");
+    assert!(text.contains("second crash:"), "{text}");
+    assert!(text.contains(".during_recovery("), "{text}");
+
+    // The same run finds the same state.
+    let again = failed(run());
+    assert_eq!(again.replay(), failure.replay());
+    assert_eq!(again.to_string(), text);
+
+    // And the state it names fails alone.
+    let replay = failure.replay().unwrap();
+    assert!(replay.recovery.is_some());
+    let alone = failed(
+        Outage::new()
+            .replay(replay)
+            .run(fold_workload(), fold_check(FoldFlavor::TruncatesBeforeSync)),
+    );
+    assert_eq!(alone.message(), failure.message());
+    assert_eq!(
+        alone.during_recovery().map(|c| c.point()),
+        Some(replay.recovery.unwrap().0)
+    );
+    // The first crash alone, without the second, passes.
+    let first_only = Outage::new()
+        .replay(outage::Replay::new(replay.point, replay.state))
+        .run(fold_workload(), fold_check(FoldFlavor::TruncatesBeforeSync))
+        .unwrap();
+    assert_eq!(first_only.states_checked, 1);
 }

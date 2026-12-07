@@ -1,4 +1,4 @@
-//! Three small stores, each with a careful version and versions that carry
+//! Four small stores, each with a careful version and versions that carry
 //! one well-known durability bug. The tests in `tests/planted_bugs.rs` show
 //! that outage passes the careful ones and catches every bug; the example
 //! `planted_bugs` prints the reports.
@@ -248,4 +248,95 @@ pub fn page_get(dir: &Path, flavor: PageFlavor) -> io::Result<(u64, bool)> {
             Ok((version, page_version(&page) == Some(version)))
         }
     }
+}
+
+// ----- a journal folded into a data file when the store is opened ----------------------
+
+/// How a [`fold_open`] orders the steps of its recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldFlavor {
+    /// Write the journal's values into the data file, sync the data file,
+    /// and only then empty the journal.
+    Careful,
+    /// Bug: the journal is emptied before the rebuilt data file is synced.
+    /// Nothing is wrong while recovery runs to its end. A power cut during
+    /// recovery can leave the empty journal on disk and not the data.
+    TruncatesBeforeSync,
+}
+
+/// A journal record is 24 bytes: the value's index, the value, and a check
+/// word over both.
+const ENTRY: usize = 24;
+
+/// Creates the store: an empty data file and an empty journal, both durable.
+pub fn fold_create(dir: &Path) -> io::Result<fs::File> {
+    fs::File::create(dir.join("data"))?.sync_all()?;
+    let journal = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(dir.join("journal"))?;
+    journal.sync_all()?;
+    sync_dir(dir)?;
+    Ok(journal)
+}
+
+/// Appends value number `index` to the journal. When this returns `Ok` the
+/// store claims the value survives a power cut.
+pub fn fold_append(journal: &mut fs::File, index: u64, value: u64) -> io::Result<()> {
+    let mut entry = [0u8; ENTRY];
+    entry[..8].copy_from_slice(&index.to_le_bytes());
+    entry[8..16].copy_from_slice(&value.to_le_bytes());
+    entry[16..].copy_from_slice(&(index ^ value ^ SALT).to_le_bytes());
+    journal.write_all(&entry)?;
+    journal.sync_data()
+}
+
+/// Recovery: folds the journal into the data file, empties the journal, and
+/// returns the values the data file holds, up to the first that is not
+/// valid. This is the only code that writes the data file.
+pub fn fold_open(dir: &Path, flavor: FoldFlavor) -> io::Result<Vec<u64>> {
+    let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap_or_default());
+    let journal_bytes = fs::read(dir.join("journal"))?;
+    let mut entries = Vec::new();
+    for entry in journal_bytes.chunks_exact(ENTRY) {
+        let (index, value) = (word(&entry[..8]), word(&entry[8..16]));
+        if index ^ value ^ SALT != word(&entry[16..]) {
+            break;
+        }
+        entries.push((index, value));
+    }
+    if !journal_bytes.is_empty() {
+        let mut data = fs::OpenOptions::new().write(true).open(dir.join("data"))?;
+        for (index, value) in &entries {
+            let mut record = [0u8; 16];
+            record[..8].copy_from_slice(&value.to_le_bytes());
+            record[8..].copy_from_slice(&(value ^ SALT).to_le_bytes());
+            let _ = data.seek(SeekFrom::Start(index * 16))?;
+            data.write_all(&record)?;
+        }
+        let journal = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("journal"))?;
+        match flavor {
+            FoldFlavor::Careful => {
+                data.sync_all()?;
+                journal.set_len(0)?;
+                journal.sync_all()?;
+            }
+            FoldFlavor::TruncatesBeforeSync => {
+                journal.set_len(0)?;
+                journal.sync_all()?;
+                data.sync_all()?;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for record in fs::read(dir.join("data"))?.chunks_exact(16) {
+        let value = word(&record[..8]);
+        if value ^ SALT != word(&record[8..]) {
+            break;
+        }
+        out.push(value);
+    }
+    Ok(out)
 }
