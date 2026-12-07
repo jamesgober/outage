@@ -13,8 +13,8 @@
 //! one's file system busy, and a crash in one does not end the run.
 //!
 //! When a target fails its check, this program prints only that one did,
-//! unless `--show-failures` is given; `--failures FILE` writes which one and
-//! its report to a file instead. docs/SURVEY.md says why.
+//! unless `--show-failures` is given; `--failures FILE` writes the whole
+//! result to a file instead. docs/SURVEY.md says why.
 
 mod common;
 mod targets;
@@ -62,7 +62,8 @@ enum Run {
         work: String,
         mount: String,
         show_failures: bool,
-        /// Where a failure's name and report go when they are not printed.
+        /// Where the whole result goes when a failure keeps it from being
+        /// printed.
         failures: Option<String>,
     },
 }
@@ -162,38 +163,13 @@ fn all(run: &Run, names: &[String]) -> Result<ExitCode, String> {
             println!("{}: the run did not reach a verdict: {e}", target.id);
         }
     }
-    if failed > 0 && !show_failures {
-        if let Run::Kernel {
-            failures: Some(path),
-            ..
-        } = run
-        {
-            let mut text = String::new();
-            for (target, verdict) in &rows {
-                if let Verdict::Fail { message, report } = verdict {
-                    text.push_str(&format!(
-                        "== {} ({}), {what}\n{message}\n\n{report}\n\n",
-                        target.id,
-                        versions(target)
-                    ));
-                }
-            }
-            std::fs::write(path, text).map_err(|e| format!("{path}: {e}"))?;
-        }
-        println!(
-            "{what}: {passed} passed, {failed} failed the check, {errors} did not reach a verdict."
-        );
-        println!(
-            "Which ones is not printed here: the maintainer of a crate hears of a failure first."
-        );
-        return Ok(ExitCode::from(1));
-    }
-
-    println!("{what}, {RECORDS} records per workload");
-    println!("| Crate | Version | A record is durable after | Result | States checked |");
-    println!("|---|---|---|---|---|");
+    // The whole result: the table, then the report of each failure.
+    let mut result = format!("{what}, {RECORDS} records per workload\n");
+    result.push_str(
+        "| Crate | Version | A record is durable after | Result | States checked |\n|---|---|---|---|---|\n",
+    );
     for (target, verdict) in &rows {
-        let (result, states) = match verdict {
+        let (outcome, states) = match verdict {
             Verdict::Pass {
                 states,
                 crash_points,
@@ -205,18 +181,37 @@ fn all(run: &Run, names: &[String]) -> Result<ExitCode, String> {
             Verdict::Fail { message, .. } => (format!("**fails**: {message}"), String::new()),
             Verdict::Error(_) => ("not run".to_owned(), String::new()),
         };
-        println!(
-            "| {} | {} | {} | {result} | {states} |",
+        result.push_str(&format!(
+            "| {} | {} | {} | {outcome} | {states} |\n",
             target.name,
             versions(target),
             target.durable_by
-        );
+        ));
     }
     for (target, verdict) in &rows {
         if let Verdict::Fail { report, .. } = verdict {
-            println!("\n== {}\n{report}", target.id);
+            result.push_str(&format!("\n== {}\n{report}\n", target.id));
         }
     }
+
+    if failed > 0 && !show_failures {
+        // Not printed: the whole result goes to the file, if one was named.
+        if let Run::Kernel {
+            failures: Some(path),
+            ..
+        } = run
+        {
+            std::fs::write(path, &result).map_err(|e| format!("{path}: {e}"))?;
+        }
+        println!(
+            "{what}: {passed} passed, {failed} failed the check, {errors} did not reach a verdict."
+        );
+        println!(
+            "Which ones is not printed here: the maintainer of a crate hears of a failure first."
+        );
+        return Ok(ExitCode::from(1));
+    }
+    print!("{result}");
     Ok(ExitCode::from(if failed > 0 {
         1
     } else if errors > 0 {

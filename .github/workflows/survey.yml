@@ -71,9 +71,10 @@ jobs:
       # agree before any crash state is tried.
       - name: Every workload, no power cut
         run: survey/target/release/outage-survey dry
-      # When a crate fails its check the log says only that one did. Which
-      # one, and the report, go to a file that the next step encrypts: the
-      # crate's maintainer hears of it before anyone reading this log.
+      # When a crate fails its check the log says only that one did. The
+      # result, with which one and its report, goes to a file that the next
+      # step encrypts: the crate's maintainer hears of it before anyone
+      # reading this log.
       - name: Crash states on a real file system
         env:
           TARGETS: ${{ inputs.targets }}

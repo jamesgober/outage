@@ -1,5 +1,14 @@
 //! SQLite through rusqlite, with the bundled library: one row per
-//! transaction, `synchronous=FULL`, in each of its two journal modes.
+//! transaction, in each of its two journal modes.
+//!
+//! The `synchronous` setting is the one SQLite's documentation gives for a
+//! commit that survives a power cut in that mode. With a write-ahead log
+//! that is `FULL`. With a rollback journal it is `EXTRA`: a commit there
+//! ends by deleting the journal, and only `EXTRA` syncs the directory after
+//! that. Under `FULL` a power cut soon after a commit can bring the journal
+//! back, and the last commit is rolled back with it. This survey saw exactly
+//! that when it first ran this mode under `FULL`; it is SQLite doing what
+//! its documentation says, and the mistake was the workload's.
 
 use std::path::Path;
 
@@ -13,8 +22,8 @@ pub const ROLLBACK: Target = Target {
     name: "SQLite (rollback journal)",
     packages: &["rusqlite"],
     also: Some(library),
-    durable_by: "`COMMIT`, `journal_mode=DELETE`, `synchronous=FULL`",
-    run: |mode| drive(mode, |d, a| workload(d, "DELETE", a), check),
+    durable_by: "`COMMIT`, `journal_mode=DELETE`, `synchronous=EXTRA`",
+    run: |mode| drive(mode, |d, a| workload(d, "DELETE", "EXTRA", a), check),
 };
 
 pub const WAL: Target = Target {
@@ -23,7 +32,7 @@ pub const WAL: Target = Target {
     packages: &["rusqlite"],
     also: Some(library),
     durable_by: "`COMMIT`, `journal_mode=WAL`, `synchronous=FULL`",
-    run: |mode| drive(mode, |d, a| workload(d, "WAL", a), check),
+    run: |mode| drive(mode, |d, a| workload(d, "WAL", "FULL", a), check),
 };
 
 /// The SQLite library that was linked.
@@ -31,7 +40,12 @@ fn library() -> String {
     format!("SQLite {}", rusqlite::version())
 }
 
-fn workload(dir: &Path, journal: &str, ack: &mut dyn FnMut(u64)) -> Result<(), String> {
+fn workload(
+    dir: &Path,
+    journal: &str,
+    synchronous: &str,
+    ack: &mut dyn FnMut(u64),
+) -> Result<(), String> {
     let mut conn = Connection::open(dir.join("survey.db")).map_err(text)?;
     let mode: String = conn
         .pragma_update_and_check(None, "journal_mode", journal, |row| row.get(0))
@@ -39,7 +53,7 @@ fn workload(dir: &Path, journal: &str, ack: &mut dyn FnMut(u64)) -> Result<(), S
     if !mode.eq_ignore_ascii_case(journal) {
         return Err(format!("journal_mode is {mode}, not {journal}"));
     }
-    conn.pragma_update(None, "synchronous", "FULL")
+    conn.pragma_update(None, "synchronous", synchronous)
         .map_err(text)?;
     conn.execute_batch("CREATE TABLE kv (k INTEGER PRIMARY KEY, v BLOB NOT NULL)")
         .map_err(text)?;
