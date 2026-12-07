@@ -220,3 +220,25 @@ jobs:
         run: cargo audit
       - name: Deny
         run: cargo deny check
+
+  # The survey crate (survey/): it builds, is formatted, and each of its
+  # workloads agrees with its own check when there is no power cut. The crash
+  # states themselves are the Survey workflow's.
+  survey:
+    name: Survey (build, no power cut)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: survey
+      - name: Format and clippy
+        run: |
+          cargo fmt --manifest-path survey/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path survey/Cargo.toml -- -D warnings
+      - name: Every workload, no power cut
+        run: cargo run --locked --manifest-path survey/Cargo.toml -- dry

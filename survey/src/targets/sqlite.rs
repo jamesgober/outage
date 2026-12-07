@@ -1,0 +1,85 @@
+//! SQLite through rusqlite, with the bundled library: one row per
+//! transaction, `synchronous=FULL`, in each of its two journal modes.
+
+use std::path::Path;
+
+use rusqlite::{Connection, params};
+
+use super::Target;
+use crate::common::{RECORDS, drive, judge, payload, text};
+
+pub const ROLLBACK: Target = Target {
+    id: "sqlite-rollback",
+    name: "SQLite (rollback journal)",
+    packages: &["rusqlite"],
+    also: Some(library),
+    durable_by: "`COMMIT`, `journal_mode=DELETE`, `synchronous=FULL`",
+    run: |mode| drive(mode, |d, a| workload(d, "DELETE", a), check),
+};
+
+pub const WAL: Target = Target {
+    id: "sqlite-wal",
+    name: "SQLite (write-ahead log)",
+    packages: &["rusqlite"],
+    also: Some(library),
+    durable_by: "`COMMIT`, `journal_mode=WAL`, `synchronous=FULL`",
+    run: |mode| drive(mode, |d, a| workload(d, "WAL", a), check),
+};
+
+/// The SQLite library that was linked.
+fn library() -> String {
+    format!("SQLite {}", rusqlite::version())
+}
+
+fn workload(dir: &Path, journal: &str, ack: &mut dyn FnMut(u64)) -> Result<(), String> {
+    let mut conn = Connection::open(dir.join("survey.db")).map_err(text)?;
+    let mode: String = conn
+        .pragma_update_and_check(None, "journal_mode", journal, |row| row.get(0))
+        .map_err(text)?;
+    if !mode.eq_ignore_ascii_case(journal) {
+        return Err(format!("journal_mode is {mode}, not {journal}"));
+    }
+    conn.pragma_update(None, "synchronous", "FULL")
+        .map_err(text)?;
+    conn.execute_batch("CREATE TABLE kv (k INTEGER PRIMARY KEY, v BLOB NOT NULL)")
+        .map_err(text)?;
+    for i in 0..RECORDS {
+        let tx = conn.transaction().map_err(text)?;
+        let _ = tx
+            .execute(
+                "INSERT INTO kv (k, v) VALUES (?1, ?2)",
+                params![i as i64, payload(i)],
+            )
+            .map_err(text)?;
+        tx.commit().map_err(text)?;
+        ack(i);
+    }
+    conn.close().map_err(|(_, e)| e.to_string())
+}
+
+fn check(dir: &Path, acked: usize) -> Result<(), String> {
+    let conn = Connection::open(dir.join("survey.db"))
+        .map_err(|e| format!("the database does not open: {e}"))?;
+    let mut said = Vec::new();
+    conn.pragma_query(None, "integrity_check", |row| {
+        said.push(row.get::<_, String>(0)?);
+        Ok(())
+    })
+    .map_err(|e| format!("integrity_check does not run: {e}"))?;
+    if said != ["ok"] {
+        return Err(format!("integrity_check says: {}", said.join("; ")));
+    }
+    let found = {
+        let mut rows = conn
+            .prepare("SELECT k, v FROM kv ORDER BY k")
+            .map_err(|e| format!("the table does not read: {e}"))?;
+        rows.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)? as u64, row.get::<_, Vec<u8>>(1)?))
+        })
+        .map_err(text)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("a row does not read: {e}"))?
+    };
+    conn.close().map_err(|(_, e)| e.to_string())?;
+    judge(acked, &found)
+}

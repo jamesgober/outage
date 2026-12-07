@@ -1,0 +1,356 @@
+//! Runs outage's kernel backend against published storage crates.
+//!
+//! ```text
+//! survey list
+//! survey dry [TARGET...]
+//! survey kernel --fs ext4|xfs --work DIR --mount DIR
+//!               [--show-failures | --failures FILE] [TARGET...]
+//! ```
+//!
+//! `kernel` needs Linux, root or passwordless `sudo`, and the
+//! `dm-log-writes` module. Each target runs in a process of its own, one
+//! after another: a store that leaves a thread behind cannot hold the next
+//! one's file system busy, and a crash in one does not end the run.
+//!
+//! When a target fails its check, this program prints only that one did,
+//! unless `--show-failures` is given; `--failures FILE` writes which one and
+//! its report to a file instead. docs/SURVEY.md says why.
+
+mod common;
+mod targets;
+
+use std::{
+    env,
+    path::PathBuf,
+    process::{Command, ExitCode},
+};
+
+use common::{Mode, RECORDS, Verdict};
+use outage::kernel::{FileSystem, Kernel};
+use targets::{TARGETS, Target};
+
+/// This crate's lock file: the exact version of everything that was built.
+const LOCK: &str = include_str!("../Cargo.lock");
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let outcome = match args.first().map(String::as_str) {
+        Some("list") => list(),
+        Some("dry") => all(&Run::Dry, &args[1..]),
+        Some("kernel") => kernel(&args[1..]),
+        // One target, in this process. What `dry` and `kernel` start.
+        Some("one") => one(&args[1..]),
+        _ => Err("usage: survey list | dry [TARGET...] | \
+             kernel --fs ext4|xfs --work DIR --mount DIR \
+             [--show-failures | --failures FILE] [TARGET...]"
+            .to_owned()),
+    };
+    match outcome {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("survey: {message}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// How the targets of one invocation are run.
+enum Run {
+    Dry,
+    Kernel {
+        fs: String,
+        work: String,
+        mount: String,
+        show_failures: bool,
+        /// Where a failure's name and report go when they are not printed.
+        failures: Option<String>,
+    },
+}
+
+fn list() -> Result<ExitCode, String> {
+    for target in TARGETS {
+        println!(
+            "{:<16} {:<34} {}",
+            target.id,
+            versions(target),
+            target.durable_by
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn kernel(args: &[String]) -> Result<ExitCode, String> {
+    let (mut fs, mut work, mut mount, mut show_failures) = (None, None, None, false);
+    let mut failures = None;
+    let mut names = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--fs" => fs = args.next().cloned(),
+            "--work" => work = args.next().cloned(),
+            "--mount" => mount = args.next().cloned(),
+            "--show-failures" => show_failures = true,
+            "--failures" => failures = args.next().cloned(),
+            other => names.push(other.to_owned()),
+        }
+    }
+    let run = Run::Kernel {
+        fs: fs.ok_or("--fs ext4|xfs is missing")?,
+        work: work.ok_or("--work DIR is missing")?,
+        mount: mount.ok_or("--mount DIR is missing")?,
+        show_failures,
+        failures,
+    };
+    all(&run, &names)
+}
+
+/// Runs the named targets (all of them when none is named), each in a
+/// process of its own, and prints the result.
+fn all(run: &Run, names: &[String]) -> Result<ExitCode, String> {
+    let chosen: Vec<&Target> = if names.is_empty() {
+        TARGETS.iter().collect()
+    } else {
+        names
+            .iter()
+            .map(|name| find(name))
+            .collect::<Result<_, _>>()?
+    };
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let mut rows = Vec::new();
+    for target in &chosen {
+        let mut command = Command::new(&exe);
+        let _ = command.arg("one").arg(target.id);
+        match run {
+            Run::Dry => {
+                let _ = command.arg("dry");
+            }
+            Run::Kernel {
+                fs, work, mount, ..
+            } => {
+                let _ = command.args(["kernel", fs, work, mount]);
+            }
+        }
+        eprintln!("running a target ({} of {})", rows.len() + 1, chosen.len());
+        let output = command.output().map_err(|e| e.to_string())?;
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        rows.push((*target, parse(&text)));
+    }
+
+    let failed = rows
+        .iter()
+        .filter(|(_, v)| matches!(v, Verdict::Fail { .. }))
+        .count();
+    let errors = rows
+        .iter()
+        .filter(|(_, v)| matches!(v, Verdict::Error(_)))
+        .count();
+    let passed = rows.len() - failed - errors;
+    let show_failures = match run {
+        Run::Dry => true,
+        Run::Kernel { show_failures, .. } => *show_failures,
+    };
+    let what = match run {
+        Run::Dry => "no power cut, a plain directory".to_owned(),
+        Run::Kernel { fs, .. } => format!("{fs} on dm-log-writes"),
+    };
+
+    // A run that could not reach a verdict says nothing about the crate, so
+    // it is always printed.
+    for (target, verdict) in &rows {
+        if let Verdict::Error(e) = verdict {
+            println!("{}: the run did not reach a verdict: {e}", target.id);
+        }
+    }
+    if failed > 0 && !show_failures {
+        if let Run::Kernel {
+            failures: Some(path),
+            ..
+        } = run
+        {
+            let mut text = String::new();
+            for (target, verdict) in &rows {
+                if let Verdict::Fail { message, report } = verdict {
+                    text.push_str(&format!(
+                        "== {} ({}), {what}\n{message}\n\n{report}\n\n",
+                        target.id,
+                        versions(target)
+                    ));
+                }
+            }
+            std::fs::write(path, text).map_err(|e| format!("{path}: {e}"))?;
+        }
+        println!(
+            "{what}: {passed} passed, {failed} failed the check, {errors} did not reach a verdict."
+        );
+        println!(
+            "Which ones is not printed here: the maintainer of a crate hears of a failure first."
+        );
+        return Ok(ExitCode::from(1));
+    }
+
+    println!("{what}, {RECORDS} records per workload");
+    println!("| Crate | Version | A record is durable after | Result | States checked |");
+    println!("|---|---|---|---|---|");
+    for (target, verdict) in &rows {
+        let (result, states) = match verdict {
+            Verdict::Pass {
+                states,
+                crash_points,
+                entries,
+            } => (
+                "passes".to_owned(),
+                format!("{states} at {crash_points} crash points ({entries} log entries)"),
+            ),
+            Verdict::Fail { message, .. } => (format!("**fails**: {message}"), String::new()),
+            Verdict::Error(_) => ("not run".to_owned(), String::new()),
+        };
+        println!(
+            "| {} | {} | {} | {result} | {states} |",
+            target.name,
+            versions(target),
+            target.durable_by
+        );
+    }
+    for (target, verdict) in &rows {
+        if let Verdict::Fail { report, .. } = verdict {
+            println!("\n== {}\n{report}", target.id);
+        }
+    }
+    Ok(ExitCode::from(if failed > 0 {
+        1
+    } else if errors > 0 {
+        2
+    } else {
+        0
+    }))
+}
+
+/// One target in this process. Prints one `SURVEY|` line, and a failure's
+/// report after it.
+fn one(args: &[String]) -> Result<ExitCode, String> {
+    let target = find(args.first().ok_or("one: which target?")?)?;
+    let mode = match args.get(1).map(String::as_str) {
+        Some("dry") => {
+            let dir = env::temp_dir().join(format!(
+                "outage-survey-{}-{}",
+                target.id,
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            Mode::Dry(dir)
+        }
+        Some("kernel") => {
+            let fs = match args.get(2).map(String::as_str) {
+                Some("ext4") => FileSystem::Ext4,
+                Some("xfs") => FileSystem::Xfs,
+                other => return Err(format!("unknown file system {other:?}")),
+            };
+            let work = PathBuf::from(args.get(3).ok_or("one: no work directory")?);
+            let mount = args.get(4).ok_or("one: no mount point")?;
+            Mode::Kernel(
+                Kernel::new(work.join(target.id), mount)
+                    .file_system(fs)
+                    .size(512 << 20)
+                    .log_size(2 << 30)
+                    .subsets(16),
+            )
+        }
+        other => return Err(format!("one: unknown mode {other:?}")),
+    };
+    let verdict = (target.run)(&mode);
+    if let Mode::Dry(dir) = &mode {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    match verdict {
+        Verdict::Pass {
+            states,
+            crash_points,
+            entries,
+        } => println!("SURVEY|PASS|{states}|{crash_points}|{entries}"),
+        Verdict::Fail { message, report } => {
+            println!("SURVEY|FAIL|{}", message.replace('\n', " "));
+            println!("REPORT-BEGIN\n{report}\nREPORT-END");
+        }
+        Verdict::Error(e) => println!("SURVEY|ERROR|{}", e.replace('\n', " ")),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Reads what `one` printed. Anything else (a panic, a kill) is an error
+/// with the output's last lines.
+fn parse(output: &str) -> Verdict {
+    let Some(line) = output.lines().find(|l| l.starts_with("SURVEY|")) else {
+        let tail: Vec<&str> = output.lines().rev().take(12).collect();
+        let tail: Vec<&str> = tail.into_iter().rev().collect();
+        return Verdict::Error(format!(
+            "the target's process ended without a verdict: {}",
+            tail.join(" / ")
+        ));
+    };
+    let mut parts = line.splitn(3, '|').skip(1);
+    match (parts.next(), parts.next()) {
+        (Some("PASS"), Some(counts)) => {
+            let mut n = counts.split('|').map(|c| c.parse().unwrap_or(0));
+            Verdict::Pass {
+                states: n.next().unwrap_or(0),
+                crash_points: n.next().unwrap_or(0),
+                entries: n.next().unwrap_or(0),
+            }
+        }
+        (Some("FAIL"), Some(message)) => Verdict::Fail {
+            message: message.to_owned(),
+            report: output
+                .lines()
+                .skip_while(|l| *l != "REPORT-BEGIN")
+                .skip(1)
+                .take_while(|l| *l != "REPORT-END")
+                .collect::<Vec<_>>()
+                .join("\n"),
+        },
+        (_, rest) => Verdict::Error(rest.unwrap_or("no text").to_owned()),
+    }
+}
+
+fn find(name: &str) -> Result<&'static Target, String> {
+    TARGETS
+        .iter()
+        .find(|t| t.id == name)
+        .ok_or_else(|| format!("no target named {name}; `survey list` prints them"))
+}
+
+/// The versions a target was built with, from the lock file, and whatever
+/// the target adds (the SQLite library's own version).
+fn versions(target: &Target) -> String {
+    let mut out: Vec<String> = target
+        .packages
+        .iter()
+        .map(|name| match locked(name) {
+            Some(version) if target.packages.len() == 1 && target.also.is_none() => version,
+            Some(version) => format!("{name} {version}"),
+            None => format!("{name} (not in the lock file)"),
+        })
+        .collect();
+    if let Some(extra) = target.also {
+        out.push(extra());
+    }
+    out.join(", ")
+}
+
+/// The version of package `name` in the lock file.
+fn locked(name: &str) -> Option<String> {
+    let wanted = format!("name = \"{name}\"");
+    let mut lines = LOCK.lines();
+    while let Some(line) = lines.next() {
+        if line == wanted {
+            let version = lines.next()?;
+            return Some(
+                version
+                    .strip_prefix("version = \"")?
+                    .strip_suffix('"')?
+                    .to_owned(),
+            );
+        }
+    }
+    None
+}

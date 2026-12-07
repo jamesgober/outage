@@ -1,0 +1,122 @@
+name: Survey
+
+# Runs outage's kernel backend against published storage crates, on a real
+# ext4 and a real XFS file system over dm-log-writes. The crates, their
+# workloads and the rule they are judged by are in survey/; the results of a
+# run are written up in docs/SURVEY.md.
+#
+# Started by hand, and once a week so that a new kernel on the runner, or a
+# change here, cannot go unnoticed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Targets to run, separated by spaces (empty: all of them)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: survey-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  survey:
+    name: Survey (${{ matrix.fs }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ext4, xfs]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: survey
+      # --locked: the versions in survey/Cargo.lock are the ones surveyed.
+      - name: Build
+        run: cargo build --release --locked --manifest-path survey/Cargo.toml
+      - name: What is surveyed
+        run: survey/target/release/outage-survey list
+      # Without the module there is nothing to run, and the job says so and
+      # fails: it must never pass by skipping.
+      - name: The dm-log-writes module
+        run: |
+          set -eu
+          uname -r
+          if [ "${{ matrix.fs }}" = xfs ]; then
+            bash .github/scripts/apt-install.sh --update xfsprogs
+          fi
+          if ! sudo modprobe dm-log-writes; then
+            echo "dm-log-writes is not loaded; trying linux-modules-extra-$(uname -r)"
+            bash .github/scripts/apt-install.sh --update "linux-modules-extra-$(uname -r)" || true
+          fi
+          if ! sudo modprobe dm-log-writes; then
+            echo "::error::this runner's kernel ($(uname -r)) has no dm-log-writes module"
+            exit 1
+          fi
+          sudo dmsetup targets | grep '^log-writes'
+      # Each workload once with no power cut: the workload and its check
+      # agree before any crash state is tried.
+      - name: Every workload, no power cut
+        run: survey/target/release/outage-survey dry
+      # When a crate fails its check the log says only that one did. Which
+      # one, and the report, go to a file that the next step encrypts: the
+      # crate's maintainer hears of it before anyone reading this log.
+      - name: Crash states on a real file system
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          set -uo pipefail
+          sudo mkdir -p /mnt/outage
+          # shellcheck disable=SC2086
+          survey/target/release/outage-survey kernel \
+            --fs "${{ matrix.fs }}" \
+            --work "$RUNNER_TEMP/survey" \
+            --mount /mnt/outage \
+            --failures "$RUNNER_TEMP/failures.txt" \
+            $TARGETS | tee "$RUNNER_TEMP/result.md"
+          status=${PIPESTATUS[0]}
+          {
+            echo "### ${{ matrix.fs }}, kernel $(uname -r)"
+            echo
+            cat "$RUNNER_TEMP/result.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Seal the report of a failure
+        if: always()
+        run: |
+          set -eu
+          [ -s "$RUNNER_TEMP/failures.txt" ] || exit 0
+          cd "$RUNNER_TEMP"
+          openssl rand -hex 32 > report.key
+          openssl enc -aes-256-cbc -pbkdf2 -pass file:report.key -in failures.txt -out report.enc
+          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/survey/report-key.pem" \
+            -pkeyopt rsa_padding_mode:oaep -in report.key -out report.key.enc
+          rm -f failures.txt report.key
+      - name: Keep the sealed report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-report-${{ matrix.fs }}
+          path: |
+            ${{ runner.temp }}/report.enc
+            ${{ runner.temp }}/report.key.enc
+          if-no-files-found: ignore
+      - name: Nothing left mounted or mapped
+        if: always()
+        run: |
+          findmnt /mnt/outage && { echo "::error::/mnt/outage is still mounted"; exit 1; } || true
+          sudo dmsetup ls
+          sudo losetup -a
