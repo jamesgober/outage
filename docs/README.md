@@ -22,6 +22,7 @@
 | [Crash model](./CRASH-MODEL.md) | The rules a crash follows on each backend and on each platform, why each rule is what it is, and what is left out |
 | [API reference](./API.md) | Every public item with its behaviour, errors and examples |
 | [Changelog](../CHANGELOG.md) | What changed in each version |
+| [Survey](./SURVEY.md) | The kernel backend against nine published storage crates on ext4 and XFS: versions, workloads, states checked, results, and what a pass does not mean |
 | [A real finding](../cases/wal-db/README.md) | wal-db 1.4.0 and 1.4.1 from crates.io: what outage found, what the fix changed, and what was never shown |
 
 ## Where to start

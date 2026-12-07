@@ -314,6 +314,7 @@ Whatever the kernel and the file system did. The states are the device after eve
 - **Strict rule against a real file system**: on that runner a log that never syncs its directory passed every state checked, on ext4 and on XFS. The in-process strict rule fails it. That is the gap between what POSIX promises and what those two file systems did, and the reason there are two backends.
 - **Planted bugs**: stores with a missing fsync, a missing directory sync, a rename before the data sync, an in-place page update that can tear, an ignored sync error, and a recovery that empties its journal before syncing what it rebuilt are each caught; the careful version of each store passes every state of the model (`tests/planted_bugs.rs`). The last one passes when recovery is not cut and is caught only by a second crash.
 - **A finding in a published crate**: [cases/wal-db](cases/wal-db/) reruns, with one command, a `truncate_after` in wal-db 1.4.0 that returned without having flushed anything on Windows, and shows 1.4.1 passing. It says what was shown and what was not: nobody demonstrated loss on a real NTFS disk.
+- **A survey of published crates**: [docs/SURVEY.md](docs/SURVEY.md) is the kernel backend pointed at redb, sled, fjall, okaywal, SQLite and four crates of mine, as published, on ext4 and XFS. Nine of the ten configurations pass; sled 0.34.7 reproduces a known, open upstream report. One small workload each, so read the page's limits with its table.
 
 **Not in this version**:
 - more than one crash during recovery, and any crash during recovery on the kernel backend;
@@ -337,6 +338,7 @@ Whatever the kernel and the file system did. The states are the device after eve
 - **[Quick start](examples/quick_start.rs)** - the example above as a program
 - **[Planted bugs](examples/planted_bugs.rs)** - six broken stores and what outage reports for each
 - **[A real finding](cases/wal-db/)** - wal-db 1.4.0 and 1.4.1 from crates.io, rerun with one command
+- **[Survey](docs/SURVEY.md)** - the kernel backend against nine published storage crates, on ext4 and XFS
 
 ---
 

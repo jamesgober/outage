@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `survey/` and `docs/SURVEY.md`: the kernel backend run against published
+  storage crates (redb, sled, fjall, okaywal, SQLite through rusqlite,
+  wal-db, lsm-db, page-db, emdb) on ext4 and XFS, with a workflow that
+  reruns it by hand and weekly. The `survey/` crate is not part of the
+  published package.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added
