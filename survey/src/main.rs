@@ -184,11 +184,15 @@ fn all(run: &Run, names: &[String]) -> Result<ExitCode, String> {
         let (outcome, states) = match verdict {
             Verdict::Pass {
                 states,
+                second,
                 crash_points,
                 entries,
             } => (
                 "passes".to_owned(),
-                format!("{states} at {crash_points} crash points ({entries} log entries)"),
+                format!(
+                    "{states} at {crash_points} crash points ({entries} log entries), \
+                     {second} after a second crash"
+                ),
             ),
             Verdict::Fail { message, .. } if stated(target) => (
                 format!("**fails**, as docs/SURVEY.md says: {message}"),
@@ -282,9 +286,10 @@ fn one(args: &[String]) -> Result<ExitCode, String> {
     match verdict {
         Verdict::Pass {
             states,
+            second,
             crash_points,
             entries,
-        } => println!("SURVEY|PASS|{states}|{crash_points}|{entries}"),
+        } => println!("SURVEY|PASS|{states}|{crash_points}|{entries}|{second}"),
         Verdict::Fail { message, report } => {
             println!("SURVEY|FAIL|{}", message.replace('\n', " "));
             println!("REPORT-BEGIN\n{report}\nREPORT-END");
@@ -313,6 +318,7 @@ fn parse(output: &str) -> Verdict {
                 states: n.next().unwrap_or(0),
                 crash_points: n.next().unwrap_or(0),
                 entries: n.next().unwrap_or(0),
+                second: n.next().unwrap_or(0),
             }
         }
         (Some("FAIL"), Some(message)) => Verdict::Fail {

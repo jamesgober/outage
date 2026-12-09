@@ -77,6 +77,8 @@ pub enum Verdict {
     /// Every state checked passed. Counts for the table.
     Pass {
         states: usize,
+        /// States after a second power cut, during recovery.
+        second: usize,
         crash_points: usize,
         entries: usize,
     },
@@ -104,6 +106,7 @@ where
             match result {
                 Ok(pushed) if pushed as u64 == RECORDS => Verdict::Pass {
                     states: 1,
+                    second: 0,
                     crash_points: 0,
                     entries: 0,
                 },
@@ -125,6 +128,7 @@ where
             match result {
                 Ok(report) => Verdict::Pass {
                     states: report.states_checked,
+                    second: report.recovery_states_checked,
                     crash_points: report.crash_points,
                     entries: report.operations,
                 },

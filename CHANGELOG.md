@@ -161,6 +161,8 @@ The API was read again next to two real uses, `cases/wal-db` and the new
   operation.
 - Examples `quick_start` and `planted_bugs`.
 
-[Unreleased]: https://github.com/jamesgober/outage/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/jamesgober/outage/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/jamesgober/outage/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/jamesgober/outage/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/jamesgober/outage/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jamesgober/outage/releases/tag/v0.1.0

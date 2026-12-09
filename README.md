@@ -58,7 +58,9 @@
 
 ### **Two backends**
 - **In process** - a simulated disk with written-down rules. Works wherever Rust does.
-- **Kernel** - a real file system on `dm-log-writes`: the device after every logged write, flush and FUA write, and subsets of the writes still cached before each flush. io_uring, direct I/O and memory maps included, because nothing is replaced.
+- **Kernel** - a real file system on `dm-log-writes`: the device after every logged write, flush and FUA write, subsets of the writes still cached before each flush, and writes torn between blocks. io_uring, direct I/O and memory maps included, because nothing is replaced.
+- **A second crash there too** - each state that passes is mounted through a log of its own, and what the file system and the store write while recovering is cut the same way.
+- **A device that fails** - `Fault::writes(n)` and `Fault::everything(n)` make the device refuse requests from the workload's nth acknowledgement on (`dm-flakey`, `dm-error`). A store that reports success after a failed sync is caught.
 
 ### **Failpoints**
 - **Named points** - `outage::failpoint::hit("name")?` in the code under test; a test arms it to return an error or panic on the nth hit.
@@ -253,6 +255,18 @@ let result = Outage::new().kernel(kernel).run(workload, check);
 
 The workload and the check are the same closures; they receive the mount point.
 
+A device that fails instead of losing power:
+
+```rust
+use outage::{Outage, kernel::{Fault, Kernel}};
+
+// Every write and flush is refused from the fourth acknowledgement on.
+let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage").fault(Fault::writes(4));
+let result = Outage::new().kernel(kernel).run(workload, check);
+```
+
+The workload may return an error once the device has failed. What is checked is that everything acknowledged by then is on the device.
+
 Where there is no `dm-log-writes` (macOS, Windows, most containers), `outage::dry_run(dir, workload, check)` runs those two closures once in a real directory with no crash. It shows that they agree, and nothing more.
 
 ### **Failpoints**
@@ -293,16 +307,17 @@ The strict rule is what POSIX promises and no more. Many file systems do more, s
 
 ### Kernel
 
-Whatever the kernel and the file system did. The states are the device after every logged entry, and the device with only some of the writes that were still cached before a flush, applied in log order.
+Whatever the kernel and the file system did. The states are the device after every logged entry, the device with only some of the writes that were still cached before a flush, applied in log order, and the device with a write cut short between two 4096-byte blocks. Each state that passes is then mounted through a second log, and what the mount and the check write is cut the same way: a second crash, during recovery. With `Kernel::fault` the device fails part-way instead, and the states are those from the failure on.
 
 ### What outage does not tell you
 
 - Whether a drive honours a flush. A device that acknowledges a flush and then loses the data is found only by cutting real power to real hardware.
 - Anything about I/O that bypasses `outage::fs` in the in-process backend: memory maps, io_uring, IOCP, direct I/O through raw handles, writes by another process. Use the kernel backend for those.
 - `Path::exists`, `Path::is_dir` and `Path::metadata` call `std::fs` directly and never see a simulated disk. Use `fs::exists` and `fs::metadata`.
-- What APFS or NTFS do. There is no kernel backend for macOS or Windows.
+- What APFS or NTFS do. There is no real-file-system backend for macOS or Windows: the in-process backend runs there, and `dry_run` runs a kernel-backend test's workload and check with no crash.
 - Bit rot, misdirected writes, tears inside a block (set the block size to 1 for those), another file's bytes in a grown file, hard links, permissions and file locks.
-- More than one crash during recovery. The in-process backend cuts recovery once; the kernel backend runs the check once per state and does not cut it at all.
+- More than one crash during recovery. Both backends cut recovery once.
+- A device that fails one request in many, or one sector. A fault on the kernel backend is the whole device from one moment on.
 - Thread interleavings. Operations are recorded in the order the disk saw them; a multi-threaded workload may record a different order on another run. The states of one recorded order are repeatable from the seed.
 - A minimal workload. The report gives the earliest failing crash point and the fewest losses at it; outage cannot remove operations from the middle of what the store did.
 
@@ -322,9 +337,8 @@ Whatever the kernel and the file system did. The states are the device after eve
 - **A survey of published crates**: [docs/SURVEY.md](docs/SURVEY.md) is the kernel backend pointed at redb, fjall, okaywal, SQLite, sled 0.34.7 and four crates of mine, as published, on ext4 and XFS. Nine of the ten configurations pass; sled 0.34.7 reproduces a known, open upstream report. One small workload each, so read the page's limits with its table.
 
 **Not in this version**:
-- more than one crash during recovery, and any crash during recovery on the kernel backend;
-- injected device errors on the kernel backend (`dm-error`);
-- a name rule for file systems without ordered metadata.
+- more than one crash during recovery;
+- a device that fails one request in many.
 
 ---
 
@@ -385,7 +399,7 @@ Whatever the kernel and the file system did. The states are the device after eve
 ### **Version Compatibility**
 - **Rust**: 1.85+ (2024 edition)
 - **Platforms**: the in-process backend has no platform-specific code beyond the standard positioned-I/O traits; the kernel backend is Linux only
-- **API Stability**: pre-1.0. The names reviewed in 0.3 are meant to stay; the pieces under `outage::kernel` that the backend is built from may still change
+- **API Stability**: pre-1.0. The names reviewed in 0.3 are meant to stay; `kernel::Fault` is new, and the pieces under `outage::kernel` that the backend is built from may still change
 
 ### **Development Setup**
 ```bash
