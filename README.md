@@ -253,6 +253,8 @@ let result = Outage::new().kernel(kernel).run(workload, check);
 
 The workload and the check are the same closures; they receive the mount point.
 
+Where there is no `dm-log-writes` (macOS, Windows, most containers), `outage::dry_run(dir, workload, check)` runs those two closures once in a real directory with no crash. It shows that they agree, and nothing more.
+
 ### **Failpoints**
 
 ```rust
@@ -306,7 +308,7 @@ Whatever the kernel and the file system did. The states are the device after eve
 
 ## **Status**
 
-**Current Version:** `0.2.0`. The API may change before `1.0.0`.
+**Current Version:** `0.3.0`. The names in the API were reviewed for this version against two real uses and are meant to stay until `1.0.0`; the [API reference](docs/API.md#what-is-settled) says which, and what is still open.
 
 **What has been run, and where** (as of this version):
 - **In-process backend, failpoints, `outage::fs`**: CI runs the test suite on Linux, macOS and Windows, each with stable Rust (1.100 when this was written) and with 1.85, and runs the in-process tests under Miri on Linux.
@@ -314,7 +316,8 @@ Whatever the kernel and the file system did. The states are the device after eve
 - **Strict rule against a real file system**: on that runner a log that never syncs its directory passed every state checked, on ext4 and on XFS. The in-process strict rule fails it. That is the gap between what POSIX promises and what those two file systems did, and the reason there are two backends.
 - **Planted bugs**: stores with a missing fsync, a missing directory sync, a rename before the data sync, an in-place page update that can tear, an ignored sync error, and a recovery that empties its journal before syncing what it rebuilt are each caught; the careful version of each store passes every state of the model (`tests/planted_bugs.rs`). The last one passes when recovery is not cut and is caught only by a second crash.
 - **A finding in a published crate**: [cases/wal-db](cases/wal-db/) reruns, with one command, a `truncate_after` in wal-db 1.4.0 that returned without having flushed anything on Windows, and shows 1.4.1 passing. It says what was shown and what was not: nobody demonstrated loss on a real NTFS disk.
-- **A survey of published crates**: [docs/SURVEY.md](docs/SURVEY.md) is the kernel backend pointed at redb, sled, fjall, okaywal, SQLite and four crates of mine, as published, on ext4 and XFS. Nine of the ten configurations pass; sled 0.34.7 reproduces a known, open upstream report. One small workload each, so read the page's limits with its table.
+- **A crate that cannot be shimmed**: [cases/store-io](cases/store-io/) runs store-io 0.6.1 from crates.io, unchanged, on the kernel backend. store-io writes with direct I/O through io_uring, which the in-process backend cannot see. CI runs it on ext4 and on XFS on every push. The page lists what the run leaves out.
+- **A survey of published crates**: [docs/SURVEY.md](docs/SURVEY.md) is the kernel backend pointed at redb, fjall, okaywal, SQLite, sled 0.34.7 and four crates of mine, as published, on ext4 and XFS. Nine of the ten configurations pass; sled 0.34.7 reproduces a known, open upstream report. One small workload each, so read the page's limits with its table.
 
 **Not in this version**:
 - more than one crash during recovery, and any crash during recovery on the kernel backend;
@@ -338,6 +341,7 @@ Whatever the kernel and the file system did. The states are the device after eve
 - **[Quick start](examples/quick_start.rs)** - the example above as a program
 - **[Planted bugs](examples/planted_bugs.rs)** - six broken stores and what outage reports for each
 - **[A real finding](cases/wal-db/)** - wal-db 1.4.0 and 1.4.1 from crates.io, rerun with one command
+- **[A crate with its own I/O](cases/store-io/)** - store-io 0.6.1 from crates.io on the kernel backend
 - **[Survey](docs/SURVEY.md)** - the kernel backend against nine published storage crates, on ext4 and XFS
 
 ---
@@ -379,7 +383,7 @@ Whatever the kernel and the file system did. The states are the device after eve
 ### **Version Compatibility**
 - **Rust**: 1.85+ (2024 edition)
 - **Platforms**: the in-process backend has no platform-specific code beyond the standard positioned-I/O traits; the kernel backend is Linux only
-- **API Stability**: pre-1.0; minor versions may change the API
+- **API Stability**: pre-1.0. The names reviewed in 0.3 are meant to stay; the pieces under `outage::kernel` that the backend is built from may still change
 
 ### **Development Setup**
 ```bash

@@ -55,7 +55,7 @@ wal-db, lsm-db, page-db and emdb are my own crates. They are in the table on the
 
 This is sled 0.34.7, released in 2021 and still the newest stable release on crates.io. sled's main branch is a rewrite (the 1.0 alphas); it was not run, and nothing here is about it.
 
-**What was observed.** The workload opens a database, inserts one record, calls `Db::flush()`, and acknowledges the record when `flush()` returns. In the device state the kernel backend rebuilt for that moment, the record is absent: sled opens, and its tree is empty. The same on ext4 and on XFS, at the first acknowledgement, in every run: two earlier runs and this one, six device logs in all. The report below is this run's, on ext4.
+**What was observed.** The workload opens a database, inserts one record, calls `Db::flush()`, and acknowledges the record when `flush()` returns. In the device state the kernel backend rebuilt for that moment, the record is absent: sled 0.34.7 opens, and its tree is empty. The same on ext4 and on XFS, at the first acknowledgement, in every run: two earlier runs and this one, six device logs in all. The report below is this run's, on ext4.
 
 ```text
 outage: a crash state fails the check
@@ -69,11 +69,11 @@ outage: a crash state fails the check
 
 **What it contradicts.** The documentation of `flush` in 0.34.7: "Synchronously flushes all dirty IO buffers and calls fsync. If this succeeds, it is guaranteed that all previous writes will be recovered if the system crashes."
 
-**Why.** On Linux, 0.34.7 writes its log with `pwrite` followed by `sync_file_range`, and calls `fsync` there only when `sync_file_range` is not available ([`src/pagecache/iobuf.rs`](https://github.com/spacejam/sled/blob/v0.34.7/src/pagecache/iobuf.rs), in `write_to_log`). `sync_file_range` starts and waits for writeback of the file's data pages. It does not flush the device's write cache and does not commit the file's metadata. A real `fsync` comes from sled's background flush thread, every 500 ms by default, so the window is short. It is not zero, and `flush()` returns inside it.
+**Why.** On Linux, 0.34.7 writes its log with `pwrite` followed by `sync_file_range`, and calls `fsync` there only when `sync_file_range` is not available ([`src/pagecache/iobuf.rs`](https://github.com/spacejam/sled/blob/v0.34.7/src/pagecache/iobuf.rs), in `write_to_log`). `sync_file_range` starts and waits for writeback of the file's data pages. It does not flush the device's write cache and does not commit the file's metadata. A real `fsync` comes from the background flush thread, every 500 ms by default, so the window is short. It is not zero, and `flush()` returns inside it.
 
 **This is a known, open report, not a discovery.** [spacejam/sled#1452](https://github.com/spacejam/sled/issues/1452), "Data is not written durably", has said the same since July 2023. What this page adds is a reproduction with a tool, the exact state, and a command to rerun it.
 
-**What was not shown.** Loss on a physical drive. The backend models a device whose write cache is lost at a power cut, which is what a drive without power-loss protection has; a drive that keeps its cache would keep the record. Nobody cut power to anything for this. And it is one workload on one kernel: nothing here says anything about sled's behaviour once its background thread has run, or on another platform. Off Linux, 0.34.7 calls `fsync` on this path.
+**What was not shown.** Loss on a physical drive. The backend models a device whose write cache is lost at a power cut, which is what a drive without power-loss protection has; a drive that keeps its cache would keep the record. Nobody cut power to anything for this. And it is one workload on one kernel: nothing here says anything about what sled 0.34.7 does once its background thread has run, or on another platform. Off Linux, 0.34.7 calls `fsync` on this path.
 
 ## What each workload does
 
@@ -155,7 +155,7 @@ survey/target/release/outage-survey kernel --fs ext4 \
     --work /tmp/outage-survey --mount /mnt/outage --show-failures
 ```
 
-`--fs xfs` for XFS, a target's name at the end to run one (`outage-survey list` prints them), and `outage-survey dry` to run every workload once with no power cut, which needs no root and works anywhere the crates build.
+`--fs xfs` for XFS, a target's name at the end to run one (`outage-survey list` prints them), and `outage-survey dry` to run every workload once with no power cut, which needs no root and no kernel module. On Windows nine of the ten run that way; okaywal's workload stops with an access error there.
 
 The versions are pinned: [survey/Cargo.toml](../survey/Cargo.toml) names each crate with `=`, and [survey/Cargo.lock](../survey/Cargo.lock) holds everything under them.
 

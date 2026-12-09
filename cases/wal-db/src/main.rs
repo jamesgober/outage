@@ -182,7 +182,7 @@ fn prepare(case: &Path, outage: &Path, dir: &Path, version: &str) -> io::Result<
             .env("GIT_CEILING_DIRECTORIES", dir),
     )?;
 
-    // 3. The crate that runs the test. The copy asks for `outage = "0.2"`;
+    // 3. The crate that runs the test. The copy asks for `outage = "0.3"`;
     //    the patch table points that at this repository.
     let generated = dir.join("case");
     fs::create_dir_all(generated.join("src"))?;
@@ -192,7 +192,7 @@ fn prepare(case: &Path, outage: &Path, dir: &Path, version: &str) -> io::Result<
         format!(
             "[package]\nname = \"wal-db-{dashed}-case\"\nversion = \"0.0.0\"\n\
              edition = \"2024\"\npublish = false\n\n[dependencies]\n\
-             wal-db = {{ path = \"../wal-db\" }}\noutage = \"0.2\"\n\n\
+             wal-db = {{ path = \"../wal-db\" }}\noutage = \"0.3\"\n\n\
              [patch.crates-io]\noutage = {{ path = \"{outage}\" }}\n\n[workspace]\n",
             dashed = version.replace('.', "-"),
             outage = plain(outage),

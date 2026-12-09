@@ -7,13 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-09
+
+The API was read again next to two real uses, `cases/wal-db` and the new
+`cases/store-io`, and the names are now meant to stay until 1.0.
+`docs/API.md` says what is settled and what is not. `Acks`, `Budget` and
+`Replay` keep their names.
+
 ### Added
 
+- `outage::dry_run(dir, workload, check)`: the workload once in a real
+  directory and the check once on what it left, with no crash. For the
+  places where the crash states cannot be built, such as a kernel-backend
+  test on macOS or Windows. Both the survey and the store-io case had
+  written this by hand.
+- `Replay::point()`, `Replay::state()` and `Replay::recovery()`, and a
+  `Display` for `Replay` that prints the expression which builds it.
+- `cases/store-io`: store-io 0.6.1 from crates.io, unchanged, on the kernel
+  backend, on ext4 and XFS in CI. store-io writes with direct I/O through
+  io_uring, so the in-process backend cannot see it; the folder's README
+  says what the run covers and what it leaves out.
 - `survey/` and `docs/SURVEY.md`: the kernel backend run against published
-  storage crates (redb, sled, fjall, okaywal, SQLite through rusqlite,
+  storage crates (redb, sled 0.34.7, fjall, okaywal, SQLite through rusqlite,
   wal-db, lsm-db, page-db, emdb) on ext4 and XFS, with a workflow that
   reruns it by hand and weekly. The `survey/` crate is not part of the
   published package.
+
+### Changed
+
+- **Breaking:** the fields of `Replay` are private and it is no longer
+  `#[non_exhaustive]`. Migration: `replay.point` becomes `replay.point()`,
+  `replay.state` becomes `replay.state()`, `replay.recovery` becomes
+  `replay.recovery()`. Building one is unchanged: `Replay::new(point, state)`
+  and `.during_recovery(point, state)`.
+- `Error::NoSuchState` prints the whole state it was asked for, a second
+  crash included.
+- The message of `Error::Unsupported` off Linux names `dry_run`.
+
+### Fixed
+
+- `Error::Io` printed `outage: outage: ...` for errors the kernel backend
+  had already named. It prints the name once.
 
 ## [0.2.0] - 2026-12-07
 

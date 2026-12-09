@@ -24,6 +24,7 @@
 | [Changelog](../CHANGELOG.md) | What changed in each version |
 | [Survey](./SURVEY.md) | The kernel backend against nine published storage crates on ext4 and XFS: versions, workloads, states checked, results, and what a pass does not mean |
 | [A real finding](../cases/wal-db/README.md) | wal-db 1.4.0 and 1.4.1 from crates.io: what outage found, what the fix changed, and what was never shown |
+| [A crate with its own I/O](../cases/store-io/README.md) | store-io 0.6.1 from crates.io on the kernel backend: why the in-process backend cannot reach it, what the run covers and what it leaves out |
 
 ## Where to start
 

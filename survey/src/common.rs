@@ -96,25 +96,25 @@ where
 {
     match mode {
         Mode::Dry(dir) => {
-            let mut acked = 0usize;
-            if let Err(e) = workload(dir, &mut |_| acked += 1) {
-                return Verdict::Error(format!("the workload failed: {e}"));
-            }
-            if acked as u64 != RECORDS {
-                return Verdict::Error(format!(
-                    "the workload acknowledged {acked} of {RECORDS} records"
-                ));
-            }
-            match check(dir, acked) {
-                Ok(()) => Verdict::Pass {
+            let result = outage::dry_run(
+                dir,
+                |dir: &Path, acks: &mut Acks<u64>| workload(dir, &mut |i| acks.push(i)),
+                |dir: &Path, acked: &[u64]| check(dir, acked.len()),
+            );
+            match result {
+                Ok(pushed) if pushed as u64 == RECORDS => Verdict::Pass {
                     states: 1,
                     crash_points: 0,
                     entries: 0,
                 },
-                Err(message) => Verdict::Fail {
+                Ok(pushed) => Verdict::Error(format!(
+                    "the workload acknowledged {pushed} of {RECORDS} records"
+                )),
+                Err(Error::CheckFailsWithoutCrash(message)) => Verdict::Fail {
                     report: message.clone(),
                     message,
                 },
+                Err(other) => Verdict::Error(other.to_string()),
             }
         }
         Mode::Kernel(kernel) => {

@@ -179,8 +179,6 @@ where
     EW: fmt::Display,
     EC: fmt::Display,
 {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-
     use crate::run::Marker;
 
     let device = device::Device::create(kernel)?;
@@ -200,13 +198,8 @@ where
         .run(&log, &acks, |image, acked| {
             device::mount_image(image, &kernel.mount, kernel.fs)
                 .map_err(|e| format!("the file system does not mount: {e}"))?;
-            let outcome = catch_unwind(AssertUnwindSafe(|| check(&kernel.mount, acked)));
+            let checked = crate::run::guarded(&kernel.mount, acked, &check);
             let unmounted = device::unmount(&kernel.mount);
-            let checked = match outcome {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(e.to_string()),
-                Err(_) => Err("the check panicked".to_owned()),
-            };
             checked.and(unmounted.map_err(|e| format!("could not unmount the state: {e}")))
         })
 }
@@ -225,7 +218,8 @@ where
     EC: fmt::Display,
 {
     Err(Error::Unsupported(
-        "the kernel backend needs Linux with dm-log-writes; use the in-process backend here",
+        "the kernel backend needs Linux with dm-log-writes; here, use the in-process backend, or \
+         outage::dry_run to run the workload and the check with no crash",
     ))
 }
 

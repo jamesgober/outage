@@ -33,6 +33,8 @@ pub(crate) enum Marker {
     /// Called with each acknowledgement's number.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Device(String),
+    /// A dry run: nothing is recorded, so there is nothing to mark.
+    None,
 }
 
 impl<A> Acks<A> {
@@ -53,6 +55,7 @@ impl<A> Acks<A> {
         let marked = match &self.marker {
             Marker::Disk(disk) => disk.ack(),
             Marker::Device(name) => crate::kernel::mark(name, self.values.len()),
+            Marker::None => Ok(()),
         };
         if let Err(e) = marked {
             let _ = self.error.get_or_insert(e);
@@ -143,27 +146,24 @@ impl Budget {
 
 /// One crash state of a run, by number: enough to check it again alone.
 ///
+/// A [`Failure`] gives one ([`Failure::replay`]) and prints it as the code
+/// that builds it; [`Outage::replay`] takes it.
+///
 /// ```
 /// use outage::Replay;
 ///
 /// let first = Replay::new(12, 3);
-/// assert_eq!((first.point, first.state, first.recovery), (12, 3, None));
+/// assert_eq!((first.point(), first.state(), first.recovery()), (12, 3, None));
 /// // A state that needs a second crash, inside recovery.
 /// let second = first.during_recovery(2, 1);
-/// assert_eq!(second.recovery, Some((2, 1)));
+/// assert_eq!(second.recovery(), Some((2, 1)));
+/// assert_eq!(second.to_string(), "Replay::new(12, 3).during_recovery(2, 1)");
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct Replay {
-    /// The crash point: the crash happens just after this recorded
-    /// operation (numbered from 0).
-    pub point: usize,
-    /// The state's number among those generated at that point.
-    pub state: usize,
-    /// For a state that needs a second crash, during recovery: the crash
-    /// point among the operations recovery did on the first state, and the
-    /// state's number there.
-    pub recovery: Option<(usize, usize)>,
+    point: usize,
+    state: usize,
+    recovery: Option<(usize, usize)>,
 }
 
 impl Replay {
@@ -184,6 +184,38 @@ impl Replay {
     pub fn during_recovery(mut self, point: usize, state: usize) -> Self {
         self.recovery = Some((point, state));
         self
+    }
+
+    /// The crash point: the crash happens just after this recorded
+    /// operation (numbered from 0).
+    #[must_use]
+    pub fn point(&self) -> usize {
+        self.point
+    }
+
+    /// The state's number among those generated at that point.
+    #[must_use]
+    pub fn state(&self) -> usize {
+        self.state
+    }
+
+    /// For a state that needs a second crash, during recovery: the crash
+    /// point among the operations recovery did on the first state, and the
+    /// state's number there.
+    #[must_use]
+    pub fn recovery(&self) -> Option<(usize, usize)> {
+        self.recovery
+    }
+}
+
+/// The code that builds this value, as a failure's report prints it.
+impl fmt::Display for Replay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Replay::new({}, {})", self.point, self.state)?;
+        if let Some((point, state)) = self.recovery {
+            write!(f, ".during_recovery({point}, {state})")?;
+        }
+        Ok(())
     }
 }
 
@@ -506,17 +538,10 @@ impl fmt::Display for Failure {
                 }
             }
         }
-        if let Some(r) = self.replay {
-            let state = match r.recovery {
-                None => format!("Replay::new({}, {})", r.point, r.state),
-                Some((point, state)) => format!(
-                    "Replay::new({}, {}).during_recovery({point}, {state})",
-                    r.point, r.state
-                ),
-            };
+        if let Some(replay) = self.replay {
             writeln!(
                 f,
-                "  check it again:  Outage::new().seed({}).replay({state})",
+                "  check it again:  Outage::new().seed({}).replay({replay})",
                 self.seed
             )?;
             writeln!(
@@ -565,13 +590,18 @@ impl fmt::Display for Error {
             Error::NoAcknowledgement => {
                 f.write_str("outage: the workload pushed no acknowledgement; nothing to check")
             }
-            Error::NoSuchState(r) => write!(
-                f,
-                "outage: the recorded run has no state {} at crash point {}",
-                r.state, r.point
-            ),
+            Error::NoSuchState(replay) => {
+                write!(f, "outage: the recorded run has no state {replay}")
+            }
             Error::Unsupported(why) => write!(f, "outage: {why}"),
-            Error::Io(e) => write!(f, "outage: {e}"),
+            Error::Io(e) => {
+                // An error the harness made already says whose it is.
+                let text = e.to_string();
+                match text.strip_prefix("outage: ") {
+                    Some(rest) => write!(f, "outage: {rest}"),
+                    None => write!(f, "outage: {text}"),
+                }
+            }
         }
     }
 }
@@ -739,7 +769,7 @@ impl Outage {
     }
 
     /// Turns crashes during recovery off: the check runs once per crash
-    /// state of the workload and its own writes are not cut, as in 0.1.
+    /// state of the workload and its own writes are not cut.
     #[must_use]
     pub fn without_recovery_crashes(mut self) -> Self {
         self.recovery = None;
@@ -1356,10 +1386,19 @@ where
     EC: fmt::Display,
 {
     let mount = Mount::new(root.to_path_buf(), tree);
-    let outcome = catch_unwind(AssertUnwindSafe(|| check(root, acked)));
+    let verdict = guarded(root, acked, check);
     let events = mount.0.take_events();
     drop(mount);
-    let verdict = match outcome {
+    (verdict, events)
+}
+
+/// Runs the check once. Its error, or its panic, as text.
+pub(crate) fn guarded<A, C, EC>(dir: &Path, acked: &[A], check: &C) -> Result<(), String>
+where
+    C: Fn(&Path, &[A]) -> Result<(), EC>,
+    EC: fmt::Display,
+{
+    match catch_unwind(AssertUnwindSafe(|| check(dir, acked))) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(e.to_string()),
         Err(panic) => {
@@ -1370,8 +1409,7 @@ where
                 .unwrap_or("(no message)");
             Err(format!("the check panicked: {text}"))
         }
-    };
-    (verdict, events)
+    }
 }
 
 /// Restores what the crash took, piece by piece, keeping each restoration
@@ -1543,6 +1581,68 @@ where
     EC: fmt::Display,
 {
     Outage::new().run(workload, check)
+}
+
+/// Runs `workload` once in the real directory `dir`, then `check` once on
+/// what it left. No crash, no simulated disk, nothing recorded.
+///
+/// This answers one question: do the workload and the check agree when
+/// nothing goes wrong? It is for the places where the crash states cannot
+/// be built: a test for the kernel backend on a machine without
+/// `dm-log-writes`, or on macOS or Windows. The same two closures go to
+/// [`Outage::run`] where they can.
+///
+/// `dir` is created if it is missing and is left as the workload and the
+/// check leave it. Returns how many acknowledgements the workload pushed.
+///
+/// ```
+/// # fn main() -> Result<(), outage::Error> {
+/// let dir = std::env::temp_dir().join(format!("outage-doc-{}", std::process::id()));
+/// let pushed = outage::dry_run(
+///     &dir,
+///     |dir, acks| {
+///         std::fs::write(dir.join("value"), b"42")?;
+///         acks.push("value is 42");
+///         std::io::Result::Ok(())
+///     },
+///     |dir, _acked: &[&str]| match std::fs::read(dir.join("value")) {
+///         Ok(bytes) if bytes == b"42" => Ok(()),
+///         other => Err(format!("value is {other:?}")),
+///     },
+/// )?;
+/// assert_eq!(pushed, 1);
+/// # let _ = std::fs::remove_dir_all(&dir);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// [`Error::Workload`] when the workload fails, [`Error::NoAcknowledgement`]
+/// when it pushed nothing, [`Error::CheckFailsWithoutCrash`] when the check
+/// rejects what the workload left, and [`Error::Io`] when `dir` cannot be
+/// created. Never [`Error::Failed`]: no crash state is built.
+pub fn dry_run<A, W, C, EW, EC>(
+    dir: impl AsRef<Path>,
+    workload: W,
+    check: C,
+) -> Result<usize, Error>
+where
+    W: FnOnce(&Path, &mut Acks<A>) -> Result<(), EW>,
+    C: Fn(&Path, &[A]) -> Result<(), EC>,
+    EW: fmt::Display,
+    EC: fmt::Display,
+{
+    let dir = dir.as_ref();
+    std::fs::create_dir_all(dir)?;
+    let mut acks = Acks::new(Marker::None);
+    workload(dir, &mut acks).map_err(|e| Error::Workload(e.to_string()))?;
+    let acks = acks.finish()?;
+    if acks.is_empty() {
+        return Err(Error::NoAcknowledgement);
+    }
+    guarded(dir, &acks, &check).map_err(Error::CheckFailsWithoutCrash)?;
+    Ok(acks.len())
 }
 
 #[cfg(test)]

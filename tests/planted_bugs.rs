@@ -381,7 +381,7 @@ fn test_truncate_before_sync_is_caught_by_a_crash_during_recovery() {
 
     // And the state it names fails alone.
     let replay = failure.replay().unwrap();
-    assert!(replay.recovery.is_some());
+    assert!(replay.recovery().is_some());
     let alone = failed(
         Outage::new()
             .replay(replay)
@@ -390,11 +390,11 @@ fn test_truncate_before_sync_is_caught_by_a_crash_during_recovery() {
     assert_eq!(alone.message(), failure.message());
     assert_eq!(
         alone.during_recovery().map(|c| c.point()),
-        Some(replay.recovery.unwrap().0)
+        Some(replay.recovery().unwrap().0)
     );
     // The first crash alone, without the second, passes.
     let first_only = Outage::new()
-        .replay(outage::Replay::new(replay.point, replay.state))
+        .replay(outage::Replay::new(replay.point(), replay.state()))
         .run(fold_workload(), fold_check(FoldFlavor::TruncatesBeforeSync))
         .unwrap();
     assert_eq!(first_only.states_checked, 1);

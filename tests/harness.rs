@@ -3,7 +3,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::{io::Write, path::Path};
+use std::{
+    io::{self, Write},
+    path::Path,
+};
 
 use outage::{Acks, Budget, Error, Model, Outage, Replay, fs};
 
@@ -612,4 +615,90 @@ fn test_replay_of_a_second_crash_the_run_does_not_have_is_refused() {
         .run(six_records, scribbling_check(&seen))
         .unwrap();
     assert_eq!((one.states_checked, one.recovery_states_checked), (1, 1));
+}
+
+/// A fresh real directory for a dry run, removed when dropped.
+struct RealDir(std::path::PathBuf);
+
+impl RealDir {
+    fn new(name: &str) -> Self {
+        Self(std::env::temp_dir().join(format!("outage-dry-{name}-{}", std::process::id())))
+    }
+}
+
+impl Drop for RealDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn test_a_dry_run_runs_the_workload_and_the_check_once_in_a_real_directory() {
+    let dir = RealDir::new("agree");
+    let checks = std::cell::Cell::new(0usize);
+    let pushed = outage::dry_run(
+        &dir.0,
+        |dir: &Path, acks: &mut Acks<u8>| {
+            // Not synced: with no crash there is nothing to lose.
+            fs::write(dir.join("a"), [1u8; 10])?;
+            acks.push(1);
+            fs::write(dir.join("b"), [2u8; 10])?;
+            acks.push(2);
+            io::Result::Ok(())
+        },
+        |dir: &Path, acked: &[u8]| {
+            checks.set(checks.get() + 1);
+            if acked != [1, 2] {
+                return Err(format!("the check was given {acked:?}"));
+            }
+            match (fs::read(dir.join("a")), fs::read(dir.join("b"))) {
+                (Ok(a), Ok(b)) if a == [1u8; 10] && b == [2u8; 10] => Ok(()),
+                other => Err(format!("{other:?}")),
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!((pushed, checks.get()), (2, 1));
+    // The files are real ones, in the directory that was named.
+    assert_eq!(std::fs::read(dir.0.join("a")).unwrap(), [1u8; 10]);
+}
+
+#[test]
+fn test_a_dry_run_reports_each_way_it_can_end_without_a_verdict() {
+    let dir = RealDir::new("errors");
+    let ok = |_: &Path, _: &[u8]| Ok::<(), String>(());
+    let failed = outage::dry_run(&dir.0, |_: &Path, _: &mut Acks<u8>| Err("no space"), ok);
+    assert!(matches!(failed, Err(Error::Workload(e)) if e == "no space"));
+    let silent = outage::dry_run(
+        &dir.0,
+        |_: &Path, _: &mut Acks<u8>| Ok::<(), String>(()),
+        ok,
+    );
+    assert!(matches!(silent, Err(Error::NoAcknowledgement)));
+    let push = |_: &Path, acks: &mut Acks<u8>| {
+        acks.push(1);
+        Ok::<(), String>(())
+    };
+    let disagree = outage::dry_run(&dir.0, push, |_: &Path, _: &[u8]| Err("record 1 is gone"));
+    assert!(matches!(disagree, Err(Error::CheckFailsWithoutCrash(e)) if e == "record 1 is gone"));
+    let panicked = outage::dry_run(&dir.0, push, |_: &Path, _: &[u8]| -> Result<(), String> {
+        panic!("slot 3 is empty")
+    });
+    assert!(
+        matches!(panicked, Err(Error::CheckFailsWithoutCrash(e)) if e == "the check panicked: slot 3 is empty")
+    );
+}
+
+#[test]
+fn test_an_error_says_outage_once() {
+    // The harness's own I/O errors already start with the name.
+    let named = Error::from(io::Error::other("outage: could not unmount"));
+    assert_eq!(named.to_string(), "outage: could not unmount");
+    let plain = Error::from(io::Error::other("no such device"));
+    assert_eq!(plain.to_string(), "outage: no such device");
+    let missing = Error::NoSuchState(Replay::new(4, 0).during_recovery(99, 0));
+    assert_eq!(
+        missing.to_string(),
+        "outage: the recorded run has no state Replay::new(4, 0).during_recovery(99, 0)"
+    );
 }

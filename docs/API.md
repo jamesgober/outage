@@ -17,12 +17,14 @@
 
 <br>
 
-Version 0.2.0. Pre-1.0: the API may change in a minor version.
+Version 0.3.0. Pre-1.0. The names on this page were reviewed for this version and are meant to stay: see [What is settled](#what-is-settled).
 
 ## Table of Contents
 
+- [What is settled](#what-is-settled)
 - [Running a crash test](#running-a-crash-test)
   - [`check`](#check)
+  - [`dry_run`](#dry_run)
   - [`Outage`](#outage)
   - [`Acks`](#acks)
   - [`Budget`](#budget)
@@ -51,6 +53,33 @@ Version 0.2.0. Pre-1.0: the API may change in a minor version.
   - [`Replayer`](#replayer)
   - [`subsets`](#subsets)
 - [`VERSION`](#version)
+
+---
+
+## What is settled
+
+The API was first written against toy stores. For 0.3 it was read again next to two real uses, [cases/wal-db](../cases/wal-db/) on the in-process backend and [cases/store-io](../cases/store-io/) on the kernel backend, and next to the ten workloads of the [survey](./SURVEY.md). What came out of that is in the [changelog](../CHANGELOG.md). What follows is not expected to be renamed, removed or reshaped again before 1.0:
+
+- `check`, `dry_run`, and `Outage` with its methods `model`, `budget`, `recovery`, `without_recovery_crashes`, `seed`, `replay`, `kernel` and `run`;
+- the two closures: `workload(&Path, &mut Acks<A>)` and `check(&Path, &[A])`;
+- `Acks`, `Budget` and `Replay`, by those names;
+- `Report`, `Failure`, `RecoveryCrash`, `Image` and `Error`;
+- `Model` and `Names`;
+- `kernel::Kernel` and `kernel::FileSystem`;
+- `outage::fs`, which follows `std::fs` and has no names of its own to settle.
+
+The three names that were open:
+
+- **`Acks`** stays. It is in the signature of every workload, so it is short; the text around it says "acknowledgement" in full. An attempt (a change that a crash may leave done or not done) goes through the same `push` as an acknowledgement. Both ports needed attempts, and in both only the check knew what an attempt allowed, so a second method would have added a name and no meaning.
+- **`Budget`** stays, one type for both levels: `budget(..)` for the workload's crash states and `recovery(..)` for a second crash. It does not apply to the kernel backend, whose states are counted another way (`Kernel::subsets`, `Kernel::tears`).
+- **`Replay`** stays, with its fields now behind methods like every other type here.
+
+Settled does not mean closed. Methods can be added. `Report` can gain fields, and `Error`, `Names`, `FileSystem`, `When` and `Action` can gain variants: all of them are `#[non_exhaustive]`.
+
+Not settled:
+
+- `kernel::Log`, `kernel::Entry`, `kernel::Replayer` and `kernel::subsets`. They are the pieces the kernel backend is built from, and device errors and torn writes are still to come there.
+- `outage::failpoint`. It has not changed since 0.1 and I have no plan to change it, but neither port used it, so it has had less use than the rest.
 
 ---
 
@@ -95,6 +124,30 @@ assert!(report.exhaustive);
 ```
 
 **Errors**: see [`Error`](#error).
+
+### `dry_run`
+
+```rust
+pub fn dry_run<A, W, C, EW, EC>(dir: impl AsRef<Path>, workload: W, check: C) -> Result<usize, Error>
+where
+    W: FnOnce(&Path, &mut Acks<A>) -> Result<(), EW>,
+    C: Fn(&Path, &[A]) -> Result<(), EC>,
+    EW: Display,
+    EC: Display,
+```
+
+Runs `workload` once in the real directory `dir`, then `check` once on what it left. No crash, no simulated disk, nothing recorded. Returns how many acknowledgements were pushed.
+
+It answers one question: do the workload and the check agree when nothing goes wrong? Use it where the crash states cannot be built: a test for the kernel backend on a machine without `dm-log-writes`, or on macOS or Windows. The same two closures go to `Outage::run` where they can.
+
+- `dir` is created if it is missing, and is left as the workload and the check leave it.
+- Code that does its file calls through `outage::fs` works here too: a path outside a simulated disk goes to the real file system.
+
+```rust
+let pushed = outage::dry_run("target/dry", workload, check)?;
+```
+
+**Errors**: `Error::Workload`, `Error::NoAcknowledgement`, `Error::CheckFailsWithoutCrash` (the check returned `Err` or panicked), and `Error::Io` when `dir` cannot be created. Never `Error::Failed`.
 
 ### `Outage`
 
@@ -213,7 +266,7 @@ What a run that found no failure covered. Fields:
 | `NoAcknowledgement` | Nothing was pushed | Push an acknowledgement |
 | `NoSuchState(Replay)` | `replay` named a state this run does not have | Use the seed, the workload, the model and the budgets of the run that failed |
 | `Unsupported(&str)` | The backend is not available here | Use the in-process backend |
-| `Io(io::Error)` | A step of the harness failed: a device command, a mount, an unreadable log | Read the message |
+| `Io(io::Error)` | A step of the harness failed: a device command, a mount, an unreadable log, a directory that cannot be created | Read the message |
 
 `Debug` prints the same text as `Display`, so `unwrap()` in a test shows the report.
 
@@ -252,22 +305,16 @@ if let Err(outage::Error::Failed(failure)) = result {
 
 ### `Replay`
 
-```rust
-#[non_exhaustive]
-pub struct Replay {
-    pub point: usize,
-    pub state: usize,
-    pub recovery: Option<(usize, usize)>,
-}
-```
-
-One crash state of a run by number.
+One crash state of a run by number. A `Failure` gives one and prints it as the code that builds it.
 
 | Item | Meaning |
 |---|---|
 | `Replay::new(point, state)` | State number `state` at crash point `point` of the workload |
 | `during_recovery(point, state)` | The state a second crash leaves: recovery ran on the first state and was cut after its own operation `point`, in state number `state` there |
-| `recovery` | The second crash as `(point, state)`, if there is one |
+| `point()`, `state()` | The crash point and the state's number there |
+| `recovery()` | The second crash as `(point, state)`, if there is one |
+
+`Display` prints the expression, for example `Replay::new(7, 0).during_recovery(1, 4)`.
 
 `Outage::new().seed(s).replay(r).run(workload, check)` checks that state alone, given the same workload, the seed `s` the failure printed, and the model and budgets of the run that failed.
 
@@ -409,7 +456,7 @@ let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage")
 let result = Outage::new().kernel(kernel).run(workload, check);
 ```
 
-Off Linux, `run` returns `Error::Unsupported` and runs nothing.
+Off Linux, `run` returns `Error::Unsupported` and runs nothing. [`dry_run`](#dry_run) runs the same workload and check there with no crash.
 
 ### `Log` and `Entry`
 

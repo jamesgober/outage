@@ -65,6 +65,10 @@
 //!   system on a `dm-log-writes` device; nothing in the code under test is
 //!   replaced.
 //!
+//! Where neither can build the crash states (a test written for the kernel
+//! backend, on a machine that is not Linux), [`dry_run`] runs the same
+//! workload and check once with no crash, to show that they agree.
+//!
 //! # Plugging in
 //!
 //! outage is not a dependency of a release build. A crate swaps one import
@@ -79,7 +83,7 @@
 //!
 //! ```toml
 //! [target.'cfg(outage)'.dependencies]
-//! outage = "0.2"
+//! outage = "0.3"
 //!
 //! [lints.rust]
 //! unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)'] }
@@ -165,7 +169,9 @@ mod rng;
 mod run;
 
 pub use model::{Model, Names};
-pub use run::{Acks, Budget, Error, Failure, Image, Outage, RecoveryCrash, Replay, Report, check};
+pub use run::{
+    Acks, Budget, Error, Failure, Image, Outage, RecoveryCrash, Replay, Report, check, dry_run,
+};
 
 /// The crate's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
