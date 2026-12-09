@@ -73,6 +73,34 @@ impl<A> Acks<A> {
     /// Every crash state from here on is checked against it. Crash points
     /// before the first acknowledgement are not checked at all, so push one
     /// as soon as the store exists.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Write;
+    /// use outage::fs;
+    ///
+    /// let report = outage::check(
+    ///     |dir, acks| {
+    ///         let mut log = fs::File::create(dir.join("log"))?;
+    ///         fs::File::open(dir)?.sync_all()?;
+    ///         // The log exists, with no record yet.
+    ///         acks.push(0);
+    ///         log.write_all(&[1])?;
+    ///         log.sync_data()?;
+    ///         // The log has one record.
+    ///         acks.push(1);
+    ///         std::io::Result::Ok(())
+    ///     },
+    ///     // The last value pushed is how many records the log must hold.
+    ///     |dir, acked: &[usize]| match fs::read(dir.join("log")) {
+    ///         Ok(log) if Some(&log.len()) >= acked.last() => Ok(()),
+    ///         other => Err(format!("the log is {other:?}, acknowledged {acked:?}")),
+    ///     },
+    /// )
+    /// .unwrap();
+    /// assert_eq!(report.acknowledgements, 2);
+    /// ```
     pub fn push(&mut self, ack: A) {
         let marked = match &mut self.marker {
             Marker::Disk(disk) => disk.ack(),
@@ -86,12 +114,44 @@ impl<A> Acks<A> {
     }
 
     /// How many acknowledgements were pushed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let report = outage::check(
+    ///     |_dir, acks| {
+    ///         acks.push("first");
+    ///         acks.push("second");
+    ///         assert_eq!(acks.len(), 2);
+    ///         std::io::Result::Ok(())
+    ///     },
+    ///     |_dir, _acked: &[&str]| Ok::<(), String>(()),
+    /// )
+    /// .unwrap();
+    /// assert_eq!(report.acknowledgements, 2);
+    /// ```
     #[must_use]
     pub fn len(&self) -> usize {
         self.values.len()
     }
 
     /// Whether nothing was pushed yet.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let report = outage::check(
+    ///     |_dir, acks| {
+    ///         assert!(acks.is_empty());
+    ///         acks.push("created");
+    ///         assert!(!acks.is_empty());
+    ///         std::io::Result::Ok(())
+    ///     },
+    ///     |_dir, _acked: &[&str]| Ok::<(), String>(()),
+    /// )
+    /// .unwrap();
+    /// assert_eq!(report.acknowledgements, 1);
+    /// ```
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
@@ -134,6 +194,17 @@ impl Budget {
     /// At most `per_point` states at one crash point and `total` checks in
     /// the whole run. A crash point with no more than `per_point` states has
     /// all of them checked.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::Budget;
+    ///
+    /// let budget = Budget::new(128, 50_000);
+    /// assert_eq!(budget.per_point(), 128);
+    /// // Zero is taken as one: a run always checks something.
+    /// assert_eq!(Budget::new(0, 0), Budget::new(1, 1));
+    /// ```
     #[must_use]
     pub fn new(per_point: usize, total: usize) -> Self {
         Self {
@@ -145,6 +216,33 @@ impl Budget {
     /// No limit: every state of the model at every crash point. Only for
     /// small workloads; the number of states grows with every unsynced
     /// block.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Write;
+    /// use outage::{Budget, Outage, fs};
+    ///
+    /// let report = Outage::new()
+    ///     .budget(Budget::exhaustive())
+    ///     .run(
+    ///         |dir, acks| {
+    ///             let mut file = fs::File::create(dir.join("value"))?;
+    ///             file.write_all(b"42")?;
+    ///             file.sync_all()?;
+    ///             fs::File::open(dir)?.sync_all()?;
+    ///             acks.push("value is 42");
+    ///             std::io::Result::Ok(())
+    ///         },
+    ///         |dir, _acked| match fs::read(dir.join("value")) {
+    ///             Ok(bytes) if bytes == b"42" => Ok(()),
+    ///             other => Err(format!("value is {other:?}")),
+    ///         },
+    ///     )
+    ///     .unwrap();
+    /// // Nothing was left out, so the report can say so.
+    /// assert!(report.exhaustive);
+    /// ```
     #[must_use]
     pub fn exhaustive() -> Self {
         Self {
@@ -154,12 +252,30 @@ impl Budget {
     }
 
     /// The limit at one crash point.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::Budget;
+    ///
+    /// assert_eq!(Budget::new(16, 1_000).per_point(), 16);
+    /// assert_eq!(Budget::default().per_point(), 64);
+    /// ```
     #[must_use]
     pub fn per_point(&self) -> usize {
         self.per_point
     }
 
     /// The limit over the whole run.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::Budget;
+    ///
+    /// assert_eq!(Budget::new(16, 1_000).total(), 1_000);
+    /// assert_eq!(Budget::default().total(), 20_000);
+    /// ```
     #[must_use]
     pub fn total(&self) -> usize {
         self.total
@@ -190,6 +306,20 @@ pub struct Replay {
 
 impl Replay {
     /// State number `state` at crash point `point` of the workload.
+    ///
+    /// # Examples
+    ///
+    /// A failure's report prints this call. Pasted into the test, it names
+    /// the same state again:
+    ///
+    /// ```
+    /// use outage::{Outage, Replay};
+    ///
+    /// let replay = Replay::new(7, 0);
+    /// assert_eq!((replay.point(), replay.state()), (7, 0));
+    /// let again = Outage::new().seed(0).replay(replay);
+    /// # let _ = again;
+    /// ```
     #[must_use]
     pub fn new(point: usize, state: usize) -> Self {
         Self {
@@ -202,6 +332,18 @@ impl Replay {
     /// The state a second crash leaves: recovery ran on this state, and was
     /// cut just after its own operation `point`, in state number `state`
     /// there.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::Replay;
+    ///
+    /// // The first crash is state 0 at point 7. Recovery ran on it and was
+    /// // cut after its operation 1, in state 4 there.
+    /// let replay = Replay::new(7, 0).during_recovery(1, 4);
+    /// assert_eq!(replay.recovery(), Some((1, 4)));
+    /// assert_eq!((replay.point(), replay.state()), (7, 0));
+    /// ```
     #[must_use]
     pub fn during_recovery(mut self, point: usize, state: usize) -> Self {
         self.recovery = Some((point, state));
@@ -210,12 +352,30 @@ impl Replay {
 
     /// The crash point: the crash happens just after this recorded
     /// operation (numbered from 0).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::Replay;
+    ///
+    /// assert_eq!(Replay::new(12, 3).point(), 12);
+    /// // A second crash does not move the first.
+    /// assert_eq!(Replay::new(12, 3).during_recovery(2, 1).point(), 12);
+    /// ```
     #[must_use]
     pub fn point(&self) -> usize {
         self.point
     }
 
     /// The state's number among those generated at that point.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::Replay;
+    ///
+    /// assert_eq!(Replay::new(12, 3).state(), 3);
+    /// ```
     #[must_use]
     pub fn state(&self) -> usize {
         self.state
@@ -224,6 +384,16 @@ impl Replay {
     /// For a state that needs a second crash, during recovery: the crash
     /// point among the operations recovery did on the first state, and the
     /// state's number there.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::Replay;
+    ///
+    /// let first = Replay::new(12, 3);
+    /// assert_eq!(first.recovery(), None);
+    /// assert_eq!(first.during_recovery(2, 1).recovery(), Some((2, 1)));
+    /// ```
     #[must_use]
     pub fn recovery(&self) -> Option<(usize, usize)> {
         self.recovery
@@ -242,6 +412,34 @@ impl fmt::Display for Replay {
 }
 
 /// What a run that found no failure covered.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::Write;
+/// use outage::fs;
+///
+/// let report = outage::check(
+///     |dir, acks| {
+///         let mut file = fs::File::create(dir.join("value"))?;
+///         file.write_all(b"42")?;
+///         file.sync_all()?;
+///         fs::File::open(dir)?.sync_all()?;
+///         acks.push("value is 42");
+///         std::io::Result::Ok(())
+///     },
+///     |dir, _acked: &[&str]| match fs::read(dir.join("value")) {
+///         Ok(bytes) if bytes == b"42" => Ok(()),
+///         other => Err(format!("value is {other:?}")),
+///     },
+/// )
+/// .unwrap();
+/// // Four file operations and the acknowledgement.
+/// assert_eq!((report.operations, report.acknowledgements), (5, 1));
+/// assert!(report.states_checked > 0 && report.exhaustive);
+/// // `Display` puts the counts on one line.
+/// assert!(report.to_string().contains("crash states checked"));
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Report {
@@ -308,6 +506,35 @@ impl fmt::Display for Report {
 }
 
 /// The files and directories of one crash state.
+///
+/// # Examples
+///
+/// The failing run is the one shown on [`Failure`]: a store that
+/// acknowledges a byte it never synced.
+///
+/// ```
+/// # use std::{io::Write, path::Path};
+/// # use outage::{Acks, fs};
+/// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+/// #     let mut file = fs::File::create(dir.join("byte"))?;
+/// #     fs::File::open(dir)?.sync_all()?;
+/// #     file.write_all(&[7])?;
+/// #     acks.push(7);
+/// #     Ok(())
+/// # }
+/// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+/// #     match fs::read(dir.join("byte")) {
+/// #         Ok(bytes) if bytes == acked => Ok(()),
+/// #         _ => Err("the byte is gone"),
+/// #     }
+/// # }
+/// let Err(outage::Error::Failed(failure)) = outage::check(workload, check) else {
+///     panic!("the lost byte was not caught");
+/// };
+/// let image = failure.image().unwrap();
+/// // The file kept its new length and lost the byte, so it reads as zero.
+/// assert_eq!(image.read("byte"), Some(vec![0]));
+/// ```
 #[derive(Debug, Clone)]
 pub struct Image {
     tree: Tree,
@@ -316,6 +543,35 @@ pub struct Image {
 impl Image {
     /// Every path in the state with its bytes (`None` for a directory), in
     /// path order. Paths are relative to the disk and use `/`.
+    ///
+    /// # Examples
+    ///
+    /// The failing run is the one shown on [`Failure`]: a store that
+    /// acknowledges a byte it never synced.
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    /// #     let mut file = fs::File::create(dir.join("byte"))?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     file.write_all(&[7])?;
+    /// #     acks.push(7);
+    /// #     Ok(())
+    /// # }
+    /// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    /// #     match fs::read(dir.join("byte")) {
+    /// #         Ok(bytes) if bytes == acked => Ok(()),
+    /// #         _ => Err("the byte is gone"),
+    /// #     }
+    /// # }
+    /// let Err(outage::Error::Failed(failure)) = outage::check(workload, check) else {
+    ///     panic!("the lost byte was not caught");
+    /// };
+    /// let entries = failure.image().unwrap().entries();
+    /// // One file, one byte long, and the byte reads as zero.
+    /// assert_eq!(entries, [("byte".to_string(), Some(vec![0]))]);
+    /// ```
     #[must_use]
     pub fn entries(&self) -> Vec<(String, Option<Vec<u8>>)> {
         self.tree
@@ -327,6 +583,35 @@ impl Image {
 
     /// The bytes of the file at `path` (relative, `/` separated), if the
     /// state has it.
+    ///
+    /// # Examples
+    ///
+    /// The failing run is the one shown on [`Failure`]: a store that
+    /// acknowledges a byte it never synced.
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    /// #     let mut file = fs::File::create(dir.join("byte"))?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     file.write_all(&[7])?;
+    /// #     acks.push(7);
+    /// #     Ok(())
+    /// # }
+    /// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    /// #     match fs::read(dir.join("byte")) {
+    /// #         Ok(bytes) if bytes == acked => Ok(()),
+    /// #         _ => Err("the byte is gone"),
+    /// #     }
+    /// # }
+    /// let Err(outage::Error::Failed(failure)) = outage::check(workload, check) else {
+    ///     panic!("the lost byte was not caught");
+    /// };
+    /// let image = failure.image().unwrap();
+    /// assert_eq!(image.read("byte"), Some(vec![0]));
+    /// assert_eq!(image.read("no/such/file"), None);
+    /// ```
     #[must_use]
     pub fn read(&self, path: &str) -> Option<Vec<u8>> {
         let parts: Vec<String> = path
@@ -342,6 +627,37 @@ impl Image {
 
     /// Writes the state into the real directory `dir`, to look at it with
     /// other tools.
+    ///
+    /// # Examples
+    ///
+    /// The failing run is the one shown on [`Failure`]: a store that
+    /// acknowledges a byte it never synced.
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    /// #     let mut file = fs::File::create(dir.join("byte"))?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     file.write_all(&[7])?;
+    /// #     acks.push(7);
+    /// #     Ok(())
+    /// # }
+    /// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    /// #     match fs::read(dir.join("byte")) {
+    /// #         Ok(bytes) if bytes == acked => Ok(()),
+    /// #         _ => Err("the byte is gone"),
+    /// #     }
+    /// # }
+    /// let Err(outage::Error::Failed(failure)) = outage::check(workload, check) else {
+    ///     panic!("the lost byte was not caught");
+    /// };
+    /// let dir = std::env::temp_dir().join(format!("outage-doc-image-{}", std::process::id()));
+    /// failure.image().unwrap().write_to(&dir).unwrap();
+    /// // A real file now, for `hexdump` or the store's own tools.
+    /// assert_eq!(std::fs::read(dir.join("byte")).unwrap(), [0]);
+    /// # let _ = std::fs::remove_dir_all(&dir);
+    /// ```
     ///
     /// # Errors
     ///
@@ -370,6 +686,37 @@ impl Image {
 ///
 /// Its `Display` is the report a test prints; the accessors give the same
 /// facts as values.
+///
+/// # Examples
+///
+/// ```
+/// use std::{io::Write, path::Path};
+/// use outage::{Acks, fs};
+///
+/// // A store that acknowledges a byte it never synced.
+/// fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+///     let mut file = fs::File::create(dir.join("byte"))?;
+///     fs::File::open(dir)?.sync_all()?;
+///     file.write_all(&[7])?;
+///     acks.push(7);
+///     Ok(())
+/// }
+///
+/// fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+///     match fs::read(dir.join("byte")) {
+///         Ok(bytes) if bytes == acked => Ok(()),
+///         _ => Err("the byte is gone"),
+///     }
+/// }
+///
+/// let Err(outage::Error::Failed(failure)) = outage::check(workload, check) else {
+///     panic!("the lost byte was not caught");
+/// };
+/// assert_eq!(failure.message(), "the byte is gone");
+/// assert!(failure.lost()[0].contains("write byte"));
+/// // `Display` is the whole report, with the check's message in it.
+/// assert!(failure.to_string().contains("the byte is gone"));
+/// ```
 #[derive(Debug, Clone)]
 pub struct Failure {
     pub(crate) message: String,
@@ -393,6 +740,54 @@ pub struct Failure {
 /// The first crash left a state the check accepted. The operations the check
 /// did on it (the store's recovery) were recorded, and a crash part-way
 /// through them left the state that fails.
+///
+/// # Examples
+///
+/// ```
+/// use std::{io::Write, path::Path};
+/// use outage::{Acks, fs};
+///
+/// // The workload leaves one byte in a journal, and all of it is durable.
+/// fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+///     fs::File::create(dir.join("data"))?.sync_all()?;
+///     let mut journal = fs::File::create(dir.join("journal"))?;
+///     journal.write_all(&[7])?;
+///     journal.sync_all()?;
+///     fs::File::open(dir)?.sync_all()?;
+///     acks.push(7);
+///     Ok(())
+/// }
+///
+/// // Recovery moves the journal into the data file.
+/// fn recover(dir: &Path) -> std::io::Result<Vec<u8>> {
+///     let journal = fs::read(dir.join("journal"))?;
+///     if !journal.is_empty() {
+///         let mut data = fs::File::create(dir.join("data"))?;
+///         data.write_all(&journal)?;
+///         // The bug: the journal is emptied before the data is synced.
+///         fs::File::create(dir.join("journal"))?.sync_all()?;
+///         data.sync_all()?;
+///     }
+///     fs::read(dir.join("data"))
+/// }
+///
+/// fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+///     match recover(dir) {
+///         Ok(found) if found == acked => Ok(()),
+///         _ => Err("the byte is gone"),
+///     }
+/// }
+///
+/// let Err(outage::Error::Failed(failure)) = outage::check(workload, check) else {
+///     panic!("the cut recovery was not caught");
+/// };
+/// let second = failure.during_recovery().expect("a crash during recovery");
+/// // The first crash took nothing. The second took the data recovery wrote
+/// // and kept the emptied journal.
+/// assert!(failure.lost().is_empty());
+/// assert!(second.lost()[0].contains("write data"));
+/// assert_eq!(failure.image().unwrap().read("journal"), Some(vec![]));
+/// ```
 #[derive(Debug, Clone)]
 pub struct RecoveryCrash {
     point: usize,
@@ -421,6 +816,48 @@ impl RecoveryCrash {
 
     /// The second crash point: just after this operation of recovery
     /// (numbered from 0). On the kernel backend, just after this entry of
+    ///
+    /// # Examples
+    ///
+    /// The failing run is the one shown on [`RecoveryCrash`]: a store whose
+    /// recovery empties its journal before it syncs the data.
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    /// #     fs::File::create(dir.join("data"))?.sync_all()?;
+    /// #     let mut journal = fs::File::create(dir.join("journal"))?;
+    /// #     journal.write_all(&[7])?;
+    /// #     journal.sync_all()?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     acks.push(7);
+    /// #     Ok(())
+    /// # }
+    /// # fn recover(dir: &Path) -> std::io::Result<Vec<u8>> {
+    /// #     let journal = fs::read(dir.join("journal"))?;
+    /// #     if !journal.is_empty() {
+    /// #         let mut data = fs::File::create(dir.join("data"))?;
+    /// #         data.write_all(&journal)?;
+    /// #         fs::File::create(dir.join("journal"))?.sync_all()?;
+    /// #         data.sync_all()?;
+    /// #     }
+    /// #     fs::read(dir.join("data"))
+    /// # }
+    /// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    /// #     match recover(dir) {
+    /// #         Ok(found) if found == acked => Ok(()),
+    /// #         _ => Err("the byte is gone"),
+    /// #     }
+    /// # }
+    /// let Err(outage::Error::Failed(failure)) = outage::check(workload, check) else {
+    ///     panic!("the cut recovery was not caught");
+    /// };
+    /// let second = failure.during_recovery().expect("a crash during recovery");
+    /// // Recovery's operation 0 wrote the data and operation 1 cut the journal.
+    /// // The second crash comes just after the cut.
+    /// assert_eq!(second.point(), 1);
+    /// ```
     /// the log of what recovery wrote.
     #[must_use]
     pub fn point(&self) -> usize {
@@ -429,12 +866,97 @@ impl RecoveryCrash {
 
     /// How many operations recovery did on the first crash state when
     /// nothing cut it (kernel backend: how many entries were logged).
+    ///
+    /// # Examples
+    ///
+    /// The failing run is the one shown on [`RecoveryCrash`]: a store whose
+    /// recovery empties its journal before it syncs the data.
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    /// #     fs::File::create(dir.join("data"))?.sync_all()?;
+    /// #     let mut journal = fs::File::create(dir.join("journal"))?;
+    /// #     journal.write_all(&[7])?;
+    /// #     journal.sync_all()?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     acks.push(7);
+    /// #     Ok(())
+    /// # }
+    /// # fn recover(dir: &Path) -> std::io::Result<Vec<u8>> {
+    /// #     let journal = fs::read(dir.join("journal"))?;
+    /// #     if !journal.is_empty() {
+    /// #         let mut data = fs::File::create(dir.join("data"))?;
+    /// #         data.write_all(&journal)?;
+    /// #         fs::File::create(dir.join("journal"))?.sync_all()?;
+    /// #         data.sync_all()?;
+    /// #     }
+    /// #     fs::read(dir.join("data"))
+    /// # }
+    /// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    /// #     match recover(dir) {
+    /// #         Ok(found) if found == acked => Ok(()),
+    /// #         _ => Err("the byte is gone"),
+    /// #     }
+    /// # }
+    /// let Err(outage::Error::Failed(failure)) = outage::check(workload, check) else {
+    ///     panic!("the cut recovery was not caught");
+    /// };
+    /// let second = failure.during_recovery().expect("a crash during recovery");
+    /// // The write of the data, the cut of the journal, and a sync of each.
+    /// assert_eq!(second.operations(), 4);
+    /// assert!(second.point() < second.operations());
+    /// ```
     #[must_use]
     pub fn operations(&self) -> usize {
         self.operations
     }
 
     /// What the second crash took of recovery's own pending operations, one
+    ///
+    /// # Examples
+    ///
+    /// The failing run is the one shown on [`RecoveryCrash`]: a store whose
+    /// recovery empties its journal before it syncs the data.
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    /// #     fs::File::create(dir.join("data"))?.sync_all()?;
+    /// #     let mut journal = fs::File::create(dir.join("journal"))?;
+    /// #     journal.write_all(&[7])?;
+    /// #     journal.sync_all()?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     acks.push(7);
+    /// #     Ok(())
+    /// # }
+    /// # fn recover(dir: &Path) -> std::io::Result<Vec<u8>> {
+    /// #     let journal = fs::read(dir.join("journal"))?;
+    /// #     if !journal.is_empty() {
+    /// #         let mut data = fs::File::create(dir.join("data"))?;
+    /// #         data.write_all(&journal)?;
+    /// #         fs::File::create(dir.join("journal"))?.sync_all()?;
+    /// #         data.sync_all()?;
+    /// #     }
+    /// #     fs::read(dir.join("data"))
+    /// # }
+    /// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    /// #     match recover(dir) {
+    /// #         Ok(found) if found == acked => Ok(()),
+    /// #         _ => Err("the byte is gone"),
+    /// #     }
+    /// # }
+    /// let Err(outage::Error::Failed(failure)) = outage::check(workload, check) else {
+    ///     panic!("the cut recovery was not caught");
+    /// };
+    /// let second = failure.during_recovery().expect("a crash during recovery");
+    /// // The data recovery wrote is gone. The cut of the journal is not listed:
+    /// // it reached the disk.
+    /// assert_eq!(second.lost().len(), 1);
+    /// assert!(second.lost()[0].contains("write data"));
+    /// ```
     /// line each.
     #[must_use]
     pub fn lost(&self) -> &[String] {
@@ -444,6 +966,33 @@ impl RecoveryCrash {
 
 impl Failure {
     /// What the check returned (or its panic message).
+    ///
+    /// # Examples
+    ///
+    /// The failing run is the one shown on [`Failure`]: a store that
+    /// acknowledges a byte it never synced.
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    /// #     let mut file = fs::File::create(dir.join("byte"))?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     file.write_all(&[7])?;
+    /// #     acks.push(7);
+    /// #     Ok(())
+    /// # }
+    /// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    /// #     match fs::read(dir.join("byte")) {
+    /// #         Ok(bytes) if bytes == acked => Ok(()),
+    /// #         _ => Err("the byte is gone"),
+    /// #     }
+    /// # }
+    /// let Err(outage::Error::Failed(failure)) = outage::check(workload, check) else {
+    ///     panic!("the lost byte was not caught");
+    /// };
+    /// assert_eq!(failure.message(), "the byte is gone");
+    /// ```
     #[must_use]
     pub fn message(&self) -> &str {
         &self.message
@@ -451,6 +1000,35 @@ impl Failure {
 
     /// The crash point: the crash happens just after this recorded
     /// operation (numbered from 0). It is the earliest crash point at which
+    ///
+    /// # Examples
+    ///
+    /// The failing run is the one shown on [`Failure`]: a store that
+    /// acknowledges a byte it never synced.
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    /// #     let mut file = fs::File::create(dir.join("byte"))?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     file.write_all(&[7])?;
+    /// #     acks.push(7);
+    /// #     Ok(())
+    /// # }
+    /// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    /// #     match fs::read(dir.join("byte")) {
+    /// #         Ok(bytes) if bytes == acked => Ok(()),
+    /// #         _ => Err("the byte is gone"),
+    /// #     }
+    /// # }
+    /// let Err(outage::Error::Failed(failure)) = outage::check(workload, check) else {
+    ///     panic!("the lost byte was not caught");
+    /// };
+    /// // Operations 0 to 2 are the create, the directory sync and the write.
+    /// // Operation 3 is the acknowledgement, and the crash comes just after it.
+    /// assert_eq!(failure.point(), 3);
+    /// ```
     /// an explored state fails.
     #[must_use]
     pub fn point(&self) -> usize {
@@ -458,6 +1036,33 @@ impl Failure {
     }
 
     /// How many acknowledgements had been pushed before the crash.
+    ///
+    /// # Examples
+    ///
+    /// The failing run is the one shown on [`Failure`]: a store that
+    /// acknowledges a byte it never synced.
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    /// #     let mut file = fs::File::create(dir.join("byte"))?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     file.write_all(&[7])?;
+    /// #     acks.push(7);
+    /// #     Ok(())
+    /// # }
+    /// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    /// #     match fs::read(dir.join("byte")) {
+    /// #         Ok(bytes) if bytes == acked => Ok(()),
+    /// #         _ => Err("the byte is gone"),
+    /// #     }
+    /// # }
+    /// let Err(outage::Error::Failed(failure)) = outage::check(workload, check) else {
+    ///     panic!("the lost byte was not caught");
+    /// };
+    /// assert_eq!(failure.acknowledged(), 1);
+    /// ```
     #[must_use]
     pub fn acknowledged(&self) -> usize {
         self.acknowledged
@@ -467,6 +1072,35 @@ impl Failure {
     /// updated, names not made durable. After reduction, restoring any one
     /// of them makes the check pass or changes how it fails.
     ///
+    ///
+    /// # Examples
+    ///
+    /// The failing run is the one shown on [`Failure`]: a store that
+    /// acknowledges a byte it never synced.
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    /// #     let mut file = fs::File::create(dir.join("byte"))?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     file.write_all(&[7])?;
+    /// #     acks.push(7);
+    /// #     Ok(())
+    /// # }
+    /// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    /// #     match fs::read(dir.join("byte")) {
+    /// #         Ok(bytes) if bytes == acked => Ok(()),
+    /// #         _ => Err("the byte is gone"),
+    /// #     }
+    /// # }
+    /// let Err(outage::Error::Failed(failure)) = outage::check(workload, check) else {
+    ///     panic!("the lost byte was not caught");
+    /// };
+    /// // One loss is enough to fail the check: the write that was never synced.
+    /// assert_eq!(failure.lost().len(), 1);
+    /// assert!(failure.lost()[0].contains("write byte"));
+    /// ```
     /// For a failure with a second crash this is what the first one took.
     #[must_use]
     pub fn lost(&self) -> &[String] {
@@ -476,6 +1110,48 @@ impl Failure {
     /// The second crash, when the failure needs one: the state the first
     /// crash left passes the check, and a crash during the recovery the
     /// check did on it leaves the state that fails.
+    ///
+    /// # Examples
+    ///
+    /// The failing run is the one shown on [`RecoveryCrash`]: a store whose
+    /// recovery empties its journal before it syncs the data.
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    /// #     fs::File::create(dir.join("data"))?.sync_all()?;
+    /// #     let mut journal = fs::File::create(dir.join("journal"))?;
+    /// #     journal.write_all(&[7])?;
+    /// #     journal.sync_all()?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     acks.push(7);
+    /// #     Ok(())
+    /// # }
+    /// # fn recover(dir: &Path) -> std::io::Result<Vec<u8>> {
+    /// #     let journal = fs::read(dir.join("journal"))?;
+    /// #     if !journal.is_empty() {
+    /// #         let mut data = fs::File::create(dir.join("data"))?;
+    /// #         data.write_all(&journal)?;
+    /// #         fs::File::create(dir.join("journal"))?.sync_all()?;
+    /// #         data.sync_all()?;
+    /// #     }
+    /// #     fs::read(dir.join("data"))
+    /// # }
+    /// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    /// #     match recover(dir) {
+    /// #         Ok(found) if found == acked => Ok(()),
+    /// #         _ => Err("the byte is gone"),
+    /// #     }
+    /// # }
+    /// let Err(outage::Error::Failed(failure)) = outage::check(workload, check) else {
+    ///     panic!("the cut recovery was not caught");
+    /// };
+    /// let second = failure.during_recovery().expect("a crash during recovery");
+    /// // The first crash took nothing. The second took the data recovery wrote.
+    /// assert!(failure.lost().is_empty());
+    /// assert!(second.lost()[0].contains("write data"));
+    /// ```
     #[must_use]
     pub fn during_recovery(&self) -> Option<&RecoveryCrash> {
         self.recovery.as_ref()
@@ -483,6 +1159,36 @@ impl Failure {
 
     /// How to check this state again alone ([`Outage::replay`]); `None` for
     /// the kernel backend, which keeps the failing device image instead.
+    ///
+    /// # Examples
+    ///
+    /// The failing run is the one shown on [`Failure`]: a store that
+    /// acknowledges a byte it never synced.
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    /// #     let mut file = fs::File::create(dir.join("byte"))?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     file.write_all(&[7])?;
+    /// #     acks.push(7);
+    /// #     Ok(())
+    /// # }
+    /// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    /// #     match fs::read(dir.join("byte")) {
+    /// #         Ok(bytes) if bytes == acked => Ok(()),
+    /// #         _ => Err("the byte is gone"),
+    /// #     }
+    /// # }
+    /// let Err(outage::Error::Failed(failure)) = outage::check(workload, check) else {
+    ///     panic!("the lost byte was not caught");
+    /// };
+    /// let replay = failure.replay().expect("an in-process run names the state");
+    /// assert_eq!(replay.point(), failure.point());
+    /// // The report prints it as code to paste.
+    /// assert!(failure.to_string().contains(&replay.to_string()));
+    /// ```
     #[must_use]
     pub fn replay(&self) -> Option<Replay> {
         self.replay
@@ -490,6 +1196,35 @@ impl Failure {
 
     /// The failing disk (in-process backend). After a second crash, the
     /// disk that one left.
+    ///
+    /// # Examples
+    ///
+    /// The failing run is the one shown on [`Failure`]: a store that
+    /// acknowledges a byte it never synced.
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    /// #     let mut file = fs::File::create(dir.join("byte"))?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     file.write_all(&[7])?;
+    /// #     acks.push(7);
+    /// #     Ok(())
+    /// # }
+    /// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    /// #     match fs::read(dir.join("byte")) {
+    /// #         Ok(bytes) if bytes == acked => Ok(()),
+    /// #         _ => Err("the byte is gone"),
+    /// #     }
+    /// # }
+    /// let Err(outage::Error::Failed(failure)) = outage::check(workload, check) else {
+    ///     panic!("the lost byte was not caught");
+    /// };
+    /// let image = failure.image().expect("an in-process run keeps the disk");
+    /// // The file kept its new length and lost the byte, so it reads as zero.
+    /// assert_eq!(image.read("byte"), Some(vec![0]));
+    /// ```
     #[must_use]
     pub fn image(&self) -> Option<&Image> {
         self.image.as_ref()
@@ -497,6 +1232,35 @@ impl Failure {
 
     /// Where the failing device image was kept (kernel backend). After a
     /// second crash, the image that one left.
+    ///
+    /// # Examples
+    ///
+    /// The failing run is the one shown on [`Failure`]: a store that
+    /// acknowledges a byte it never synced.
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    /// #     let mut file = fs::File::create(dir.join("byte"))?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     file.write_all(&[7])?;
+    /// #     acks.push(7);
+    /// #     Ok(())
+    /// # }
+    /// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    /// #     match fs::read(dir.join("byte")) {
+    /// #         Ok(bytes) if bytes == acked => Ok(()),
+    /// #         _ => Err("the byte is gone"),
+    /// #     }
+    /// # }
+    /// let Err(outage::Error::Failed(failure)) = outage::check(workload, check) else {
+    ///     panic!("the lost byte was not caught");
+    /// };
+    /// // That run was in process: no device image, and the disk is in `image`.
+    /// assert!(failure.kept_at().is_none());
+    /// assert!(failure.image().is_some());
+    /// ```
     #[must_use]
     pub fn kept_at(&self) -> Option<&Path> {
         self.kept_at.as_deref()
@@ -602,6 +1366,24 @@ impl fmt::Display for Failure {
 }
 
 /// Why a run did not end in a [`Report`].
+///
+/// # Examples
+///
+/// ```
+/// use outage::{Acks, Error};
+///
+/// // A workload that acknowledges nothing leaves nothing to check.
+/// let error = outage::check(
+///     |_dir, _acks: &mut Acks<u8>| std::io::Result::Ok(()),
+///     |_dir, _acked| Ok::<(), String>(()),
+/// )
+/// .unwrap_err();
+/// assert!(matches!(error, Error::NoAcknowledgement));
+/// assert_eq!(
+///     error.to_string(),
+///     "outage: the workload pushed no acknowledgement; nothing to check"
+/// );
+/// ```
 #[non_exhaustive]
 pub enum Error {
     /// A crash state fails the check. This is the finding.
@@ -753,6 +1535,35 @@ impl Outage {
     /// The in-process backend with [`Model::strict`], the default
     /// [`Budget`], crashes during recovery within their own default budget
     /// (see [`Outage::recovery`]) and seed 0.
+    ///
+    /// # Examples
+    ///
+    /// `workload` and `check` are those of the example on [`Outage::run`].
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<&'static str>) -> std::io::Result<()> {
+    /// #     let mut file = fs::File::create(dir.join("value"))?;
+    /// #     file.write_all(b"42")?;
+    /// #     file.sync_all()?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     acks.push("value is 42");
+    /// #     Ok(())
+    /// # }
+    /// # fn check(dir: &Path, _acked: &[&str]) -> Result<(), String> {
+    /// #     match fs::read(dir.join("value")) {
+    /// #         Ok(bytes) if bytes == b"42" => Ok(()),
+    /// #         other => Err(format!("value is {other:?}")),
+    /// #     }
+    /// # }
+    /// use outage::Outage;
+    ///
+    /// // The same run as `outage::check(workload, check)`.
+    /// let report = Outage::new().run(workload, check).unwrap();
+    /// assert_eq!(report.seed, 0);
+    /// assert!(report.states_checked > 0);
+    /// ```
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -767,6 +1578,36 @@ impl Outage {
 
     /// Sets the crash rules of the in-process backend. The kernel backend
     /// has its own on [`crate::kernel::Kernel`].
+    ///
+    /// # Examples
+    ///
+    /// The store is the one shown on [`Names`]: it syncs its file and never
+    /// the directory that holds the file's name.
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    /// #     let mut file = fs::File::create(dir.join("byte"))?;
+    /// #     file.write_all(&[7])?;
+    /// #     file.sync_all()?;
+    /// #     acks.push(7);
+    /// #     Ok(())
+    /// # }
+    /// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    /// #     match fs::read(dir.join("byte")) {
+    /// #         Ok(bytes) if bytes == acked => Ok(()),
+    /// #         _ => Err("the byte is gone"),
+    /// #     }
+    /// # }
+    /// use outage::{Model, Outage};
+    ///
+    /// // Under the default rules the name can be lost.
+    /// assert!(Outage::new().run(workload, check).is_err());
+    /// // Where any sync makes earlier name changes durable, it cannot.
+    /// let ordered = Outage::new().model(Model::ordered());
+    /// assert!(ordered.run(workload, check).is_ok());
+    /// ```
     #[must_use]
     pub fn model(mut self, model: Model) -> Self {
         self.model = model;
@@ -776,6 +1617,40 @@ impl Outage {
     /// Sets how many states of the workload are checked (in-process
     /// backend; on the kernel backend see `Kernel::subsets` and
     /// `Kernel::tears`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{io::Write, path::Path};
+    /// use outage::{Acks, Budget, Outage, fs};
+    ///
+    /// // Four blocks written and never synced: a crash keeps any of them.
+    /// fn workload(dir: &Path, acks: &mut Acks<&'static str>) -> std::io::Result<()> {
+    ///     let mut log = fs::File::create(dir.join("log"))?;
+    ///     fs::File::open(dir)?.sync_all()?;
+    ///     acks.push("the log exists");
+    ///     log.write_all(&[1; 2048])?;
+    ///     Ok(())
+    /// }
+    ///
+    /// fn check(dir: &Path, _acked: &[&str]) -> Result<(), &'static str> {
+    ///     match fs::metadata(dir.join("log")) {
+    ///         Ok(_) => Ok(()),
+    ///         Err(_) => Err("the log is gone"),
+    ///     }
+    /// }
+    ///
+    /// let sample = Outage::new()
+    ///     .budget(Budget::new(4, 1_000))
+    ///     .run(workload, check)
+    ///     .unwrap();
+    /// let every = Outage::new()
+    ///     .budget(Budget::exhaustive())
+    ///     .run(workload, check)
+    ///     .unwrap();
+    /// assert!(!sample.exhaustive && every.exhaustive);
+    /// assert!(sample.states_checked < every.states_checked);
+    /// ```
     #[must_use]
     pub fn budget(mut self, budget: Budget) -> Self {
         self.budget = budget;
@@ -784,6 +1659,35 @@ impl Outage {
 
     /// Sets the seed of the random states. The same recorded operations and
     /// the same seed give the same states in the same order.
+    ///
+    /// # Examples
+    ///
+    /// `workload` and `check` are those of the example on [`Outage::run`].
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<&'static str>) -> std::io::Result<()> {
+    /// #     let mut file = fs::File::create(dir.join("value"))?;
+    /// #     file.write_all(b"42")?;
+    /// #     file.sync_all()?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     acks.push("value is 42");
+    /// #     Ok(())
+    /// # }
+    /// # fn check(dir: &Path, _acked: &[&str]) -> Result<(), String> {
+    /// #     match fs::read(dir.join("value")) {
+    /// #         Ok(bytes) if bytes == b"42" => Ok(()),
+    /// #         other => Err(format!("value is {other:?}")),
+    /// #     }
+    /// # }
+    /// use outage::Outage;
+    ///
+    /// let report = Outage::new().seed(7).run(workload, check).unwrap();
+    /// assert_eq!(report.seed, 7);
+    /// // The same seed gives the same run.
+    /// assert_eq!(report, Outage::new().seed(7).run(workload, check).unwrap());
+    /// ```
     #[must_use]
     pub fn seed(mut self, seed: u64) -> Self {
         self.seed = seed;
@@ -793,6 +1697,40 @@ impl Outage {
     /// Checks only the one state a [`Failure`] named, instead of exploring
     /// (in-process backend). Use the seed the failure printed, and the
     /// model and budgets of the run that failed.
+    ///
+    /// # Examples
+    ///
+    /// The failing run is the one shown on [`Failure`]: a store that
+    /// acknowledges a byte it never synced.
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    /// #     let mut file = fs::File::create(dir.join("byte"))?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     file.write_all(&[7])?;
+    /// #     acks.push(7);
+    /// #     Ok(())
+    /// # }
+    /// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    /// #     match fs::read(dir.join("byte")) {
+    /// #         Ok(bytes) if bytes == acked => Ok(()),
+    /// #         _ => Err("the byte is gone"),
+    /// #     }
+    /// # }
+    /// use outage::{Error, Outage};
+    ///
+    /// let Err(Error::Failed(failure)) = outage::check(workload, check) else {
+    ///     panic!("the lost byte was not caught");
+    /// };
+    /// let replay = failure.replay().expect("an in-process run names the state");
+    /// // One state is checked, and it fails the same way.
+    /// let Err(Error::Failed(again)) = Outage::new().replay(replay).run(workload, check) else {
+    ///     panic!("the state passed when checked alone");
+    /// };
+    /// assert_eq!(again.message(), failure.message());
+    /// ```
     #[must_use]
     pub fn replay(mut self, replay: Replay) -> Self {
         self.replay = Some(replay);
@@ -841,6 +1779,51 @@ impl Outage {
 
     /// Turns crashes during recovery off: the check runs once per crash
     /// state of the workload and its own writes are not cut.
+    ///
+    /// # Examples
+    ///
+    /// The store is the one shown on [`RecoveryCrash`]: its recovery empties
+    /// its journal before it syncs the data.
+    ///
+    /// ```
+    /// # use std::{io::Write, path::Path};
+    /// # use outage::{Acks, fs};
+    /// # fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    /// #     fs::File::create(dir.join("data"))?.sync_all()?;
+    /// #     let mut journal = fs::File::create(dir.join("journal"))?;
+    /// #     journal.write_all(&[7])?;
+    /// #     journal.sync_all()?;
+    /// #     fs::File::open(dir)?.sync_all()?;
+    /// #     acks.push(7);
+    /// #     Ok(())
+    /// # }
+    /// # fn recover(dir: &Path) -> std::io::Result<Vec<u8>> {
+    /// #     let journal = fs::read(dir.join("journal"))?;
+    /// #     if !journal.is_empty() {
+    /// #         let mut data = fs::File::create(dir.join("data"))?;
+    /// #         data.write_all(&journal)?;
+    /// #         fs::File::create(dir.join("journal"))?.sync_all()?;
+    /// #         data.sync_all()?;
+    /// #     }
+    /// #     fs::read(dir.join("data"))
+    /// # }
+    /// # fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    /// #     match recover(dir) {
+    /// #         Ok(found) if found == acked => Ok(()),
+    /// #         _ => Err("the byte is gone"),
+    /// #     }
+    /// # }
+    /// use outage::Outage;
+    ///
+    /// // The bug shows only when recovery itself is cut.
+    /// assert!(Outage::new().run(workload, check).is_err());
+    /// let report = Outage::new()
+    ///     .without_recovery_crashes()
+    ///     .run(workload, check)
+    ///     .unwrap();
+    /// assert_eq!(report.recovery_states_checked, 0);
+    /// assert!(!report.recovery_exhaustive);
+    /// ```
     #[must_use]
     pub fn without_recovery_crashes(mut self) -> Self {
         self.recovery = Recovery::Off;
@@ -849,6 +1832,17 @@ impl Outage {
 
     /// Runs on the Linux kernel backend instead: a real file system on a
     /// `dm-log-writes` device. See [`crate::kernel`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::{Outage, kernel::Kernel};
+    ///
+    /// let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage");
+    /// // Nothing is set up or mounted until `run`, which needs Linux and root.
+    /// let test = Outage::new().kernel(kernel);
+    /// # let _ = test;
+    /// ```
     #[must_use]
     pub fn kernel(mut self, kernel: crate::kernel::Kernel) -> Self {
         self.backend = Backend::Kernel(kernel);
@@ -867,6 +1861,35 @@ impl Outage {
     /// crash state, and again on that state after a second crash cut the
     /// writes of the first run (see [`Outage::recovery`]). It must not
     /// treat traces of its own earlier, interrupted run as damage.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{io::Write, path::Path};
+    /// use outage::{Acks, Model, Outage, fs};
+    ///
+    /// fn workload(dir: &Path, acks: &mut Acks<&'static str>) -> std::io::Result<()> {
+    ///     let mut file = fs::File::create(dir.join("value"))?;
+    ///     file.write_all(b"42")?;
+    ///     file.sync_all()?;
+    ///     fs::File::open(dir)?.sync_all()?;
+    ///     acks.push("value is 42");
+    ///     Ok(())
+    /// }
+    ///
+    /// fn check(dir: &Path, _acked: &[&str]) -> Result<(), String> {
+    ///     match fs::read(dir.join("value")) {
+    ///         Ok(bytes) if bytes == b"42" => Ok(()),
+    ///         other => Err(format!("value is {other:?}")),
+    ///     }
+    /// }
+    ///
+    /// // The same two functions go to both runs.
+    /// for model in [Model::strict(), Model::ordered()] {
+    ///     let report = Outage::new().model(model).run(workload, check).unwrap();
+    ///     assert!(report.states_checked > 0);
+    /// }
+    /// ```
     ///
     /// # Errors
     ///

@@ -55,6 +55,19 @@ use std::{
 
 /// When an armed point fires, counted in hits of that point since it was
 /// armed. The first hit is hit 1.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::ErrorKind;
+/// use outage::failpoint::{self, Action, When};
+///
+/// let mut scope = failpoint::scope();
+/// scope.arm("wal.sync", When::First(2), Action::Error(ErrorKind::Other));
+/// // Four hits, one after the other.
+/// let fired = [1, 2, 3, 4].map(|_| failpoint::hit("wal.sync").is_err());
+/// assert_eq!(fired, [true, true, false, false]);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum When {
@@ -80,6 +93,20 @@ impl When {
 }
 
 /// What an armed point does when it fires.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::ErrorKind;
+/// use outage::failpoint::{self, Action, When};
+///
+/// let full = Action::Error(ErrorKind::StorageFull);
+/// let mut scope = failpoint::scope();
+/// scope.arm("wal.append", When::Always, full);
+/// let error = failpoint::hit("wal.append").unwrap_err();
+/// assert_eq!(error.kind(), ErrorKind::StorageFull);
+/// assert!(error.to_string().contains("wal.append"));
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Action {
@@ -148,6 +175,26 @@ fn count(points: &mut [Point], name: &str) -> Option<Action> {
 /// Returns `Ok(())` unless a test armed the point and its trigger matches
 /// this hit.
 ///
+/// # Examples
+///
+/// ```
+/// use std::io::ErrorKind;
+/// use outage::failpoint::{self, Action, When};
+///
+/// fn flush() -> std::io::Result<()> {
+///     failpoint::hit("store.flush")?;
+///     // The real flush goes here.
+///     Ok(())
+/// }
+///
+/// // Nothing is armed, so the point does nothing.
+/// assert!(flush().is_ok());
+///
+/// let mut scope = failpoint::scope();
+/// scope.arm("store.flush", When::Always, Action::Error(ErrorKind::Other));
+/// assert!(flush().is_err());
+/// ```
+///
 /// # Errors
 ///
 /// The armed [`Action::Error`] kind, with a message naming the point.
@@ -178,6 +225,21 @@ fn hit_armed(name: &str) -> io::Result<()> {
 /// Armed points that are disarmed together when this is dropped.
 ///
 /// Made by [`scope`] (this thread only) or [`global_scope`] (every thread).
+///
+/// # Examples
+///
+/// ```
+/// use std::io::ErrorKind;
+/// use outage::failpoint::{self, Action, When};
+///
+/// {
+///     let mut scope = failpoint::scope();
+///     scope.arm("index.write", When::Always, Action::Error(ErrorKind::Other));
+///     assert!(failpoint::hit("index.write").is_err());
+/// }
+/// // The scope is gone, and the point is quiet again.
+/// assert!(failpoint::hit("index.write").is_ok());
+/// ```
 #[derive(Debug)]
 pub struct Scope {
     turn: Option<MutexGuard<'static, ()>>,
@@ -187,6 +249,20 @@ pub struct Scope {
 }
 
 /// Starts a scope whose points fire only on the calling thread.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::ErrorKind;
+/// use outage::failpoint::{self, Action, When};
+///
+/// let mut scope = failpoint::scope();
+/// scope.arm("page.read", When::Always, Action::Error(ErrorKind::Other));
+/// assert!(failpoint::hit("page.read").is_err());
+/// // Another thread reaches the same point and nothing happens.
+/// let elsewhere = std::thread::spawn(|| failpoint::hit("page.read").is_ok());
+/// assert!(elsewhere.join().unwrap());
+/// ```
 #[must_use = "points are disarmed when the scope is dropped"]
 pub fn scope() -> Scope {
     Scope {
@@ -201,6 +277,20 @@ pub fn scope() -> Scope {
 /// Only one global scope exists at a time: this call waits until any other
 /// is dropped. Two tests that both need one therefore run one after the
 /// other, and every other test runs in parallel as usual.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::ErrorKind;
+/// use outage::failpoint::{self, Action, When};
+///
+/// let mut scope = failpoint::global_scope();
+/// scope.arm("flusher.run", When::Always, Action::Error(ErrorKind::Other));
+/// // A thread the store started reaches the point, and it fires there.
+/// let flusher = std::thread::spawn(|| failpoint::hit("flusher.run").is_err());
+/// assert!(flusher.join().unwrap());
+/// assert_eq!(scope.hits("flusher.run"), 1);
+/// ```
 #[must_use = "points are disarmed when the scope is dropped"]
 pub fn global_scope() -> Scope {
     Scope {
@@ -215,6 +305,23 @@ impl Scope {
     ///
     /// Arming a name twice gives two triggers on the same point; each counts
     /// hits from when it was armed, and the first armed one that fires wins.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::ErrorKind;
+    /// use outage::failpoint::{self, Action, When};
+    ///
+    /// // Two triggers on one point: the first hit and the third.
+    /// let mut scope = failpoint::scope();
+    /// scope
+    ///     .arm("db.open", When::Nth(1), Action::Error(ErrorKind::NotFound))
+    ///     .arm("db.open", When::Nth(3), Action::Error(ErrorKind::Other));
+    /// let open = || failpoint::hit("db.open").map_err(|e| e.kind());
+    /// assert_eq!(open(), Err(ErrorKind::NotFound));
+    /// assert_eq!(open(), Ok(()));
+    /// assert_eq!(open(), Err(ErrorKind::Other));
+    /// ```
     pub fn arm(&mut self, name: &str, when: When, action: Action) -> &mut Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let point = Point {
@@ -237,6 +344,48 @@ impl Scope {
     /// How many times the point `name` was reached since this scope armed it
     /// (the largest count, if it was armed more than once). Zero if this
     /// scope never armed it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{
+    ///     io::{ErrorKind, Write},
+    ///     path::Path,
+    /// };
+    /// use outage::{
+    ///     failpoint::{self, Action, When},
+    ///     fs,
+    /// };
+    ///
+    /// fn read_value(dir: &Path) -> std::io::Result<Vec<u8>> {
+    ///     failpoint::hit("store.read")?;
+    ///     fs::read(dir.join("value"))
+    /// }
+    ///
+    /// let mut scope = failpoint::scope();
+    /// scope.arm("store.read", When::Nth(2), Action::Error(ErrorKind::Other));
+    /// let report = outage::check(
+    ///     |dir, acks| {
+    ///         let mut file = fs::File::create(dir.join("value"))?;
+    ///         file.write_all(b"42")?;
+    ///         file.sync_all()?;
+    ///         fs::File::open(dir)?.sync_all()?;
+    ///         assert_eq!(read_value(dir)?, b"42");
+    ///         acks.push("value is 42");
+    ///         std::io::Result::Ok(())
+    ///     },
+    ///     |dir, _acked: &[&str]| match read_value(dir) {
+    ///         Ok(bytes) if bytes == b"42" => Ok(()),
+    ///         other => Err(format!("value is {other:?}")),
+    ///     },
+    /// )
+    /// .unwrap();
+    /// assert!(report.states_checked > 0);
+    /// // The workload reached the point once. The check reached it on every
+    /// // state it ran on, and points are quiet there: not counted, not fired.
+    /// assert_eq!(scope.hits("store.read"), 1);
+    /// assert_eq!(scope.hits("store.write"), 0);
+    /// ```
     #[must_use]
     pub fn hits(&self, name: &str) -> u64 {
         let most = |points: &[Point]| {

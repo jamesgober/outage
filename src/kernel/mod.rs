@@ -71,6 +71,17 @@ pub use replay::Replayer;
 use crate::run::{Acks, Budget, Error, Report};
 
 /// The file system the logged device is formatted with.
+///
+/// # Examples
+///
+/// ```
+/// use outage::kernel::{FileSystem, Kernel};
+///
+/// // ext4 unless another one is named.
+/// let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage").file_system(FileSystem::Xfs);
+/// # let _ = kernel;
+/// assert_ne!(FileSystem::Xfs, FileSystem::Ext4);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FileSystem {
@@ -125,6 +136,18 @@ impl Fault {
     /// Every write and every flush fails with an I/O error once the
     /// workload has pushed `pushes` values. Reads still work. (`dm-flakey`
     /// with `error_writes`.)
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::kernel::{Fault, Kernel};
+    ///
+    /// // Writes and flushes fail once three values have been pushed.
+    /// let fault = Fault::writes(3);
+    /// assert_ne!(fault, Fault::everything(3));
+    /// let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage").fault(fault);
+    /// # let _ = kernel;
+    /// ```
     #[must_use]
     pub fn writes(pushes: usize) -> Self {
         Self {
@@ -136,6 +159,17 @@ impl Fault {
 
     /// Every request fails, reads included, once the workload has pushed
     /// `pushes` values. (`dm-error`.)
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::kernel::Fault;
+    ///
+    /// // Reads fail too once three values have been pushed.
+    /// let fault = Fault::everything(3);
+    /// assert_eq!(fault, Fault::everything(3));
+    /// assert_ne!(fault, Fault::writes(3));
+    /// ```
     #[must_use]
     pub fn everything(pushes: usize) -> Self {
         Self {
@@ -149,6 +183,19 @@ impl Fault {
     /// in all. Whatever it refused in between stays lost. A count that is
     /// not above the one the failure starts at is taken as one more than
     /// it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::kernel::Fault;
+    ///
+    /// // The device fails once five values have been pushed and works again
+    /// // once seven have.
+    /// let fault = Fault::writes(5).until(7);
+    /// assert_ne!(fault, Fault::writes(5));
+    /// // A device cannot work again before it has failed.
+    /// assert_eq!(Fault::writes(5).until(2), Fault::writes(5).until(6));
+    /// ```
     #[must_use]
     pub fn until(mut self, pushes: usize) -> Self {
         self.until = Some(pushes.max(self.after + 1));
@@ -190,6 +237,19 @@ impl Kernel {
     /// sparse); the file system is mounted at `mount_point`, which is
     /// created if missing. Both the workload and the check are given
     /// `mount_point`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use outage::Outage;
+    /// use outage::kernel::Kernel;
+    ///
+    /// let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage");
+    /// assert_eq!(kernel.mount_point(), Path::new("/mnt/outage"));
+    /// let outage = Outage::new().kernel(kernel);
+    /// # let _ = outage;
+    /// ```
     #[must_use]
     pub fn new(work: impl Into<PathBuf>, mount_point: impl Into<PathBuf>) -> Self {
         Self {
@@ -207,6 +267,17 @@ impl Kernel {
     }
 
     /// Sets the file system.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::Outage;
+    /// use outage::kernel::{FileSystem, Kernel};
+    ///
+    /// let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage").file_system(FileSystem::Xfs);
+    /// let outage = Outage::new().kernel(kernel);
+    /// # let _ = outage;
+    /// ```
     #[must_use]
     pub fn file_system(mut self, fs: FileSystem) -> Self {
         self.fs = fs;
@@ -214,6 +285,18 @@ impl Kernel {
     }
 
     /// Sets the device's size in bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::Outage;
+    /// use outage::kernel::Kernel;
+    ///
+    /// // A 1 GiB device.
+    /// let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage").size(1 << 30);
+    /// let outage = Outage::new().kernel(kernel);
+    /// # let _ = outage;
+    /// ```
     #[must_use]
     pub fn size(mut self, bytes: u64) -> Self {
         self.size = bytes;
@@ -222,6 +305,18 @@ impl Kernel {
 
     /// Sets the log's size in bytes. It must hold every byte the workload
     /// writes to the device, plus one sector per logged entry.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::Outage;
+    /// use outage::kernel::Kernel;
+    ///
+    /// // An 8 GiB log, for a workload that writes more than 2 GiB.
+    /// let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage").log_size(8 << 30);
+    /// let outage = Outage::new().kernel(kernel);
+    /// # let _ = outage;
+    /// ```
     #[must_use]
     pub fn log_size(mut self, bytes: u64) -> Self {
         self.log_size = bytes;
@@ -230,6 +325,18 @@ impl Kernel {
 
     /// Sets the most subsets checked for one run of cached writes (default
     /// 16; `0` checks prefix states only).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::Outage;
+    /// use outage::kernel::Kernel;
+    ///
+    /// // Up to 64 subsets of each run of cached writes.
+    /// let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage").subsets(64);
+    /// let outage = Outage::new().kernel(kernel);
+    /// # let _ = outage;
+    /// ```
     #[must_use]
     pub fn subsets(mut self, cap: usize) -> Self {
         self.subsets = cap;
@@ -241,6 +348,18 @@ impl Kernel {
     /// the last block boundary inside it, with everything before it on the
     /// device and nothing after it. Cached writes and FUA writes are both
     /// torn.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::Outage;
+    /// use outage::kernel::Kernel;
+    ///
+    /// // No torn writes: a logged write is on the device whole or not at all.
+    /// let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage").tears(0);
+    /// let outage = Outage::new().kernel(kernel);
+    /// # let _ = outage;
+    /// ```
     #[must_use]
     pub fn tears(mut self, per_write: usize) -> Self {
         self.tears = per_write;
@@ -256,6 +375,18 @@ impl Kernel {
     /// is the test for a store that says it survives a torn sector, and it
     /// tears the file system's own blocks as well: a file system that does
     /// not mount afterwards is reported as a failing state like any other.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::Outage;
+    /// use outage::kernel::Kernel;
+    ///
+    /// // Tear inside a block, at each 512-byte sector.
+    /// let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage").block(512);
+    /// let outage = Outage::new().kernel(kernel);
+    /// # let _ = outage;
+    /// ```
     #[must_use]
     pub fn block(mut self, bytes: u64) -> Self {
         self.block = bytes;
@@ -263,6 +394,18 @@ impl Kernel {
     }
 
     /// Makes the device fail part-way through the workload. See [`Fault`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::Outage;
+    /// use outage::kernel::{Fault, Kernel};
+    ///
+    /// // Every request fails once the workload has pushed two values.
+    /// let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage").fault(Fault::everything(2));
+    /// let outage = Outage::new().kernel(kernel);
+    /// # let _ = outage;
+    /// ```
     #[must_use]
     pub fn fault(mut self, fault: Fault) -> Self {
         self.fault = Some(fault);
@@ -270,6 +413,17 @@ impl Kernel {
     }
 
     /// Where the file system is mounted.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use outage::kernel::Kernel;
+    ///
+    /// let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage");
+    /// // The workload and the check are both given this path.
+    /// assert_eq!(kernel.mount_point(), Path::new("/mnt/outage"));
+    /// ```
     #[must_use]
     pub fn mount_point(&self) -> &Path {
         &self.mount

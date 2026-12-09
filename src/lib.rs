@@ -175,4 +175,13 @@ pub use run::{
 };
 
 /// The crate's version.
+///
+/// # Examples
+///
+/// ```
+/// // Major, minor and patch, as in `Cargo.toml`.
+/// let numbers: Vec<&str> = outage::VERSION.split('.').collect();
+/// assert!(numbers.len() >= 3);
+/// assert!(numbers[0].parse::<u32>().is_ok());
+/// ```
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -61,6 +61,25 @@ use crate::disk::{self, Disk, Ino, OpenHow};
 /// Mirrors [`std::fs::File`]: [`Read`], [`Write`] and [`Seek`] for `File` and
 /// `&File`, and positioned I/O through the standard extension traits
 /// (`std::os::unix::fs::FileExt`, `std::os::windows::fs::FileExt`).
+///
+/// # Examples
+///
+/// ```
+/// use std::io::{Read, Seek, Write};
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir().join(format!("outage-doc-file-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// let mut file = fs::File::create_new(dir.join("a"))?;
+/// file.write_all(b"hello")?;
+/// file.rewind()?;
+/// let mut text = String::new();
+/// file.read_to_string(&mut text)?;
+/// assert_eq!(text, "hello");
+/// drop(file);
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
 #[derive(Debug)]
 pub struct File(Inner);
 
@@ -150,6 +169,23 @@ impl Sim {
 impl File {
     /// Opens a file for reading, as [`std::fs::File::open`].
     ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Read;
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-file-open-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// let mut text = String::new();
+    /// fs::File::open(dir.join("a"))?.read_to_string(&mut text)?;
+    /// assert_eq!(text, "hello");
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
     /// # Errors
     ///
     /// As `std`: the file does not exist, or cannot be opened.
@@ -159,6 +195,23 @@ impl File {
 
     /// Creates a file or empties an existing one, opened for writing, as
     /// [`std::fs::File::create`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Write;
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-file-create-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// let mut file = fs::File::create(dir.join("a"))?;
+    /// file.write_all(b"hello")?;
+    /// assert_eq!(fs::read(dir.join("a"))?, b"hello");
+    /// # drop(file);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     ///
     /// # Errors
     ///
@@ -174,6 +227,23 @@ impl File {
     /// Creates a file that must not exist yet, opened for reading and
     /// writing, as [`std::fs::File::create_new`].
     ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::ErrorKind;
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-file-create-new-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::File::create_new(dir.join("a"))?;
+    /// // The path is taken now.
+    /// let again = fs::File::create_new(dir.join("a"));
+    /// assert_eq!(again.unwrap_err().kind(), ErrorKind::AlreadyExists);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
     /// # Errors
     ///
     /// [`io::ErrorKind::AlreadyExists`] if the path is taken; otherwise as
@@ -187,6 +257,26 @@ impl File {
     }
 
     /// A blank [`OpenOptions`], as [`std::fs::File::options`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Write;
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-file-options-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// let mut log = fs::File::options()
+    ///     .append(true)
+    ///     .create(true)
+    ///     .open(dir.join("log"))?;
+    /// log.write_all(b"hello")?;
+    /// assert_eq!(fs::read(dir.join("log"))?, b"hello");
+    /// # drop(log);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn options() -> OpenOptions {
         OpenOptions::new()
@@ -194,6 +284,30 @@ impl File {
 
     /// Makes the file's bytes and length durable. On a simulated disk a
     /// directory handle makes that directory's names durable.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Write;
+    /// use outage::fs;
+    ///
+    /// // A new file survives a power cut once its bytes and its name are synced.
+    /// outage::check(
+    ///     |dir, acks| {
+    ///         let mut file = fs::File::create(dir.join("a"))?;
+    ///         file.write_all(b"hello")?;
+    ///         file.sync_all()?;
+    ///         fs::File::open(dir)?.sync_all()?;
+    ///         acks.push(());
+    ///         std::io::Result::Ok(())
+    ///     },
+    ///     |dir, _acked: &[()]| match fs::read(dir.join("a")) {
+    ///         Ok(bytes) if bytes == b"hello" => Ok(()),
+    ///         other => Err(format!("a is {other:?}")),
+    ///     },
+    /// )
+    /// .unwrap();
+    /// ```
     ///
     /// # Errors
     ///
@@ -210,6 +324,23 @@ impl File {
     /// As [`File::sync_all`]: the simulated disk does not tell the two
     /// apart, because it does not model timestamps or permissions.
     ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Write;
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-file-sync-data-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// let mut file = fs::File::create(dir.join("a"))?;
+    /// file.write_all(b"hello")?;
+    /// file.sync_data()?;
+    /// # drop(file);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
     /// # Errors
     ///
     /// As [`File::sync_all`].
@@ -221,6 +352,22 @@ impl File {
     }
 
     /// Cuts or grows the file to `size` bytes; new bytes read as zero.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-file-set-len-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// let file = fs::File::create(dir.join("a"))?;
+    /// file.set_len(4)?;
+    /// assert_eq!(fs::read(dir.join("a"))?, [0u8; 4]);
+    /// # drop(file);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     ///
     /// # Errors
     ///
@@ -235,6 +382,22 @@ impl File {
 
     /// The file's length and kind.
     ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-file-metadata-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// let meta = fs::File::open(dir.join("a"))?.metadata()?;
+    /// assert!(meta.is_file());
+    /// assert_eq!(meta.len(), 5);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
     /// # Errors
     ///
     /// The real file system's error, or a handle from before a crash.
@@ -247,6 +410,24 @@ impl File {
 
     /// A second handle to the same file. On a simulated disk the two handles
     /// keep separate positions.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Write;
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-file-try-clone-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// let file = fs::File::create(dir.join("a"))?;
+    /// let mut second = file.try_clone()?;
+    /// second.write_all(b"hello")?;
+    /// assert_eq!(file.metadata()?.len(), 5);
+    /// # drop((file, second));
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     ///
     /// # Errors
     ///
@@ -371,6 +552,27 @@ impl std::os::windows::fs::FileExt for File {
 /// Platform extensions (`custom_flags`, `mode`, `share_mode`) are not here:
 /// code that needs them, for direct I/O say, keeps `std::fs::OpenOptions`
 /// for that open and outage does not see the file.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::Write;
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir().join(format!("outage-doc-open-options-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// // What `File::create` does, spelled out.
+/// let mut file = fs::OpenOptions::new()
+///     .write(true)
+///     .create(true)
+///     .truncate(true)
+///     .open(dir.join("a"))?;
+/// file.write_all(b"hello")?;
+/// assert_eq!(fs::read(dir.join("a"))?, b"hello");
+/// drop(file);
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
 #[derive(Debug, Clone, Default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct OpenOptions {
@@ -384,48 +586,197 @@ pub struct OpenOptions {
 
 impl OpenOptions {
     /// Nothing set, as [`std::fs::OpenOptions::new`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-open-options-new-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// let mut options = fs::OpenOptions::new();
+    /// // With nothing set there is no way to open a file.
+    /// assert!(options.open(dir.join("a")).is_err());
+    /// options.write(true).create(true);
+    /// options.open(dir.join("a"))?;
+    /// assert!(fs::exists(dir.join("a"))?);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Open for reading.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Read;
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-open-options-read-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// let mut file = fs::OpenOptions::new().read(true).open(dir.join("a"))?;
+    /// let mut text = String::new();
+    /// file.read_to_string(&mut text)?;
+    /// assert_eq!(text, "hello");
+    /// # drop(file);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     pub fn read(&mut self, read: bool) -> &mut Self {
         self.read = read;
         self
     }
 
     /// Open for writing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Write;
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-open-options-write-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// // The file keeps its bytes; the write starts at the front.
+    /// let mut file = fs::OpenOptions::new().write(true).open(dir.join("a"))?;
+    /// file.write_all(b"J")?;
+    /// assert_eq!(fs::read(dir.join("a"))?, b"Jello");
+    /// # drop(file);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     pub fn write(&mut self, write: bool) -> &mut Self {
         self.write = write;
         self
     }
 
     /// Open for writing, every write going to the end of the file.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Write;
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-open-options-append-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("log"), b"ab")?;
+    /// let mut log = fs::OpenOptions::new().append(true).open(dir.join("log"))?;
+    /// log.write_all(b"cd")?;
+    /// assert_eq!(fs::read(dir.join("log"))?, b"abcd");
+    /// # drop(log);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     pub fn append(&mut self, append: bool) -> &mut Self {
         self.append = append;
         self
     }
 
     /// Empty the file when it is opened.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-open-options-truncate-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// let file = fs::OpenOptions::new()
+    ///     .write(true)
+    ///     .truncate(true)
+    ///     .open(dir.join("a"))?;
+    /// assert_eq!(file.metadata()?.len(), 0);
+    /// # drop(file);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     pub fn truncate(&mut self, truncate: bool) -> &mut Self {
         self.truncate = truncate;
         self
     }
 
     /// Make the file if it does not exist.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-open-options-create-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// assert!(!fs::exists(dir.join("a"))?);
+    /// fs::OpenOptions::new()
+    ///     .write(true)
+    ///     .create(true)
+    ///     .open(dir.join("a"))?;
+    /// assert!(fs::exists(dir.join("a"))?);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     pub fn create(&mut self, create: bool) -> &mut Self {
         self.create = create;
         self
     }
 
     /// Make the file, and fail if it exists.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::ErrorKind;
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-open-options-create-new-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// let mut options = fs::OpenOptions::new();
+    /// options.write(true).create_new(true);
+    /// options.open(dir.join("a"))?;
+    /// let again = options.open(dir.join("a"));
+    /// assert_eq!(again.unwrap_err().kind(), ErrorKind::AlreadyExists);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     pub fn create_new(&mut self, create_new: bool) -> &mut Self {
         self.create_new = create_new;
         self
     }
 
     /// Opens `path` with these options.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::ErrorKind;
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-open-options-open-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// let mut options = fs::OpenOptions::new();
+    /// options.read(true);
+    /// assert_eq!(options.open(dir.join("a"))?.metadata()?.len(), 5);
+    /// // The same options open any number of files.
+    /// let missing = options.open(dir.join("missing"));
+    /// assert_eq!(missing.unwrap_err().kind(), ErrorKind::NotFound);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     ///
     /// # Errors
     ///
@@ -486,9 +837,25 @@ impl OpenOptions {
 // ----- metadata and directories ----------------------------------------------------
 
 /// A file's or directory's length and kind.
+///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir().join(format!("outage-doc-metadata-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::write(dir.join("a"), b"hello")?;
+/// let meta: fs::Metadata = fs::metadata(dir.join("a"))?;
+/// assert!(meta.is_file());
+/// assert_eq!(meta.len(), 5);
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct Metadata {
     is_dir: bool,
+    is_file: bool,
     len: u64,
 }
 
@@ -496,15 +863,35 @@ impl Metadata {
     fn real(m: std::fs::Metadata) -> Self {
         Self {
             is_dir: m.is_dir(),
+            is_file: m.is_file(),
             len: m.len(),
         }
     }
 
+    /// The simulated disk holds files and directories, nothing else.
     fn sim(is_dir: bool, len: u64) -> Self {
-        Self { is_dir, len }
+        Self {
+            is_dir,
+            is_file: !is_dir,
+            len,
+        }
     }
 
     /// The length in bytes (zero for a directory on a simulated disk).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-metadata-len-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// assert_eq!(fs::metadata(dir.join("a"))?.len(), 5);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> u64 {
@@ -512,47 +899,153 @@ impl Metadata {
     }
 
     /// Whether this is a directory.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-metadata-is-dir-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// assert!(fs::metadata(&dir)?.is_dir());
+    /// assert!(!fs::metadata(dir.join("a"))?.is_dir());
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn is_dir(&self) -> bool {
         self.is_dir
     }
 
     /// Whether this is a regular file.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-metadata-is-file-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// assert!(fs::metadata(dir.join("a"))?.is_file());
+    /// assert!(!fs::metadata(&dir)?.is_file());
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn is_file(&self) -> bool {
-        !self.is_dir
+        self.is_file
     }
 
     /// The kind, as a value with the same questions.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-metadata-file-type-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// let meta = fs::metadata(&dir)?;
+    /// assert_eq!(meta.file_type().is_dir(), meta.is_dir());
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn file_type(&self) -> FileType {
         FileType {
             is_dir: self.is_dir,
+            is_file: self.is_file,
         }
     }
 }
 
 /// Whether an entry is a file or a directory.
+///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir().join(format!("outage-doc-file-type-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::write(dir.join("a"), b"hello")?;
+/// let kind: fs::FileType = fs::metadata(dir.join("a"))?.file_type();
+/// assert!(kind.is_file());
+/// assert_ne!(kind, fs::metadata(&dir)?.file_type());
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileType {
     is_dir: bool,
+    is_file: bool,
 }
 
 impl FileType {
     /// Whether this is a directory.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-file-type-is-dir-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// assert!(fs::metadata(&dir)?.file_type().is_dir());
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn is_dir(&self) -> bool {
         self.is_dir
     }
 
     /// Whether this is a regular file.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-file-type-is-file-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// assert!(fs::metadata(dir.join("a"))?.file_type().is_file());
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn is_file(&self) -> bool {
-        !self.is_dir
+        self.is_file
     }
 }
 
 /// The entries of a directory, from [`read_dir`].
+///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir().join(format!("outage-doc-read-dir-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::write(dir.join("a"), b"hello")?;
+/// let entries: fs::ReadDir = fs::read_dir(&dir)?;
+/// let mut names = Vec::new();
+/// for entry in entries {
+///     names.push(entry?.file_name());
+/// }
+/// assert_eq!(names, ["a"]);
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
 #[derive(Debug)]
 pub struct ReadDir(ReadDirInner);
 
@@ -582,6 +1075,21 @@ impl Iterator for ReadDir {
 }
 
 /// One entry of a directory.
+///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir().join(format!("outage-doc-dir-entry-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::write(dir.join("a"), b"hello")?;
+/// let entry: fs::DirEntry = fs::read_dir(&dir)?.next().expect("one entry")?;
+/// assert_eq!(entry.file_name(), "a");
+/// assert_eq!(entry.metadata()?.len(), 5);
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct DirEntry {
     path: PathBuf,
@@ -591,18 +1099,63 @@ pub struct DirEntry {
 
 impl DirEntry {
     /// The entry's full path.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-dir-entry-path-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// let entry = fs::read_dir(&dir)?.next().expect("one entry")?;
+    /// assert_eq!(entry.path(), dir.join("a"));
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn path(&self) -> PathBuf {
         self.path.clone()
     }
 
     /// The entry's name within its directory.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-dir-entry-file-name-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// let entry = fs::read_dir(&dir)?.next().expect("one entry")?;
+    /// assert_eq!(entry.file_name(), "a");
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn file_name(&self) -> OsString {
         self.name.clone()
     }
 
     /// The entry's length and kind, as they were when the directory was read.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-dir-entry-metadata-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// let entry = fs::read_dir(&dir)?.next().expect("one entry")?;
+    /// assert_eq!(entry.metadata()?.len(), 5);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     ///
     /// # Errors
     ///
@@ -612,6 +1165,21 @@ impl DirEntry {
     }
 
     /// The entry's kind.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-dir-entry-file-type-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// let entry = fs::read_dir(&dir)?.next().expect("one entry")?;
+    /// assert!(entry.file_type()?.is_file());
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     ///
     /// # Errors
     ///
@@ -625,6 +1193,26 @@ impl DirEntry {
 
 /// The entries of a directory, as [`std::fs::read_dir`]. On a simulated disk
 /// they come in name order.
+///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir().join(format!("outage-doc-fs-read-dir-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::write(dir.join("b"), b"22")?;
+/// fs::write(dir.join("a"), b"1")?;
+/// let mut names = Vec::new();
+/// for entry in fs::read_dir(&dir)? {
+///     names.push(entry?.file_name());
+/// }
+/// // A real directory lists in no fixed order.
+/// names.sort();
+/// assert_eq!(names, ["a", "b"]);
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
 ///
 /// # Errors
 ///
@@ -650,6 +1238,20 @@ pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
 
 /// The length and kind of what `path` names, as [`std::fs::metadata`].
 ///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir().join(format!("outage-doc-fs-metadata-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::write(dir.join("a"), b"hello")?;
+/// assert_eq!(fs::metadata(dir.join("a"))?.len(), 5);
+/// assert!(fs::metadata(&dir)?.is_dir());
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
 /// # Errors
 ///
 /// The path does not exist.
@@ -666,6 +1268,19 @@ pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
 
 /// Whether `path` names something, as [`std::fs::exists`]. Use this instead
 /// of `Path::exists`, which never sees a simulated disk.
+///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir().join(format!("outage-doc-fs-exists-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// assert!(fs::exists(&dir)?);
+/// assert!(!fs::exists(dir.join("missing"))?);
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
 ///
 /// # Errors
 ///
@@ -684,6 +1299,19 @@ pub fn exists<P: AsRef<Path>>(path: P) -> io::Result<bool> {
 
 /// Makes one directory, as [`std::fs::create_dir`].
 ///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir().join(format!("outage-doc-fs-create-dir-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::create_dir(dir.join("sub"))?;
+/// assert!(fs::metadata(dir.join("sub"))?.is_dir());
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
 /// # Errors
 ///
 /// The parent does not exist, or the path is taken.
@@ -698,6 +1326,19 @@ pub fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
 /// Makes a directory and every missing parent, as
 /// [`std::fs::create_dir_all`].
 ///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir()
+///     .join(format!("outage-doc-fs-create-dir-all-{}", std::process::id()));
+/// fs::create_dir_all(dir.join("a").join("b"))?;
+/// assert!(fs::metadata(dir.join("a").join("b"))?.is_dir());
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
 /// # Errors
 ///
 /// A component of the path is a file.
@@ -710,6 +1351,21 @@ pub fn create_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
 }
 
 /// Removes a file, as [`std::fs::remove_file`].
+///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir()
+///     .join(format!("outage-doc-fs-remove-file-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::write(dir.join("a"), b"hello")?;
+/// fs::remove_file(dir.join("a"))?;
+/// assert!(!fs::exists(dir.join("a"))?);
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
 ///
 /// # Errors
 ///
@@ -724,6 +1380,20 @@ pub fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
 
 /// Removes an empty directory, as [`std::fs::remove_dir`].
 ///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir().join(format!("outage-doc-fs-remove-dir-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::create_dir(dir.join("sub"))?;
+/// fs::remove_dir(dir.join("sub"))?;
+/// assert!(!fs::exists(dir.join("sub"))?);
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
 /// # Errors
 ///
 /// The directory does not exist, is not empty, or is a file.
@@ -737,6 +1407,20 @@ pub fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
 
 /// Removes a directory and everything in it, as
 /// [`std::fs::remove_dir_all`].
+///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir()
+///     .join(format!("outage-doc-fs-remove-dir-all-{}", std::process::id()));
+/// fs::create_dir_all(dir.join("sub"))?;
+/// fs::write(dir.join("sub").join("a"), b"hello")?;
+/// fs::remove_dir_all(&dir)?;
+/// assert!(!fs::exists(&dir)?);
+/// # Ok::<(), std::io::Error>(())
+/// ```
 ///
 /// # Errors
 ///
@@ -760,6 +1444,21 @@ pub fn remove_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
 /// Renames a file or directory, replacing a file at the destination, as
 /// [`std::fs::rename`].
 ///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir().join(format!("outage-doc-fs-rename-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::write(dir.join("a.tmp"), b"hello")?;
+/// fs::rename(dir.join("a.tmp"), dir.join("a"))?;
+/// assert!(!fs::exists(dir.join("a.tmp"))?);
+/// assert_eq!(fs::read(dir.join("a"))?, b"hello");
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
 /// # Errors
 ///
 /// The source does not exist, or the destination cannot be replaced. One
@@ -779,6 +1478,19 @@ pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> 
 
 /// Reads a whole file, as [`std::fs::read`].
 ///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir().join(format!("outage-doc-fs-read-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::write(dir.join("a"), b"hello")?;
+/// assert_eq!(fs::read(dir.join("a"))?, b"hello");
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
 /// # Errors
 ///
 /// The file does not exist or cannot be read.
@@ -789,6 +1501,20 @@ pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
 }
 
 /// Reads a whole file as text, as [`std::fs::read_to_string`].
+///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir()
+///     .join(format!("outage-doc-fs-read-to-string-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::write(dir.join("a"), "hello")?;
+/// assert_eq!(fs::read_to_string(dir.join("a"))?, "hello");
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
 ///
 /// # Errors
 ///
@@ -802,6 +1528,21 @@ pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
 /// Writes a whole file, creating or emptying it first, as
 /// [`std::fs::write`]. Nothing is synced.
 ///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir().join(format!("outage-doc-fs-write-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::write(dir.join("a"), b"first")?;
+/// // A second write replaces the first.
+/// fs::write(dir.join("a"), b"hello")?;
+/// assert_eq!(fs::read(dir.join("a"))?, b"hello");
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
 /// # Errors
 ///
 /// The directory does not exist or the file cannot be written.
@@ -811,6 +1552,20 @@ pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result
 
 /// Copies a file's bytes to another path, as [`std::fs::copy`]; the number
 /// of bytes copied. Nothing is synced.
+///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir().join(format!("outage-doc-fs-copy-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::write(dir.join("a"), b"hello")?;
+/// assert_eq!(fs::copy(dir.join("a"), dir.join("b"))?, 5);
+/// assert_eq!(fs::read(dir.join("b"))?, b"hello");
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
 ///
 /// # Errors
 ///

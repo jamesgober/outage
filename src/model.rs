@@ -12,6 +12,38 @@ use crate::{
 };
 
 /// When a created, renamed or removed name becomes durable.
+///
+/// # Examples
+///
+/// ```
+/// use std::{io::Write, path::Path};
+/// use outage::{Acks, Model, Names, Outage, fs};
+///
+/// // A store that syncs its file and never the directory that holds its name.
+/// fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+///     let mut file = fs::File::create(dir.join("byte"))?;
+///     file.write_all(&[7])?;
+///     file.sync_all()?;
+///     acks.push(7);
+///     Ok(())
+/// }
+///
+/// fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+///     match fs::read(dir.join("byte")) {
+///         Ok(bytes) if bytes == acked => Ok(()),
+///         _ => Err("the byte is gone"),
+///     }
+/// }
+///
+/// // Strict: the name was never made durable, so a crash can take the file.
+/// let strict = Outage::new().model(Model::strict());
+/// assert_eq!(Model::strict().names(), Names::Strict);
+/// assert!(strict.run(workload, check).is_err());
+/// // Ordered: the file's own sync made its name durable too.
+/// let ordered = Outage::new().model(Model::ordered());
+/// assert_eq!(Model::ordered().names(), Names::Ordered);
+/// assert!(ordered.run(workload, check).is_ok());
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Names {
@@ -74,6 +106,16 @@ impl Default for Model {
 
 impl Model {
     /// 512-byte blocks and [`Names::Strict`]. The default.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::{Model, Names};
+    ///
+    /// let model = Model::strict();
+    /// assert_eq!((model.block_size(), model.names()), (512, Names::Strict));
+    /// assert_eq!(model, Model::default());
+    /// ```
     #[must_use]
     pub fn strict() -> Self {
         Self {
@@ -85,6 +127,18 @@ impl Model {
     }
 
     /// 512-byte blocks and [`Names::Ordered`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::{Model, Names, Outage};
+    ///
+    /// let model = Model::ordered();
+    /// assert_eq!((model.block_size(), model.names()), (512, Names::Ordered));
+    /// // For a store that cannot sync a directory, as on Windows.
+    /// let test = Outage::new().model(model);
+    /// # let _ = test;
+    /// ```
     #[must_use]
     pub fn ordered() -> Self {
         Self {
@@ -96,6 +150,18 @@ impl Model {
     }
 
     /// 512-byte blocks and [`Names::Unordered`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::{Model, Names, Outage};
+    ///
+    /// let model = Model::unordered();
+    /// assert_eq!((model.block_size(), model.names()), (512, Names::Unordered));
+    /// // For a store that may run where directories are written in no order.
+    /// let test = Outage::new().model(model);
+    /// # let _ = test;
+    /// ```
     #[must_use]
     pub fn unordered() -> Self {
         Self {
@@ -110,6 +176,45 @@ impl Model {
     /// all. A write that covers several blocks can be torn between any of
     /// them. `1` tears at any byte; `0` is taken as `1`, and a size past
     /// 4 GiB as one block for any write.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{
+    ///     io::{Seek, SeekFrom, Write},
+    ///     path::Path,
+    /// };
+    /// use outage::{Acks, Model, Outage, fs};
+    ///
+    /// // A page of 1024 bytes, written once and then overwritten in place.
+    /// fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    ///     let mut file = fs::File::create(dir.join("page"))?;
+    ///     file.write_all(&[1; 1024])?;
+    ///     file.sync_all()?;
+    ///     fs::File::open(dir)?.sync_all()?;
+    ///     acks.push(1);
+    ///     file.seek(SeekFrom::Start(0))?;
+    ///     file.write_all(&[2; 1024])?;
+    ///     file.sync_all()?;
+    ///     acks.push(2);
+    ///     Ok(())
+    /// }
+    ///
+    /// // The page is version 2, or still version 1 while only 1 is acknowledged.
+    /// fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    ///     match fs::read(dir.join("page")) {
+    ///         Ok(page) if page == [2; 1024] => Ok(()),
+    ///         Ok(page) if page == [1; 1024] && acked == [1] => Ok(()),
+    ///         _ => Err("the page is not one whole version"),
+    ///     }
+    /// }
+    ///
+    /// // Two 512-byte blocks: a crash can keep one and not the other.
+    /// assert!(Outage::new().run(workload, check).is_err());
+    /// // One block: the write reaches the disk whole or not at all.
+    /// let whole = Model::strict().block(1024);
+    /// assert!(Outage::new().model(whole).run(workload, check).is_ok());
+    /// ```
     #[must_use]
     pub fn block(mut self, bytes: u64) -> Self {
         self.block = u32::try_from(bytes.max(1)).unwrap_or(u32::MAX);
@@ -131,6 +236,44 @@ impl Model {
     /// `data=writeback`, or one without a journal), and for any store that
     /// reuses a file by cutting it and writing it again: old records that
     /// come back whole are the ones a checksum does not catch.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{io::Write, path::Path};
+    /// use outage::{Acks, Model, Outage, fs};
+    ///
+    /// // A slot that holds record 1, is emptied, and is written again.
+    /// fn workload(dir: &Path, acks: &mut Acks<&'static str>) -> std::io::Result<()> {
+    ///     let mut slot = fs::OpenOptions::new()
+    ///         .append(true)
+    ///         .create(true)
+    ///         .open(dir.join("slot"))?;
+    ///     slot.write_all(&[1])?;
+    ///     slot.sync_all()?;
+    ///     fs::File::open(dir)?.sync_all()?;
+    ///     slot.set_len(0)?;
+    ///     slot.sync_all()?;
+    ///     acks.push("emptied");
+    ///     slot.write_all(&[2])?;
+    ///     Ok(())
+    /// }
+    ///
+    /// // Once emptied, the slot must never read as record 1 again.
+    /// fn check(dir: &Path, _acked: &[&str]) -> Result<(), &'static str> {
+    ///     match fs::read(dir.join("slot")) {
+    ///         Ok(slot) if slot.first() != Some(&1) => Ok(()),
+    ///         _ => Err("the old record is back"),
+    ///     }
+    /// }
+    ///
+    /// // Lost bytes read as zeroes: the old record cannot come back.
+    /// assert!(Outage::new().run(workload, check).is_ok());
+    /// // With stale bytes, a crash that keeps the new length and loses the new
+    /// // byte shows what the file held there before it was emptied.
+    /// let model = Model::strict().stale(true);
+    /// assert!(Outage::new().model(model).run(workload, check).is_err());
+    /// ```
     #[must_use]
     pub fn stale(mut self, on: bool) -> Self {
         self.stale = on;
@@ -148,6 +291,46 @@ impl Model {
     /// pages clean), and it is the reason a store must not sync again and
     /// carry on. With `false` the writes stay as they were, waiting for the
     /// next sync, as on a system that keeps the pages dirty.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::{io::Write, path::Path};
+    /// use outage::{
+    ///     Acks, Model, Outage,
+    ///     failpoint::{self, Action, When},
+    ///     fs,
+    /// };
+    ///
+    /// // A store that syncs again when a sync fails, and believes the second answer.
+    /// fn workload(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    ///     let mut file = fs::File::create(dir.join("byte"))?;
+    ///     fs::File::open(dir)?.sync_all()?;
+    ///     file.write_all(&[7])?;
+    ///     file.sync_all().or_else(|_| file.sync_all())?;
+    ///     acks.push(7);
+    ///     Ok(())
+    /// }
+    ///
+    /// fn check(dir: &Path, acked: &[u8]) -> Result<(), &'static str> {
+    ///     match fs::read(dir.join("byte")) {
+    ///         Ok(bytes) if bytes == acked => Ok(()),
+    ///         _ => Err("the byte is gone"),
+    ///     }
+    /// }
+    ///
+    /// // The file's first sync fails and its second succeeds.
+    /// let run = |model: Model| {
+    ///     let fail = Action::Error(std::io::ErrorKind::Other);
+    ///     let mut scope = failpoint::scope();
+    ///     scope.arm("outage.fs.sync", When::Nth(1), fail);
+    ///     Outage::new().model(model).run(workload, check)
+    /// };
+    /// // The failed sync dropped the write, so the second had nothing to write.
+    /// assert!(run(Model::strict()).is_err());
+    /// // The write stayed pending, and the second sync made it durable.
+    /// assert!(run(Model::strict().failed_sync_drops(false)).is_ok());
+    /// ```
     #[must_use]
     pub fn failed_sync_drops(mut self, on: bool) -> Self {
         self.drops = on;
@@ -155,24 +338,64 @@ impl Model {
     }
 
     /// The block size in bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::Model;
+    ///
+    /// assert_eq!(Model::strict().block_size(), 512);
+    /// assert_eq!(Model::strict().block(4096).block_size(), 4096);
+    /// // Zero is taken as one byte.
+    /// assert_eq!(Model::strict().block(0).block_size(), 1);
+    /// ```
     #[must_use]
     pub fn block_size(&self) -> u64 {
         u64::from(self.block)
     }
 
     /// Whether a file that grew can show stale bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::Model;
+    ///
+    /// assert!(!Model::strict().stale_bytes());
+    /// assert!(Model::strict().stale(true).stale_bytes());
+    /// ```
     #[must_use]
     pub fn stale_bytes(&self) -> bool {
         self.stale
     }
 
     /// Whether a failed sync drops the writes it was meant to make durable.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::Model;
+    ///
+    /// assert!(Model::strict().drops_on_failed_sync());
+    /// let keeps = Model::strict().failed_sync_drops(false);
+    /// assert!(!keeps.drops_on_failed_sync());
+    /// ```
     #[must_use]
     pub fn drops_on_failed_sync(&self) -> bool {
         self.drops
     }
 
     /// The rule for names.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::{Model, Names};
+    ///
+    /// assert_eq!(Model::strict().names(), Names::Strict);
+    /// assert_eq!(Model::ordered().names(), Names::Ordered);
+    /// assert_eq!(Model::unordered().names(), Names::Unordered);
+    /// ```
     #[must_use]
     pub fn names(&self) -> Names {
         self.names

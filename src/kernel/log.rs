@@ -17,6 +17,50 @@ const DISCARD: u64 = 1 << 2;
 const MARK: u64 = 1 << 3;
 
 /// One logged event, in the order the device completed it.
+///
+/// # Examples
+///
+/// ```
+/// # // A log image: the super block, then a header sector for each entry
+/// # // (sector, sectors, flags, label) and, for a write, its data.
+/// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+/// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+/// #     let count = entries.len() as u64;
+/// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+/// #     image.extend(512u32.to_le_bytes());
+/// #     image.resize(512, 0);
+/// #     for &(sector, sectors, flags, label) in entries {
+/// #         let end = image.len() + 512;
+/// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+/// #         image.extend(header.concat());
+/// #         image.extend(label.bytes());
+/// #         image.resize(end, 0);
+/// #         if flags & 4 == 0 {
+/// #             image.resize(end + sectors as usize * 512, 0xAB);
+/// #         }
+/// #     }
+/// #     image
+/// # }
+/// # let dir = std::env::temp_dir()
+/// #     .join(format!("outage-doc-entry-{}", std::process::id()));
+/// # std::fs::create_dir_all(&dir)?;
+/// # let path = dir.join("log");
+/// # std::fs::write(&path, log_image(&[(0, 0, 8, "a0"), (3, 2, 0, ""), (0, 0, 1, "")]))?;
+/// use outage::kernel::Log;
+///
+/// // The log holds the mark `a0`, a write of two sectors at sector 3 and a
+/// // flush.
+/// let log = Log::open(&path)?;
+/// let [mark, write, flush] = log.entries() else {
+///     panic!("the log has three entries");
+/// };
+/// assert_eq!(mark.mark(), Some("a0"));
+/// assert_eq!((write.offset(), write.len()), (3 * 512, 2 * 512));
+/// assert!(flush.is_flush());
+/// # drop(log);
+/// # std::fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     flags: u64,
@@ -28,6 +72,44 @@ pub struct Entry {
 
 impl Entry {
     /// The first byte on the device a write or discard covers.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-entry-offset-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(3, 2, 0, "")]))?;
+    /// use outage::kernel::Log;
+    ///
+    /// // The log holds one write: two sectors at sector 3.
+    /// let log = Log::open(&path)?;
+    /// assert_eq!(log.entries()[0].offset(), 3 * 512);
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn offset(&self) -> u64 {
         self.at
@@ -35,36 +117,270 @@ impl Entry {
 
     /// The length in bytes of a write or discard; zero for a bare flush or
     /// a mark.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-entry-len-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(3, 2, 0, ""), (0, 0, 1, "")]))?;
+    /// use outage::kernel::Log;
+    ///
+    /// // The log holds a write of two sectors and a flush.
+    /// let log = Log::open(&path)?;
+    /// assert_eq!(log.entries()[0].len(), 2 * 512);
+    /// assert_eq!(log.entries()[1].len(), 0);
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn len(&self) -> u64 {
         self.len
     }
 
     /// Whether the entry covers no bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-entry-is-empty-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(3, 2, 0, ""), (0, 0, 1, "")]))?;
+    /// use outage::kernel::Log;
+    ///
+    /// // The log holds a write of two sectors and a flush.
+    /// let log = Log::open(&path)?;
+    /// assert!(!log.entries()[0].is_empty());
+    /// assert!(log.entries()[1].is_empty());
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     /// Whether the entry is, or carries, a cache flush.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-entry-is-flush-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(3, 2, 0, ""), (0, 0, 1, "")]))?;
+    /// use outage::kernel::Log;
+    ///
+    /// // The log holds a write and the flush after it.
+    /// let log = Log::open(&path)?;
+    /// assert!(!log.entries()[0].is_flush());
+    /// assert!(log.entries()[1].is_flush());
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn is_flush(&self) -> bool {
         self.flags & FLUSH != 0
     }
 
     /// Whether the write was forced to the media when it completed (FUA).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-entry-is-fua-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(9, 1, 2, ""), (3, 2, 0, "")]))?;
+    /// use outage::kernel::Log;
+    ///
+    /// // The log holds a FUA write and a write without the flag.
+    /// let log = Log::open(&path)?;
+    /// assert!(log.entries()[0].is_fua());
+    /// assert!(!log.entries()[1].is_fua());
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn is_fua(&self) -> bool {
         self.flags & FUA != 0
     }
 
     /// Whether the entry discards its range.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-entry-is-discard-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(3, 1, 4, ""), (3, 2, 0, "")]))?;
+    /// use outage::kernel::Log;
+    ///
+    /// // The log holds a discard of one sector and a write.
+    /// let log = Log::open(&path)?;
+    /// assert!(log.entries()[0].is_discard());
+    /// assert!(!log.entries()[1].is_discard());
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn is_discard(&self) -> bool {
         self.flags & DISCARD != 0
     }
 
     /// The label of a mark entry.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-entry-mark-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(0, 0, 8, "a0"), (0, 0, 1, "")]))?;
+    /// use outage::kernel::Log;
+    ///
+    /// // The log holds the mark `a0` and a flush.
+    /// let log = Log::open(&path)?;
+    /// assert_eq!(log.entries()[0].mark(), Some("a0"));
+    /// assert_eq!(log.entries()[1].mark(), None);
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn mark(&self) -> Option<&str> {
         self.mark.as_deref()
@@ -74,6 +390,45 @@ impl Entry {
     /// logged: not FUA, not a flush, discard or mark. The target logs such
     /// writes at the flush that makes them durable, as one run just before
     /// it, so a crash before that flush can keep any of them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-entry-is-cached-write-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(3, 2, 0, ""), (9, 1, 2, ""), (0, 0, 1, "")]))?;
+    /// use outage::kernel::{Entry, Log};
+    ///
+    /// // The log holds a write without flags, a FUA write and a flush.
+    /// let log = Log::open(&path)?;
+    /// let cached: Vec<bool> = log.entries().iter().map(Entry::is_cached_write).collect();
+    /// assert_eq!(cached, [true, false, false]);
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn is_cached_write(&self) -> bool {
         self.len > 0 && self.flags & (FLUSH | FUA | DISCARD | MARK) == 0
@@ -82,6 +437,45 @@ impl Entry {
     /// A write of data, cached or FUA: not a discard, a mark or a bare
     /// flush. A power cut while the device is writing it can leave only
     /// its first part there.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-entry-is-write-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(3, 2, 0, ""), (9, 1, 2, ""), (3, 1, 4, "")]))?;
+    /// use outage::kernel::{Entry, Log};
+    ///
+    /// // The log holds a write without flags, a FUA write and a discard.
+    /// let log = Log::open(&path)?;
+    /// let writes: Vec<bool> = log.entries().iter().map(Entry::is_write).collect();
+    /// assert_eq!(writes, [true, true, false]);
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn is_write(&self) -> bool {
         self.len > 0 && self.flags & (DISCARD | MARK) == 0
@@ -110,6 +504,45 @@ impl Entry {
 }
 
 /// A `dm-log-writes` log, opened for replay.
+///
+/// # Examples
+///
+/// ```
+/// # // A log image: the super block, then a header sector for each entry
+/// # // (sector, sectors, flags, label) and, for a write, its data.
+/// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+/// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+/// #     let count = entries.len() as u64;
+/// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+/// #     image.extend(512u32.to_le_bytes());
+/// #     image.resize(512, 0);
+/// #     for &(sector, sectors, flags, label) in entries {
+/// #         let end = image.len() + 512;
+/// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+/// #         image.extend(header.concat());
+/// #         image.extend(label.bytes());
+/// #         image.resize(end, 0);
+/// #         if flags & 4 == 0 {
+/// #             image.resize(end + sectors as usize * 512, 0xAB);
+/// #         }
+/// #     }
+/// #     image
+/// # }
+/// # let dir = std::env::temp_dir()
+/// #     .join(format!("outage-doc-log-{}", std::process::id()));
+/// # std::fs::create_dir_all(&dir)?;
+/// # let path = dir.join("log");
+/// # std::fs::write(&path, log_image(&[(0, 0, 8, "a0"), (3, 2, 0, ""), (0, 0, 1, "")]))?;
+/// use outage::kernel::Log;
+///
+/// // The log holds the mark `a0`, a write and a flush.
+/// let log = Log::open(&path)?;
+/// assert_eq!(log.sector_size(), 512);
+/// assert_eq!(log.entries().len(), 3);
+/// # drop(log);
+/// # std::fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
 #[derive(Debug)]
 pub struct Log {
     file: File,
@@ -134,6 +567,44 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 
 impl Log {
     /// Opens the log device or image at `path` and reads every entry header.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-log-open-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(3, 2, 0, "")]))?;
+    /// use outage::kernel::Log;
+    ///
+    /// // The file at `path` is a log with one write in it.
+    /// let log = Log::open(&path)?;
+    /// assert_eq!(log.entries().len(), 1);
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     ///
     /// # Errors
     ///
@@ -207,12 +678,90 @@ impl Log {
     }
 
     /// The entries, in log order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-log-entries-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(0, 0, 8, "a0"), (3, 2, 0, "")]))?;
+    /// use outage::kernel::Log;
+    ///
+    /// // The log holds the mark `a0`, then a write.
+    /// let log = Log::open(&path)?;
+    /// let entries = log.entries();
+    /// assert_eq!(entries.len(), 2);
+    /// assert!(entries[0].mark().is_some() && entries[1].is_write());
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
 
     /// The log's sector size in bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-log-sector-size-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(3, 2, 0, "")]))?;
+    /// use outage::kernel::Log;
+    ///
+    /// // The log was recorded on a device with 512-byte sectors.
+    /// let log = Log::open(&path)?;
+    /// assert_eq!(log.sector_size(), 512);
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     #[must_use]
     pub fn sector_size(&self) -> u64 {
         self.sector
@@ -221,6 +770,49 @@ impl Log {
     /// Applies one entry to a device image: a write's data, a discard as
     /// zeroes (what a discarding device may return), nothing for a flush or
     /// a mark.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-log-apply-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(3, 2, 0, "")]))?;
+    /// use outage::kernel::Log;
+    ///
+    /// // The log holds one write: two sectors of 0xAB at sector 3.
+    /// let log = Log::open(&path)?;
+    /// let image = std::fs::File::create(dir.join("image"))?;
+    /// image.set_len(8 * 512)?;
+    /// log.apply(&image, &log.entries()[0])?;
+    /// let device = std::fs::read(dir.join("image"))?;
+    /// assert!(device[..3 * 512].iter().all(|byte| *byte == 0));
+    /// assert!(device[3 * 512..5 * 512].iter().all(|byte| *byte == 0xAB));
+    /// # drop((log, image));
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
     ///
     /// # Errors
     ///

@@ -380,6 +380,47 @@ impl<'a> Images<'a> {
 }
 
 /// How a replay explores a log.
+///
+/// # Examples
+///
+/// ```
+/// # // A log image: the super block, then a header sector for each entry
+/// # // (sector, sectors, flags, label) and, for a write, its data.
+/// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+/// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+/// #     let count = entries.len() as u64;
+/// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+/// #     image.extend(512u32.to_le_bytes());
+/// #     image.resize(512, 0);
+/// #     for &(sector, sectors, flags, label) in entries {
+/// #         let end = image.len() + 512;
+/// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+/// #         image.extend(header.concat());
+/// #         image.extend(label.bytes());
+/// #         image.resize(end, 0);
+/// #         if flags & 4 == 0 {
+/// #             image.resize(end + sectors as usize * 512, 0xAB);
+/// #         }
+/// #     }
+/// #     image
+/// # }
+/// # let dir = std::env::temp_dir()
+/// #     .join(format!("outage-doc-replayer-{}", std::process::id()));
+/// # std::fs::create_dir_all(&dir)?;
+/// # let path = dir.join("log");
+/// # std::fs::write(&path, log_image(&[(0, 0, 8, "a0"), (3, 1, 0, ""), (0, 0, 1, "")]))?;
+/// use outage::kernel::{Log, Replayer};
+///
+/// // The log holds the mark `a0`, a write of one sector and a flush. The
+/// // logged device had eight sectors.
+/// let log = Log::open(&path)?;
+/// let replayer = Replayer::new(&dir, 8 * 512).subsets(64).tears(0).seed(7);
+/// let report = replayer.run(&log, &["first"], |_image, _acked| Ok(()))?;
+/// assert_eq!(report.states_checked, 3);
+/// # drop(log);
+/// # std::fs::remove_dir_all(&dir)?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct Replayer {
     work: PathBuf,
@@ -394,6 +435,47 @@ impl Replayer {
     /// A replay onto images of `size` bytes (the size of the logged device),
     /// built in the directory `work`. 16 subsets per run of cached writes,
     /// 3 tears per write at the log's sector size, seed 0.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-replayer-new-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(0, 0, 8, "a0"), (3, 1, 0, "")]))?;
+    /// use outage::kernel::{Log, Replayer};
+    ///
+    /// // The log holds the mark `a0` and a write of one sector.
+    /// let log = Log::open(&path)?;
+    /// // The logged device had eight sectors. The images are built in `dir`.
+    /// let replayer = Replayer::new(&dir, 8 * 512);
+    /// let report = replayer.run(&log, &[()], |_image, _acked| Ok(()))?;
+    /// assert_eq!((report.states_checked, report.seed), (2, 0));
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub fn new(work: impl Into<PathBuf>, size: u64) -> Self {
         Self {
@@ -408,6 +490,52 @@ impl Replayer {
 
     /// The most subsets checked for one run of cached writes; `0` checks
     /// prefix states only.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-replayer-subsets-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # let entries = [(0, 0, 8, "a0"), (0, 1, 0, ""), (1, 1, 0, ""), (2, 1, 0, ""), (0, 0, 1, "")];
+    /// # std::fs::write(&path, log_image(&entries))?;
+    /// use outage::kernel::{Log, Replayer};
+    ///
+    /// // The log holds the mark `a0`, three writes of one sector each and the
+    /// // flush after them.
+    /// let log = Log::open(&path)?;
+    /// let replayer = Replayer::new(&dir, 8 * 512);
+    /// // The six proper subsets of the three writes, and the device after each
+    /// // of the five entries.
+    /// let report = replayer.run(&log, &[()], |_image, _acked| Ok(()))?;
+    /// assert_eq!(report.states_checked, 6 + 5);
+    /// let report = replayer.subsets(0).run(&log, &[()], |_image, _acked| Ok(()))?;
+    /// assert_eq!(report.states_checked, 5);
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub fn subsets(mut self, cap: usize) -> Self {
         self.subsets = cap;
@@ -418,6 +546,50 @@ impl Replayer {
     /// blocks reached the device (everything before the write kept, nothing
     /// after it): the first, the middle and the last block boundary inside
     /// it. `0` tears nothing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-replayer-tears-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(0, 0, 8, "a0"), (0, 4, 2, "")]))?;
+    /// use outage::kernel::{Log, Replayer};
+    ///
+    /// // The log holds the mark `a0` and a FUA write of four sectors.
+    /// let log = Log::open(&path)?;
+    /// let replayer = Replayer::new(&dir, 8 * 512);
+    /// // The mark, the write cut after one, two and three sectors, the write
+    /// // whole.
+    /// let report = replayer.run(&log, &[()], |_image, _acked| Ok(()))?;
+    /// assert_eq!(report.states_checked, 5);
+    /// let report = replayer.tears(0).run(&log, &[()], |_image, _acked| Ok(()))?;
+    /// assert_eq!(report.states_checked, 2);
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub fn tears(mut self, per_write: usize) -> Self {
         self.tears = per_write;
@@ -427,6 +599,47 @@ impl Replayer {
     /// The unit a torn write is cut at, in bytes: the part of a write that
     /// reaches the device whole or not at all. Boundaries are multiples of
     /// it on the device. `0`, the default, is the log's sector size.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-replayer-block-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(0, 0, 8, "a0"), (0, 4, 2, "")]))?;
+    /// use outage::kernel::{Log, Replayer};
+    ///
+    /// // The log holds the mark `a0` and a FUA write of four 512-byte sectors.
+    /// let log = Log::open(&path)?;
+    /// let replayer = Replayer::new(&dir, 8 * 512).block(1024);
+    /// // The mark, the write cut after its first 1024 bytes, the write whole.
+    /// let report = replayer.run(&log, &[()], |_image, _acked| Ok(()))?;
+    /// assert_eq!(report.states_checked, 3);
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub fn block(mut self, bytes: u64) -> Self {
         self.block = bytes;
@@ -435,6 +648,46 @@ impl Replayer {
 
     /// Mixed into the seed of each run's random subsets. With `0` the
     /// subsets are those of a run's first entry index alone.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-replayer-seed-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(0, 0, 8, "a0"), (3, 1, 0, "")]))?;
+    /// use outage::kernel::{Log, Replayer};
+    ///
+    /// // The log holds the mark `a0` and a write of one sector.
+    /// let log = Log::open(&path)?;
+    /// let replayer = Replayer::new(&dir, 8 * 512).seed(7);
+    /// let report = replayer.run(&log, &[()], |_image, _acked| Ok(()))?;
+    /// assert_eq!(report.seed, 7);
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub fn seed(mut self, seed: u64) -> Self {
         self.seed = seed;
@@ -459,6 +712,57 @@ impl Replayer {
     /// caller's part (the kernel backend does it with `mount -o loop`). An
     /// image that passes is removed; the failing one is kept and named in
     /// the [`Failure`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # // A log image: the super block, then a header sector for each entry
+    /// # // (sector, sectors, flags, label) and, for a write, its data.
+    /// # // Flags: FLUSH 1, FUA 2, DISCARD 4, MARK 8.
+    /// # fn log_image(entries: &[(u64, u64, u64, &str)]) -> Vec<u8> {
+    /// #     let count = entries.len() as u64;
+    /// #     let mut image = [0x006a_7366_7773_6872, 1, count].map(u64::to_le_bytes).concat();
+    /// #     image.extend(512u32.to_le_bytes());
+    /// #     image.resize(512, 0);
+    /// #     for &(sector, sectors, flags, label) in entries {
+    /// #         let end = image.len() + 512;
+    /// #         let header = [sector, sectors, flags, label.len() as u64].map(u64::to_le_bytes);
+    /// #         image.extend(header.concat());
+    /// #         image.extend(label.bytes());
+    /// #         image.resize(end, 0);
+    /// #         if flags & 4 == 0 {
+    /// #             image.resize(end + sectors as usize * 512, 0xAB);
+    /// #         }
+    /// #     }
+    /// #     image
+    /// # }
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-replayer-run-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("log");
+    /// # std::fs::write(&path, log_image(&[(0, 0, 8, "a0"), (3, 1, 0, ""), (0, 0, 1, "")]))?;
+    /// use outage::kernel::{Log, Replayer};
+    ///
+    /// // The log holds the mark `a0`, a cached write of one sector and a flush.
+    /// // The logged device had eight sectors.
+    /// let log = Log::open(&path)?;
+    /// let mut states = 0;
+    /// let report = Replayer::new(&dir, 8 * 512).run(&log, &["first"], |image, acked| {
+    ///     states += 1;
+    ///     // A check of a real store mounts the image, or reads it as here.
+    ///     let device = std::fs::read(image).map_err(|e| e.to_string())?;
+    ///     if device.len() == 8 * 512 && acked == ["first"] {
+    ///         Ok(())
+    ///     } else {
+    ///         Err(format!("{} bytes, acknowledged {acked:?}", device.len()))
+    ///     }
+    /// })?;
+    /// // The device after the mark, after the write and after the flush.
+    /// assert_eq!((states, report.states_checked), (3, 3));
+    /// # drop(log);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     ///
     /// # Errors
     ///
