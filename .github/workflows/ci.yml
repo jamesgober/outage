@@ -134,6 +134,12 @@ jobs:
             exit 1
           fi
           sudo dmsetup targets | grep '^log-writes'
+          # A device that fails its writes is dm-flakey.
+          if ! sudo modprobe dm-flakey; then
+            echo "::error::this runner's kernel ($(uname -r)) has no dm-flakey module: a failing device cannot be tested here"
+            exit 1
+          fi
+          sudo dmsetup targets | grep '^flakey'
       - name: Crash states on a real file system
         run: |
           set -euo pipefail
@@ -143,9 +149,9 @@ jobs:
           OUTAGE_KERNEL_FS="${{ matrix.fs }}" \
             cargo test --test kernel -- --ignored --test-threads=1 --nocapture \
             2>&1 | tee "$RUNNER_TEMP/kernel.log"
-          # All three ran: a filter or a rename must not turn this into a
+          # All eleven ran: a filter or a rename must not turn this into a
           # run of nothing.
-          grep -q "test result: ok. 3 passed; 0 failed" "$RUNNER_TEMP/kernel.log"
+          grep -q "test result: ok. 11 passed; 0 failed" "$RUNNER_TEMP/kernel.log"
       - name: Nothing left mounted or mapped
         if: always()
         run: |
@@ -160,6 +166,7 @@ jobs:
           path: |
             ${{ runner.temp }}/kernel.log
             ${{ runner.temp }}/outage/**/outage-state.img
+            ${{ runner.temp }}/outage/**/outage-second.img
             ${{ runner.temp }}/outage/**/outage-log.img
           if-no-files-found: ignore
 

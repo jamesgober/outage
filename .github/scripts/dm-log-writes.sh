@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Loads the dm-log-writes kernel module, and the tools of the file system
-# named as the first argument. Exits 1 when the module cannot be loaded: a
-# job that needs it must never pass by skipping.
+# Loads the dm-log-writes and dm-flakey kernel modules, and the tools of the
+# file system named as the first argument. Exits 1 when a module cannot be
+# loaded: a job that needs it must never pass by skipping.
 set -eu
 uname -r
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -17,3 +17,8 @@ if ! sudo modprobe dm-log-writes; then
   exit 1
 fi
 sudo dmsetup targets | grep '^log-writes'
+if ! sudo modprobe dm-flakey; then
+  echo "::error::this runner's kernel ($(uname -r)) has no dm-flakey module"
+  exit 1
+fi
+sudo dmsetup targets | grep '^flakey'

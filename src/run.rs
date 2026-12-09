@@ -51,9 +51,10 @@ pub struct Acks<A> {
 #[derive(Debug)]
 pub(crate) enum Marker {
     Disk(Arc<Disk>),
-    /// Called with each acknowledgement's number.
+    /// The kernel backend's device: each acknowledgement is a mark in its
+    /// log, and a push can be the moment the device starts failing.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    Device(String),
+    Device(crate::kernel::Marks),
     /// A dry run: nothing is recorded, so there is nothing to mark.
     None,
 }
@@ -73,9 +74,9 @@ impl<A> Acks<A> {
     /// before the first acknowledgement are not checked at all, so push one
     /// as soon as the store exists.
     pub fn push(&mut self, ack: A) {
-        let marked = match &self.marker {
+        let marked = match &mut self.marker {
             Marker::Disk(disk) => disk.ack(),
-            Marker::Device(name) => crate::kernel::mark(name, self.values.len()),
+            Marker::Device(marks) => marks.pushed(self.values.len()),
             Marker::None => Ok(()),
         };
         if let Err(e) = marked {
@@ -397,6 +398,22 @@ pub struct RecoveryCrash {
 }
 
 impl RecoveryCrash {
+    pub(crate) fn new(
+        point: usize,
+        operations: usize,
+        at: String,
+        lost: Vec<String>,
+        trace: Vec<String>,
+    ) -> Self {
+        Self {
+            point,
+            operations,
+            at,
+            lost,
+            trace,
+        }
+    }
+
     /// The second crash point: just after this operation of recovery
     /// (numbered from 0).
     #[must_use]
@@ -692,15 +709,31 @@ pub struct Outage {
     budget: Budget,
     seed: u64,
     replay: Option<Replay>,
-    recovery: Option<Budget>,
+    recovery: Recovery,
     backend: Backend,
 }
 
-/// The default budget of crashes during recovery: 16 states per crash point
-/// inside recovery, 20,000 checks in all.
+/// Whether the check's own writes are cut by a second crash.
+#[derive(Debug, Clone, Copy)]
+enum Recovery {
+    /// Within the backend's default budget.
+    Default,
+    Within(Budget),
+    Off,
+}
+
+/// The default budget of crashes during recovery on the in-process backend:
+/// 16 states per crash point inside recovery, 20,000 checks in all.
 const RECOVERY: Budget = Budget {
     per_point: 16,
     total: 20_000,
+};
+
+/// The same on the kernel backend, where every state is a mount: 16 subsets
+/// or tears per logged entry of recovery, 2,000 checks in all.
+const KERNEL_RECOVERY: Budget = Budget {
+    per_point: 16,
+    total: 2_000,
 };
 
 impl Default for Outage {
@@ -720,7 +753,7 @@ impl Outage {
             budget: Budget::default(),
             seed: 0,
             replay: None,
-            recovery: Some(RECOVERY),
+            recovery: Recovery::Default,
             backend: Backend::InProcess,
         }
     }
@@ -785,7 +818,7 @@ impl Outage {
     /// ```
     #[must_use]
     pub fn recovery(mut self, budget: Budget) -> Self {
-        self.recovery = Some(budget);
+        self.recovery = Recovery::Within(budget);
         self
     }
 
@@ -793,7 +826,7 @@ impl Outage {
     /// state of the workload and its own writes are not cut.
     #[must_use]
     pub fn without_recovery_crashes(mut self) -> Self {
-        self.recovery = None;
+        self.recovery = Recovery::Off;
         self
     }
 
@@ -831,7 +864,22 @@ impl Outage {
     {
         match &self.backend {
             Backend::InProcess => self.run_in_process(workload, check),
-            Backend::Kernel(kernel) => crate::kernel::run(kernel, self.seed, workload, check),
+            Backend::Kernel(kernel) => {
+                let recovery = match self.recovery {
+                    Recovery::Default => Some(KERNEL_RECOVERY),
+                    Recovery::Within(budget) => Some(budget),
+                    Recovery::Off => None,
+                };
+                crate::kernel::run(kernel, self.seed, recovery, workload, check)
+            }
+        }
+    }
+
+    fn recovery_in_process(&self) -> Option<Budget> {
+        match self.recovery {
+            Recovery::Default => Some(RECOVERY),
+            Recovery::Within(budget) => Some(budget),
+            Recovery::Off => None,
         }
     }
 
@@ -863,7 +911,7 @@ impl Outage {
         let mut pending = Pending::new(Tree::empty());
         let mut passed = 0usize;
         let mut seen: HashSet<(usize, u128)> = HashSet::new();
-        let mut cuts = match (self.replay, self.recovery) {
+        let mut cuts = match (self.replay, self.recovery_in_process()) {
             (None, Some(budget)) => Some(Cuts {
                 budget,
                 left: budget.total,
@@ -1013,7 +1061,7 @@ impl Outage {
         let second = explore::plan(
             &pending,
             &slots,
-            self.recovery.unwrap_or(RECOVERY).per_point,
+            self.recovery_in_process().unwrap_or(RECOVERY).per_point,
             second_seed(self.seed, replay.point, replay.state, point),
         );
         let second_digits = second.states.get(state).ok_or(Error::NoSuchState(replay))?;

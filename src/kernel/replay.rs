@@ -11,8 +11,16 @@ use std::{
 use super::log::{Entry, Log};
 use crate::{
     rng::Rng,
-    run::{Error, Failure, Report},
+    run::{Budget, Error, Failure, RecoveryCrash, Report},
 };
+
+/// The mark the kernel backend logs when it makes the device fail.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const FAULT: &str = "outage-fault";
+/// The mark logged just before the check starts on a logged crash state.
+pub(crate) const CHECK: &str = "outage-check";
+/// The mark logged when that check has returned and its writes are flushed.
+pub(crate) const CHECKED: &str = "outage-checked";
 
 /// Which members of a run of `k` cached writes a crash before their flush
 /// could have kept, besides none and all (the prefix states cover those):
@@ -62,6 +70,301 @@ pub fn subsets(k: usize, cap: usize, seed: u64) -> Vec<Vec<usize>> {
     out
 }
 
+/// One crash state of a logged device: the entries that reached it whole,
+/// and what else did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Cut {
+    /// Every entry up to and including this one.
+    After(usize),
+    /// Every entry before `start`, then only `kept` (positions in the run)
+    /// of the run of `len` cached writes that starts there.
+    Subset {
+        start: usize,
+        len: usize,
+        kept: Vec<usize>,
+    },
+    /// Every entry before `entry`, then the first `bytes` of it.
+    Torn { entry: usize, bytes: u64 },
+}
+
+impl Cut {
+    /// How many entries, from the first, reached the device whole.
+    pub(crate) fn whole(&self) -> usize {
+        match self {
+            Cut::After(n) => n + 1,
+            Cut::Subset { start, .. } => *start,
+            Cut::Torn { entry, .. } => *entry,
+        }
+    }
+
+    /// The entry a report names as the crash point.
+    pub(crate) fn point(&self) -> usize {
+        match self {
+            Cut::After(n) => *n,
+            Cut::Subset { start, len, .. } => (start + len).saturating_sub(1),
+            Cut::Torn { entry, .. } => *entry,
+        }
+    }
+
+    /// What the crash took, for a report. Entries are numbered from
+    /// `origin`.
+    fn lost(&self, entries: &[Entry], origin: usize) -> Vec<String> {
+        match self {
+            Cut::After(_) => Vec::new(),
+            Cut::Subset { start, len, kept } => vec![format!(
+                "of the {len} writes cached before entry {}, only {kept:?} reached the device \
+                 (the run starts at entry {})",
+                start + len - origin,
+                start - origin
+            )],
+            Cut::Torn { entry, bytes } => vec![format!(
+                "entry {} was torn: its first {bytes} of {} bytes reached the device, nothing \
+                 after it",
+                entry - origin,
+                entries.get(*entry).map_or(0, Entry::len)
+            )],
+        }
+    }
+}
+
+/// Where a write can be cut: up to `most` of the boundaries of `block`
+/// bytes that lie strictly inside it (the first, the middle one and the
+/// last), as lengths from the write's start.
+fn tears(entry: &Entry, block: u64, most: usize) -> Vec<u64> {
+    if most == 0 || !entry.is_write() {
+        return Vec::new();
+    }
+    let block = block.max(1);
+    let (at, len) = (entry.offset(), entry.len());
+    let Some(end) = at.checked_add(len) else {
+        return Vec::new();
+    };
+    let Some(first) = (at / block + 1).checked_mul(block) else {
+        return Vec::new();
+    };
+    if first >= end {
+        return Vec::new();
+    }
+    let count = (end - 1 - first) / block + 1;
+    let mut picks = vec![0, count / 2, count - 1];
+    picks.dedup();
+    picks
+        .into_iter()
+        .take(most)
+        .map(|i| first + i * block - at)
+        .collect()
+}
+
+/// The crash states of entries `first..end`, in the order they are built:
+/// at each entry, the subsets of the run of cached writes that starts
+/// there, then the entry torn, then the device with the entry applied.
+pub(crate) fn plan(
+    entries: &[Entry],
+    first: usize,
+    end: usize,
+    block: u64,
+    subset_cap: usize,
+    tear_cap: usize,
+    seed: u64,
+) -> Vec<Cut> {
+    let end = end.min(entries.len());
+    let mut cuts = Vec::new();
+    let mut run_end = first;
+    for n in first..end {
+        let Some(entry) = entries.get(n) else { break };
+        if n >= run_end && entry.is_cached_write() {
+            let len = entries[n..end]
+                .iter()
+                .take_while(|e| e.is_cached_write())
+                .count();
+            run_end = n + len;
+            for kept in subsets(len, subset_cap, seed ^ n as u64) {
+                cuts.push(Cut::Subset {
+                    start: n,
+                    len,
+                    kept,
+                });
+            }
+        }
+        for bytes in tears(entry, block, tear_cap) {
+            cuts.push(Cut::Torn { entry: n, bytes });
+        }
+        cuts.push(Cut::After(n));
+    }
+    cuts
+}
+
+/// At most `most` of `cuts`, in their order: all of them when they fit, a
+/// seeded sample otherwise.
+fn sample(cuts: Vec<Cut>, most: usize, rng: &mut Rng) -> Vec<Cut> {
+    if cuts.len() <= most {
+        return cuts;
+    }
+    let mut order: Vec<usize> = (0..cuts.len()).collect();
+    for i in 0..most {
+        let j = i + rng.below((order.len() - i) as u64) as usize;
+        order.swap(i, j);
+    }
+    let keep: BTreeSet<usize> = order.into_iter().take(most).collect();
+    cuts.into_iter()
+        .enumerate()
+        .filter_map(|(i, cut)| keep.contains(&i).then_some(cut))
+        .collect()
+}
+
+/// Where each acknowledgement's mark (`a0`, `a1`, ...) sits in the log.
+fn ack_marks(entries: &[Entry], acks: usize) -> Result<Vec<usize>, Error> {
+    let mut at = Vec::with_capacity(acks);
+    for (n, entry) in entries.iter().enumerate() {
+        let Some(number) = entry
+            .mark()
+            .and_then(|m| m.strip_prefix('a')?.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        if number != at.len() || number >= acks {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "outage: the log's mark a{number} is out of order: {} of {acks} \
+                     acknowledgements were marked before it",
+                    at.len()
+                ),
+            )));
+        }
+        at.push(n);
+    }
+    if at.len() != acks {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "outage: the log holds the marks of {} of {acks} acknowledgements",
+                at.len()
+            ),
+        )));
+    }
+    Ok(at)
+}
+
+fn mark_at(entries: &[Entry], label: &str) -> Result<usize, Error> {
+    entries
+        .iter()
+        .position(|e| e.mark() == Some(label))
+        .ok_or_else(|| {
+            Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("outage: the log has no mark `{label}`"),
+            ))
+        })
+}
+
+/// The entries `first..=last` as report lines, numbered from `origin`.
+fn trace(entries: &[Entry], origin: usize, last: usize) -> Vec<String> {
+    let first = last.saturating_sub(39).max(origin);
+    let mut lines = Vec::new();
+    if first > origin {
+        lines.push(format!("... {} earlier log entries", first - origin));
+    }
+    for (i, e) in entries.iter().enumerate().take(last + 1).skip(first) {
+        lines.push(format!("{:>5}  {}", i - origin, e.describe()));
+    }
+    lines
+}
+
+/// The images of one walk through a log: a base the entries are applied to
+/// in order, and the copy of it each state is built in.
+struct Images<'a> {
+    log: &'a Log,
+    base: File,
+    base_path: PathBuf,
+    state_path: PathBuf,
+    whole: usize,
+    made_base: bool,
+}
+
+impl<'a> Images<'a> {
+    /// Starts from an empty device of `size` bytes.
+    fn fresh(log: &'a Log, base_path: PathBuf, state_path: PathBuf, size: u64) -> io::Result<Self> {
+        let base = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&base_path)?;
+        base.set_len(size)?;
+        Ok(Self {
+            log,
+            base,
+            base_path,
+            state_path,
+            whole: 0,
+            made_base: true,
+        })
+    }
+
+    /// Starts from the image at `base_path`, which the walk changes.
+    fn onto(log: &'a Log, base_path: PathBuf, state_path: PathBuf) -> io::Result<Self> {
+        let base = OpenOptions::new().read(true).write(true).open(&base_path)?;
+        Ok(Self {
+            log,
+            base,
+            base_path,
+            state_path,
+            whole: 0,
+            made_base: false,
+        })
+    }
+
+    /// Builds the state of `cut` at the state path. Cuts must come in the
+    /// order [`plan`] gives them.
+    fn build(&mut self, cut: &Cut) -> io::Result<()> {
+        let entries = self.log.entries();
+        while self.whole < cut.whole() {
+            let Some(entry) = entries.get(self.whole) else {
+                break;
+            };
+            self.log.apply(&self.base, entry)?;
+            self.whole += 1;
+        }
+        copy_image(&self.base_path, &self.state_path)?;
+        let parts: Vec<(usize, Option<u64>)> = match cut {
+            Cut::After(_) => Vec::new(),
+            Cut::Subset { start, kept, .. } => kept.iter().map(|i| (start + i, None)).collect(),
+            Cut::Torn { entry, bytes } => vec![(*entry, Some(*bytes))],
+        };
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let image = OpenOptions::new().write(true).open(&self.state_path)?;
+        for (n, bytes) in parts {
+            if let Some(entry) = entries.get(n) {
+                self.log
+                    .apply_part(&image, entry, bytes.unwrap_or(entry.len()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The state passed: its image is removed.
+    fn passed(&self) -> io::Result<()> {
+        std::fs::remove_file(&self.state_path)
+    }
+
+    fn finish(self) -> io::Result<()> {
+        let Self {
+            base,
+            base_path,
+            made_base,
+            ..
+        } = self;
+        drop(base);
+        if made_base {
+            std::fs::remove_file(base_path)?;
+        }
+        Ok(())
+    }
+}
+
 /// How a replay explores a log.
 #[derive(Debug, Clone)]
 pub struct Replayer {
@@ -69,20 +372,22 @@ pub struct Replayer {
     size: u64,
     subsets: usize,
     tears: usize,
+    block: u64,
     seed: u64,
 }
 
 impl Replayer {
     /// A replay onto images of `size` bytes (the size of the logged device),
     /// built in the directory `work`. 16 subsets per run of cached writes,
-    /// no tears, seed 0.
+    /// 3 tears per write at the log's sector size, seed 0.
     #[must_use]
     pub fn new(work: impl Into<PathBuf>, size: u64) -> Self {
         Self {
             work: work.into(),
             size,
             subsets: 16,
-            tears: 0,
+            tears: 3,
+            block: 0,
             seed: 0,
         }
     }
@@ -95,12 +400,22 @@ impl Replayer {
         self
     }
 
-    /// Also checks, for each cached write, up to `per_write` states in which
-    /// only its first sectors reached the device (everything before the
-    /// write kept, nothing after it). Off (`0`) by default.
+    /// For each write, the most states checked in which only its first
+    /// blocks reached the device (everything before the write kept, nothing
+    /// after it): the first, the middle and the last block boundary inside
+    /// it. `0` tears nothing.
     #[must_use]
     pub fn tears(mut self, per_write: usize) -> Self {
         self.tears = per_write;
+        self
+    }
+
+    /// The unit a torn write is cut at, in bytes: the part of a write that
+    /// reaches the device whole or not at all. Boundaries are multiples of
+    /// it on the device. `0`, the default, is the log's sector size.
+    #[must_use]
+    pub fn block(mut self, bytes: u64) -> Self {
+        self.block = bytes;
         self
     }
 
@@ -122,7 +437,7 @@ impl Replayer {
     ///   up to and including that entry;
     /// - for each run of cached writes, the device with only some of them
     ///   applied (in log order), as [`subsets`] chooses;
-    /// - with [`tears`](Self::tears), each cached write cut short.
+    /// - each write cut short ([`tears`](Self::tears)).
     ///
     /// `check_image` gets the path of the image file; mounting it is the
     /// caller's part (the kernel backend does it with `mount -o loop`). An
@@ -140,229 +455,242 @@ impl Replayer {
         acks: &[A],
         mut check_image: impl FnMut(&Path, &[A]) -> Result<(), String>,
     ) -> Result<Report, Error> {
-        let entries = log.entries();
-        let base_path = self.work.join("outage-base.img");
-        let state_path = self.work.join("outage-state.img");
-        let base = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&base_path)?;
-        base.set_len(self.size)?;
+        Explore {
+            replayer: self,
+            log,
+            acks,
+            from: None,
+            note: None,
+            second: None,
+        }
+        .run(&mut check_image, &mut |_, _| {
+            Err(io::Error::other("outage: this replay logs no recovery"))
+        })
+    }
+
+    fn block_of(&self, log: &Log) -> u64 {
+        if self.block == 0 {
+            log.sector_size()
+        } else {
+            self.block
+        }
+    }
+}
+
+/// One exploration of a log, as the kernel backend runs it.
+pub(crate) struct Explore<'a, A> {
+    pub(crate) replayer: &'a Replayer,
+    pub(crate) log: &'a Log,
+    pub(crate) acks: &'a [A],
+    /// Start at this mark instead of the first acknowledgement's.
+    pub(crate) from: Option<&'a str>,
+    /// Added to the rules a failure prints.
+    pub(crate) note: Option<String>,
+    /// The budget of second crashes, during recovery; `None` runs the check
+    /// once per state.
+    pub(crate) second: Option<Budget>,
+}
+
+/// A function that runs the check on a device image.
+pub(crate) type CheckImage<'f, A> = dyn FnMut(&Path, &[A]) -> Result<(), String> + 'f;
+/// A function that runs the check on a copy of a device image with the
+/// device's writes logged, between the marks [`CHECK`] and [`CHECKED`], and
+/// returns the log's path; or the check's message when it rejects the
+/// state. It must leave the image itself as it was.
+pub(crate) type Recover<'f, A> = dyn FnMut(&Path, &[A]) -> io::Result<Result<PathBuf, String>> + 'f;
+
+impl<A> Explore<'_, A> {
+    pub(crate) fn run(
+        self,
+        check_image: &mut CheckImage<'_, A>,
+        recover: &mut Recover<'_, A>,
+    ) -> Result<Report, Error> {
+        let replayer = self.replayer;
+        let entries = self.log.entries();
         let mut report = Report {
             operations: entries.len(),
-            acknowledgements: acks.len(),
+            acknowledgements: self.acks.len(),
             crash_points: 0,
             states_checked: 0,
             duplicates_skipped: 0,
             exhaustive: false,
-            seed: self.seed,
+            seed: replayer.seed,
             recovery_crash_points: 0,
             recovery_states_checked: 0,
             recovery_exhaustive: false,
         };
-        let mut passed = 0usize;
-        let mut run_end = 0usize;
-        for (n, entry) in entries.iter().enumerate() {
-            let acked = acks.get(..passed).unwrap_or(acks);
-            if passed > 0 && n >= run_end && entry.is_cached_write() {
-                run_end = n + entries[n..]
-                    .iter()
-                    .take_while(|e| e.is_cached_write())
-                    .count();
-                let run = &entries[n..run_end];
-                for kept in subsets(run.len(), self.subsets, self.seed ^ n as u64) {
-                    let extra: Vec<(&Entry, u64)> =
-                        kept.iter().map(|i| (&run[*i], run[*i].len())).collect();
-                    report.states_checked += 1;
-                    self.state(
-                        log,
-                        &base_path,
-                        &state_path,
-                        &extra,
-                        acked,
-                        &mut check_image,
-                    )
-                    .map_err(|outcome| {
-                        outcome.into_error(|message| {
-                            self.failure(
-                                entries,
-                                run_end - 1,
-                                passed,
-                                message,
-                                vec![format!(
-                                    "of the {} writes cached before entry {run_end}, only {kept:?} \
-                                     reached the device (the run starts at entry {n})",
-                                    run.len()
-                                )],
-                                &state_path,
-                            )
-                        })
-                    })?;
-                }
+        let marks = ack_marks(entries, self.acks.len())?;
+        let first = match self.from {
+            Some(label) => mark_at(entries, label)?,
+            None => match marks.first() {
+                Some(first) => *first,
+                None => return Ok(report),
+            },
+        };
+        let block = replayer.block_of(self.log);
+        let mut cuts = vec![Cut::After(first)];
+        cuts.extend(plan(
+            entries,
+            first + 1,
+            entries.len(),
+            block,
+            replayer.subsets,
+            replayer.tears,
+            replayer.seed,
+        ));
+        let state_path = replayer.work.join("outage-state.img");
+        let mut images = Images::fresh(
+            self.log,
+            replayer.work.join("outage-base.img"),
+            state_path.clone(),
+            replayer.size,
+        )?;
+        let mut left = self.second.map_or(0, |b| b.total());
+        let mut rng = Rng::new(replayer.seed ^ 0x5EC0_4D5C_4A54_C0DE);
+        for (i, cut) in cuts.iter().enumerate() {
+            images.build(cut)?;
+            let passed = marks.partition_point(|m| *m < cut.whole());
+            let acked = self.acks.get(..passed).unwrap_or(self.acks);
+            if matches!(cut, Cut::After(_)) {
+                report.crash_points += 1;
             }
-            if passed > 0 && self.tears > 0 && entry.is_cached_write() {
-                let sectors = entry.len() / log.sector_size();
-                let mut cuts = vec![1, sectors / 2, sectors.saturating_sub(1)];
-                cuts.retain(|c| *c > 0 && *c < sectors);
-                cuts.dedup();
-                for cut in cuts.into_iter().take(self.tears) {
-                    let extra = [(entry, cut * log.sector_size())];
-                    report.states_checked += 1;
-                    self.state(
-                        log,
-                        &base_path,
-                        &state_path,
-                        &extra,
-                        acked,
-                        &mut check_image,
-                    )
-                    .map_err(|outcome| {
-                        outcome.into_error(|message| {
-                            self.failure(
-                                entries,
-                                n,
-                                passed,
-                                message,
-                                vec![format!(
-                                    "entry {n} was torn: its first {cut} of {sectors} sectors \
-                                     reached the device, nothing after it"
-                                )],
-                                &state_path,
-                            )
-                        })
-                    })?;
-                }
-            }
-            log.apply(&base, entry)?;
-            if let Some(number) = entry
-                .mark()
-                .and_then(|m| m.strip_prefix('a')?.parse::<usize>().ok())
-            {
-                if number != passed || number >= acks.len() {
-                    return Err(Error::Io(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "outage: the log's mark a{number} is out of order: {passed} of {} \
-                             acknowledgements were marked before it",
-                            acks.len()
-                        ),
-                    )));
-                }
-                passed += 1;
-            }
-            if passed == 0 {
-                continue;
-            }
-            let acked = acks.get(..passed).unwrap_or(acks);
-            report.crash_points += 1;
             report.states_checked += 1;
-            self.state(log, &base_path, &state_path, &[], acked, &mut check_image)
-                .map_err(|outcome| {
-                    outcome.into_error(|message| {
-                        self.failure(entries, n, passed, message, Vec::new(), &state_path)
-                    })
-                })?;
+            let failure = |message: String, kept_at: &Path, recovery: Option<RecoveryCrash>| {
+                Error::Failed(Box::new(Failure {
+                    message,
+                    point: cut.point(),
+                    operations: entries.len(),
+                    at: entries
+                        .get(cut.point())
+                        .map(Entry::describe)
+                        .unwrap_or_default(),
+                    acknowledged: passed,
+                    lost: cut.lost(entries, 0),
+                    trace: trace(entries, 0, cut.point()),
+                    replay: None,
+                    seed: replayer.seed,
+                    rules: self.rules(block),
+                    image: None,
+                    kept_at: Some(kept_at.to_path_buf()),
+                    recovery,
+                }))
+            };
+            match self.second {
+                Some(budget) if left > 0 => {
+                    let recovery_log = match recover(&state_path, acked)? {
+                        Ok(path) => path,
+                        Err(message) => return Err(failure(message, &state_path, None)),
+                    };
+                    let share = left.div_ceil(cuts.len() - i);
+                    let second = Second {
+                        replayer,
+                        base: &state_path,
+                        acked,
+                        share,
+                        per_point: budget.per_point(),
+                        seed: replayer.seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                    };
+                    let used =
+                        second.run(&recovery_log, &mut rng, &mut report, check_image, &failure)?;
+                    left = left.saturating_sub(used);
+                }
+                _ => check_image(&state_path, acked)
+                    .map_err(|message| failure(message, &state_path, None))?,
+            }
+            images.passed()?;
         }
-        drop(base);
-        std::fs::remove_file(&base_path)?;
-        if passed != acks.len() {
-            return Err(Error::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "outage: the log holds the marks of {passed} of {} acknowledgements",
-                    acks.len()
-                ),
-            )));
-        }
+        images.finish()?;
         Ok(report)
     }
 
-    /// Copies the base image, applies `extra` (entry, bytes of it), and
-    /// checks the copy. The copy is removed if it passes.
-    fn state<A>(
+    fn rules(&self, block: u64) -> String {
+        let mut rules = "dm-log-writes: the device after each logged entry, subsets of the writes \
+                         cached before each flush"
+            .to_owned();
+        if self.replayer.tears > 0 {
+            rules.push_str(&format!(", writes torn at {block}-byte boundaries"));
+        }
+        if let Some(note) = &self.note {
+            rules.push_str("; ");
+            rules.push_str(note);
+        }
+        rules
+    }
+}
+
+/// The second crashes of one crash state: the states a power cut during
+/// the check's own writes could leave.
+struct Second<'a, A> {
+    replayer: &'a Replayer,
+    /// The first crash state's image. The walk applies recovery's entries
+    /// to it.
+    base: &'a Path,
+    acked: &'a [A],
+    share: usize,
+    per_point: usize,
+    seed: u64,
+}
+
+impl<A> Second<'_, A> {
+    /// Checks up to `share` states. How many it checked.
+    fn run(
         &self,
-        log: &Log,
-        base: &Path,
-        state: &Path,
-        extra: &[(&Entry, u64)],
-        acked: &[A],
-        check_image: &mut impl FnMut(&Path, &[A]) -> Result<(), String>,
-    ) -> Result<(), Outcome> {
-        copy_image(base, state).map_err(Outcome::Broken)?;
-        if !extra.is_empty() {
-            let image: File = OpenOptions::new()
-                .write(true)
-                .open(state)
-                .map_err(Outcome::Broken)?;
-            for (entry, bytes) in extra {
-                log.apply_part(&image, entry, *bytes)
-                    .map_err(Outcome::Broken)?;
+        recovery_log: &Path,
+        rng: &mut Rng,
+        report: &mut Report,
+        check_image: &mut CheckImage<'_, A>,
+        failure: &dyn Fn(String, &Path, Option<RecoveryCrash>) -> Error,
+    ) -> Result<usize, Error> {
+        let log = Log::open(recovery_log)?;
+        let entries = log.entries();
+        // What the mount itself wrote comes before the first mark and is in
+        // every state; what the unmount wrote comes after the second and is
+        // in none.
+        let origin = mark_at(entries, CHECK)? + 1;
+        let end = mark_at(entries, CHECKED)?;
+        let all = plan(
+            entries,
+            origin,
+            end,
+            self.replayer.block_of(&log),
+            self.replayer.subsets.min(self.per_point),
+            self.replayer.tears.min(self.per_point),
+            self.seed,
+        );
+        let picked = sample(all, self.share, rng);
+        if picked.is_empty() {
+            return Ok(0);
+        }
+        let state_path = self.replayer.work.join("outage-second.img");
+        let mut images = Images::onto(&log, self.base.to_path_buf(), state_path.clone())?;
+        let mut points = BTreeSet::new();
+        for cut in &picked {
+            images.build(cut)?;
+            let _ = points.insert(cut.point());
+            report.recovery_states_checked += 1;
+            if let Err(message) = check_image(&state_path, self.acked) {
+                let crash = RecoveryCrash::new(
+                    cut.point() - origin,
+                    end - origin,
+                    entries
+                        .get(cut.point())
+                        .map(Entry::describe)
+                        .unwrap_or_default(),
+                    cut.lost(entries, origin),
+                    trace(entries, origin, cut.point()),
+                );
+                return Err(failure(message, &state_path, Some(crash)));
             }
+            images.passed()?;
         }
-        check_image(state, acked).map_err(Outcome::Rejected)?;
-        std::fs::remove_file(state).map_err(Outcome::Broken)
-    }
-
-    fn failure(
-        &self,
-        entries: &[Entry],
-        point: usize,
-        acknowledged: usize,
-        message: String,
-        lost: Vec<String>,
-        kept_at: &Path,
-    ) -> Failure {
-        let first = point.saturating_sub(39);
-        let mut trace = Vec::new();
-        if first > 0 {
-            trace.push(format!("... {first} earlier log entries"));
-        }
-        for (i, e) in entries.iter().enumerate().take(point + 1).skip(first) {
-            trace.push(format!("{i:>5}  {}", e.describe()));
-        }
-        Failure {
-            message,
-            point,
-            operations: entries.len(),
-            at: entries.get(point).map(Entry::describe).unwrap_or_default(),
-            acknowledged,
-            lost,
-            trace,
-            replay: None,
-            seed: self.seed,
-            rules: "dm-log-writes: the device after each logged entry, and subsets of the \
-                    writes cached before each flush"
-                .to_owned(),
-            image: None,
-            kept_at: Some(kept_at.to_path_buf()),
-            recovery: None,
-        }
-    }
-}
-
-/// Why a state did not pass.
-enum Outcome {
-    /// The check rejected it.
-    Rejected(String),
-    /// The image could not be built.
-    Broken(io::Error),
-}
-
-impl Outcome {
-    /// The run's error: a failure built from the check's message, or the
-    /// harness's own error.
-    fn into_error(self, failure: impl FnOnce(String) -> Failure) -> Error {
-        match self {
-            Outcome::Rejected(message) => Error::Failed(Box::new(failure(message))),
-            Outcome::Broken(e) => Error::Io(e),
-        }
+        images.finish()?;
+        report.recovery_crash_points += points.len();
+        Ok(picked.len())
     }
 }
 
 /// Copies a device image, keeping it sparse where the platform's `cp` can.
-fn copy_image(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn copy_image(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         let done = std::process::Command::new("cp")
@@ -618,6 +946,338 @@ mod tests {
         let log = log_of(&dir, &b);
         let disorder = Replayer::new(&dir, 512).run(&log, &[(), ()], |_, _| Ok(()));
         assert!(matches!(disorder, Err(Error::Io(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_replay_tears_a_fua_write_too_and_only_at_block_boundaries() {
+        let dir = temp("fua");
+        let mut b = Builder::new(512);
+        let _ = b.mark("a0").write(0, 4, 7, true);
+        let log = log_of(&dir, &b);
+        let mut states = Vec::new();
+        let report = Replayer::new(&dir, 4 * 512)
+            .run(&log, &[()], |image, _| {
+                states.push(sectors(image));
+                Ok(())
+            })
+            .unwrap();
+        // The mark, three tears, the whole write.
+        assert_eq!((report.states_checked, report.crash_points), (5, 2));
+        assert_eq!(
+            &states[1..4],
+            &[vec![7, 0, 0, 0], vec![7, 7, 0, 0], vec![7, 7, 7, 0]]
+        );
+        // 1024-byte blocks: one boundary inside the write.
+        let mut states = Vec::new();
+        let _ = Replayer::new(&dir, 4 * 512)
+            .block(1024)
+            .run(&log, &[()], |image, _| {
+                states.push(sectors(image));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            states,
+            [vec![0, 0, 0, 0], vec![7, 7, 0, 0], vec![7, 7, 7, 7]]
+        );
+        // Off.
+        let none = Replayer::new(&dir, 4 * 512)
+            .tears(0)
+            .run(&log, &[()], |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(none.states_checked, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tears_are_cut_at_device_offsets_that_are_multiples_of_the_block() {
+        let dir = temp("offsets");
+        let mut b = Builder::new(512);
+        // Sectors 1, 2 and 3: with 1024-byte blocks the one boundary inside
+        // is at byte 1024, 512 bytes into the write.
+        let _ = b.write(1, 3, 7, false).discard(0, 8).mark("m").flush();
+        let log = log_of(&dir, &b);
+        let e = log.entries();
+        assert_eq!(tears(&e[0], 1024, 3), [512]);
+        assert_eq!(tears(&e[0], 512, 3), [512, 1024]);
+        assert_eq!(tears(&e[0], 512, 1), [512]);
+        assert_eq!(tears(&e[0], 4096, 3), Vec::<u64>::new());
+        assert_eq!(tears(&e[0], 512, 0), Vec::<u64>::new());
+        // Not writes: a discard, a mark, a flush.
+        for entry in &e[1..] {
+            assert_eq!(tears(entry, 512, 3), Vec::<u64>::new());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sample_keeps_order_and_is_bounded() {
+        let cuts: Vec<Cut> = (0..10).map(Cut::After).collect();
+        let mut rng = Rng::new(3);
+        assert_eq!(sample(cuts.clone(), 10, &mut rng), cuts);
+        let some = sample(cuts.clone(), 4, &mut rng);
+        assert_eq!(some.len(), 4);
+        assert!(some.windows(2).all(|w| w[0].whole() < w[1].whole()));
+        assert!(sample(cuts, 0, &mut rng).is_empty());
+    }
+
+    /// A recovery log: what the mount wrote (sector 3), the check's two
+    /// cached writes and their flush between the marks, and what the
+    /// unmount wrote (sector 0).
+    fn recovery_log(dir: &Path) -> PathBuf {
+        let mut b = Builder::new(512);
+        let _ = b
+            .write(3, 1, 9, true)
+            .mark(CHECK)
+            .write(1, 1, 5, false)
+            .write(2, 1, 6, false)
+            .flush()
+            .mark(CHECKED)
+            .write(0, 1, 8, true);
+        let path = dir.join("recovery-log");
+        std::fs::write(&path, b.bytes()).unwrap();
+        path
+    }
+
+    fn explore<'a>(
+        replayer: &'a Replayer,
+        log: &'a Log,
+        acks: &'a [()],
+        second: Option<Budget>,
+    ) -> Explore<'a, ()> {
+        Explore {
+            replayer,
+            log,
+            acks,
+            from: None,
+            note: None,
+            second,
+        }
+    }
+
+    #[test]
+    fn test_a_second_crash_cuts_what_the_check_wrote_and_nothing_else() {
+        let dir = temp("second");
+        let mut b = Builder::new(512);
+        let _ = b.mark("a0").write(0, 1, 1, true);
+        let log = log_of(&dir, &b);
+        let rlog = recovery_log(&dir);
+        let replayer = Replayer::new(&dir, 4 * 512);
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        let report = explore(&replayer, &log, &[()], Some(Budget::new(16, 1_000)))
+            .run(
+                &mut |image, _| {
+                    second.push(sectors(image));
+                    Ok(())
+                },
+                &mut |image, _| {
+                    first.push(sectors(image));
+                    Ok(Ok(rlog.clone()))
+                },
+            )
+            .unwrap();
+        // Two states of the workload, each checked with its writes logged.
+        assert_eq!(first, [vec![0, 0, 0, 0], vec![1, 0, 0, 0]]);
+        assert_eq!((report.states_checked, report.crash_points), (2, 2));
+        // For each: either cached write alone, then the log entry by entry.
+        // The mount's write is in every state, the unmount's in none.
+        assert_eq!(report.recovery_states_checked, 10);
+        assert_eq!(report.recovery_crash_points, 6);
+        assert_eq!(
+            &second[5..],
+            &[
+                vec![1, 5, 0, 9],
+                vec![1, 0, 6, 9],
+                vec![1, 5, 0, 9],
+                vec![1, 5, 6, 9],
+                vec![1, 5, 6, 9]
+            ]
+        );
+        assert!(report.to_string().contains("10 more after a second crash"));
+        for left in ["outage-base.img", "outage-state.img", "outage-second.img"] {
+            assert!(!dir.join(left).exists(), "{left} was left behind");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_second_crashes_stay_within_their_budget_and_then_the_check_runs_plain() {
+        let dir = temp("budget");
+        let mut b = Builder::new(512);
+        let _ = b.mark("a0").write(0, 1, 1, true).write(0, 1, 2, true);
+        let log = log_of(&dir, &b);
+        let rlog = recovery_log(&dir);
+        let replayer = Replayer::new(&dir, 4 * 512);
+        let (mut logged, mut plain) = (0, 0);
+        let report = explore(&replayer, &log, &[()], Some(Budget::new(16, 2)))
+            .run(
+                &mut |_, _| {
+                    plain += 1;
+                    Ok(())
+                },
+                &mut |_, _| {
+                    logged += 1;
+                    Ok(Ok(rlog.clone()))
+                },
+            )
+            .unwrap();
+        // Three states share two second crashes: one each for the first
+        // two, and the third is checked without logging.
+        assert_eq!(report.states_checked, 3);
+        assert_eq!(report.recovery_states_checked, 2);
+        assert_eq!((logged, plain), (2, 2 + 1));
+        // One subset or tear at most per entry of recovery.
+        let report = explore(&replayer, &log, &[()], Some(Budget::new(1, 1_000)))
+            .run(&mut |_, _| Ok(()), &mut |_, _| Ok(Ok(rlog.clone())))
+            .unwrap();
+        assert_eq!(report.recovery_states_checked, 3 * 4);
+        // Off: the check runs once per state.
+        let report = explore(&replayer, &log, &[()], None)
+            .run(&mut |_, _| Ok(()), &mut |_, _| {
+                panic!("nothing is logged when second crashes are off")
+            })
+            .unwrap();
+        assert_eq!(
+            (report.states_checked, report.recovery_states_checked),
+            (3, 0)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_check_that_writes_nothing_has_no_second_crash() {
+        let dir = temp("readonly");
+        let mut b = Builder::new(512);
+        let _ = b.mark("a0");
+        let log = log_of(&dir, &b);
+        let mut r = Builder::new(512);
+        let _ = r.write(3, 1, 9, true).mark(CHECK).mark(CHECKED).flush();
+        std::fs::write(dir.join("rlog"), r.bytes()).unwrap();
+        let replayer = Replayer::new(&dir, 4 * 512);
+        let report = explore(&replayer, &log, &[()], Some(Budget::new(16, 100)))
+            .run(
+                &mut |_, _| panic!("there is no second state to check"),
+                &mut |_, _| Ok(Ok(dir.join("rlog"))),
+            )
+            .unwrap();
+        assert_eq!(
+            (report.states_checked, report.recovery_states_checked),
+            (1, 0)
+        );
+        // A recovery log without its marks is the harness's own failure.
+        let broken = explore(&replayer, &log, &[()], Some(Budget::new(16, 100)))
+            .run(&mut |_, _| Ok(()), &mut |_, _| Ok(Ok(dir.join("log"))));
+        assert!(matches!(broken, Err(Error::Io(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_failure_after_a_second_crash_names_both_crashes() {
+        let dir = temp("second-fail");
+        let mut b = Builder::new(512);
+        let _ = b.mark("a0").write(0, 1, 1, true);
+        let log = log_of(&dir, &b);
+        let rlog = recovery_log(&dir);
+        let replayer = Replayer::new(&dir, 4 * 512);
+        let result = explore(&replayer, &log, &[()], Some(Budget::new(16, 1_000))).run(
+            // Recovery's second write without its first is the state that
+            // fails.
+            &mut |image, _| match sectors(image)[..] {
+                [_, 0, 6, _] => Err("the second write without the first".to_owned()),
+                _ => Ok(()),
+            },
+            &mut |_, _| Ok(Ok(rlog.clone())),
+        );
+        let Err(Error::Failed(failure)) = result else {
+            panic!("the second crash should fail");
+        };
+        assert_eq!(failure.message(), "the second write without the first");
+        assert_eq!((failure.point(), failure.acknowledged()), (0, 1));
+        assert!(failure.lost().is_empty());
+        let crash = failure.during_recovery().unwrap();
+        // Recovery logged three entries; the run of two ends at the second.
+        assert_eq!((crash.point(), crash.operations()), (1, 3));
+        assert!(crash.lost()[0].contains("only [1]"), "{:?}", crash.lost());
+        assert!(
+            crash.lost()[0].contains("the run starts at entry 0"),
+            "{:?}",
+            crash.lost()
+        );
+        assert_eq!(sectors(failure.kept_at().unwrap()), [0, 0, 6, 9]);
+        let text = failure.to_string();
+        assert!(text.contains("a crash during recovery"), "{text}");
+        assert!(text.contains("    0  write @512 +512"), "{text}");
+        // The first check rejecting the state is a plain failure.
+        let result = explore(&replayer, &log, &[()], Some(Budget::new(16, 1_000)))
+            .run(&mut |_, _| Ok(()), &mut |_, _| Ok(Err("no".to_owned())));
+        let Err(Error::Failed(failure)) = result else {
+            panic!("the first check should fail");
+        };
+        assert!(failure.during_recovery().is_none());
+        assert_eq!(sectors(failure.kept_at().unwrap()), [0, 0, 0, 0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_run_with_a_fault_checks_the_states_from_the_failure_on() {
+        let dir = temp("fault");
+        let mut b = Builder::new(512);
+        // Two values acknowledged, the device fails, a third is pushed
+        // anyway; the write still in the cache is logged when the device
+        // is removed.
+        let _ = b
+            .mark("a0")
+            .write(0, 1, 1, true)
+            .mark("a1")
+            .mark(FAULT)
+            .mark("a2")
+            .write(1, 1, 2, false)
+            .mark("dm-log-writes-end");
+        let log = log_of(&dir, &b);
+        let replayer = Replayer::new(&dir, 2 * 512);
+        let mut states = Vec::new();
+        let report = Explore {
+            replayer: &replayer,
+            log: &log,
+            acks: &["a", "b", "c"],
+            from: Some(FAULT),
+            note: Some("the device failed".to_owned()),
+            second: None,
+        }
+        .run(
+            &mut |image, acked: &[&str]| {
+                states.push((sectors(image), acked.len()));
+                Ok(())
+            },
+            &mut |_, _| panic!("not logged"),
+        )
+        .unwrap();
+        assert_eq!(report.states_checked, 4);
+        assert_eq!(
+            states,
+            [
+                (vec![1, 0], 2),
+                (vec![1, 0], 3),
+                (vec![1, 2], 3),
+                (vec![1, 2], 3)
+            ]
+        );
+        // Without the mark the run cannot be judged.
+        let mut b = Builder::new(512);
+        let _ = b.mark("a0");
+        let log = log_of(&dir, &b);
+        let missing = Explore {
+            replayer: &replayer,
+            log: &log,
+            acks: &[()],
+            from: Some(FAULT),
+            note: None,
+            second: None,
+        }
+        .run(&mut |_, _| Ok(()), &mut |_, _| panic!("not logged"));
+        assert!(matches!(missing, Err(Error::Io(_))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

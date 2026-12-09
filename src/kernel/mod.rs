@@ -21,8 +21,23 @@
 //!   mark);
 //! - for each run of writes still in the device's cache before a flush, the
 //!   device with only some of them, applied in log order ([`subsets`]);
-//! - optionally, each cached write cut short at a sector boundary
-//!   ([`Kernel::tears`]).
+//! - each write cut short at a block boundary ([`Kernel::tears`],
+//!   [`Kernel::block`]).
+//!
+//! # A second crash, during recovery
+//!
+//! Each state is mounted through a `log-writes` target of its own, so what
+//! the check writes there (the store's recovery) is logged too. That log is
+//! cut the same way, and the check runs again on each state a second power
+//! cut could leave, with the same acknowledgements. A check that only reads
+//! logs nothing and has no second crash. [`Outage::recovery`] sets the
+//! budget and [`Outage::without_recovery_crashes`] turns it off.
+//!
+//! # A device that fails
+//!
+//! With [`Kernel::fault`] the device starts refusing writes part-way
+//! through the workload. What the store acknowledges after that is checked
+//! like everything else, against the device as it stood when it failed.
 //!
 //! # What it does not cover
 //!
@@ -30,6 +45,9 @@
 //!   real power cut on real hardware finds that.
 //! - File systems other than the one the test ran on, and how a physical
 //!   device differs from a loop device.
+//!
+//! [`Outage::recovery`]: crate::Outage::recovery
+//! [`Outage::without_recovery_crashes`]: crate::Outage::without_recovery_crashes
 //!
 //! The reader and the replay ([`Log`], [`Replayer`]) build on every
 //! platform and have no privileged step: a log recorded elsewhere can be
@@ -49,7 +67,7 @@ use std::{
 pub use log::{Entry, Log};
 pub use replay::{Replayer, subsets};
 
-use crate::run::{Acks, Error, Report};
+use crate::run::{Acks, Budget, Error, Report};
 
 /// The file system the logged device is formatted with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +77,82 @@ pub enum FileSystem {
     Ext4,
     /// XFS. The device must be at least 300 MiB (a `mkfs.xfs` rule).
     Xfs,
+}
+
+/// What a failing device refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fails {
+    Writes,
+    Everything,
+}
+
+/// A device that starts failing part-way through the workload. Pass it to
+/// [`Kernel::fault`].
+///
+/// The moment is counted in pushes to [`Acks`]: the device fails as soon as
+/// the workload has pushed that many values. To fail an operation part-way,
+/// push a value before it starts as well as after it.
+///
+/// A store that meets this must stop: it may return errors, and it must
+/// not acknowledge anything it could not make durable. So the run has other
+/// rules than a plain one:
+///
+/// - the workload may return an error once the device has failed, and the
+///   run goes on to the check with what was pushed until then;
+/// - the states checked are those from the failure on: the device as it
+///   stood then, with any of the writes still in its cache, against every
+///   value pushed before and after.
+///
+/// ```
+/// use outage::kernel::{Fault, Kernel};
+///
+/// // Every write fails once the fifth value has been pushed.
+/// let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage").fault(Fault::writes(5));
+/// # let _ = kernel;
+/// // The same, and the device works again from the seventh push on.
+/// let fault = Fault::writes(5).until(7);
+/// # let _ = fault;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fault {
+    pub(crate) fails: Fails,
+    pub(crate) after: usize,
+    pub(crate) until: Option<usize>,
+}
+
+impl Fault {
+    /// Every write and every flush fails with an I/O error once the
+    /// workload has pushed `pushes` values. Reads still work. (`dm-flakey`
+    /// with `error_writes`.)
+    #[must_use]
+    pub fn writes(pushes: usize) -> Self {
+        Self {
+            fails: Fails::Writes,
+            after: pushes,
+            until: None,
+        }
+    }
+
+    /// Every request fails, reads included, once the workload has pushed
+    /// `pushes` values. (`dm-error`.)
+    #[must_use]
+    pub fn everything(pushes: usize) -> Self {
+        Self {
+            fails: Fails::Everything,
+            after: pushes,
+            until: None,
+        }
+    }
+
+    /// The device works again once the workload has pushed `pushes` values
+    /// in all. Whatever it refused in between stays lost. A count that is
+    /// not above the one the failure starts at is taken as one more than
+    /// it.
+    #[must_use]
+    pub fn until(mut self, pushes: usize) -> Self {
+        self.until = Some(pushes.max(self.after + 1));
+        self
+    }
 }
 
 /// The kernel backend, configured. Pass it to
@@ -84,6 +178,8 @@ pub struct Kernel {
     pub(crate) log_size: u64,
     pub(crate) subsets: usize,
     pub(crate) tears: usize,
+    pub(crate) block: u64,
+    pub(crate) fault: Option<Fault>,
     pub(crate) name: String,
 }
 
@@ -102,7 +198,9 @@ impl Kernel {
             size: 512 << 20,
             log_size: 2 << 30,
             subsets: 16,
-            tears: 0,
+            tears: 3,
+            block: 0,
+            fault: None,
             name: format!("outage-{}", std::process::id()),
         }
     }
@@ -137,11 +235,31 @@ impl Kernel {
         self
     }
 
-    /// Also cuts each cached write short at up to `per_write` sector
-    /// boundaries (default 0: none).
+    /// Sets how many torn states are checked for one logged write (default
+    /// 3; `0` tears nothing): the write cut at the first, the middle and
+    /// the last block boundary inside it, with everything before it on the
+    /// device and nothing after it. Cached writes and FUA writes are both
+    /// torn.
     #[must_use]
     pub fn tears(mut self, per_write: usize) -> Self {
         self.tears = per_write;
+        self
+    }
+
+    /// Sets the unit a torn write is cut at, in bytes: the part of a write
+    /// the device takes whole or not at all. The default (`0`) is the
+    /// device's sector size, 512 bytes. Set 4096 for a store that is meant
+    /// for drives with 4096-byte sectors only.
+    #[must_use]
+    pub fn block(mut self, bytes: u64) -> Self {
+        self.block = bytes;
+        self
+    }
+
+    /// Makes the device fail part-way through the workload. See [`Fault`].
+    #[must_use]
+    pub fn fault(mut self, fault: Fault) -> Self {
+        self.fault = Some(fault);
         self
     }
 
@@ -152,24 +270,57 @@ impl Kernel {
     }
 }
 
-/// Inserts acknowledgement `number`'s mark into the device's log.
-#[cfg(target_os = "linux")]
-pub(crate) fn mark(device: &str, number: usize) -> io::Result<()> {
-    device::mark(device, number)
+/// What a push to [`Acks`] does on the kernel backend: a mark in the
+/// device's log, and at the pushes a [`Fault`] names, the switch.
+#[derive(Debug)]
+pub(crate) struct Marks {
+    // Off Linux nothing makes one of these.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    name: String,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fault: Option<Fault>,
+    /// The device whose table the fault replaces, and its size in sectors.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    top: Option<(String, String)>,
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn mark(_device: &str, _number: usize) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "outage: the kernel backend runs on Linux only",
-    ))
+impl Marks {
+    /// Called with the number of the value being pushed, from 0.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pushed(&mut self, number: usize) -> io::Result<()> {
+        device::mark(&self.name, &format!("a{number}"))?;
+        self.switch(number + 1)
+    }
+
+    /// Fails or heals the device if `pushes` is the count the fault names.
+    #[cfg(target_os = "linux")]
+    fn switch(&self, pushes: usize) -> io::Result<()> {
+        let (Some(fault), Some((top, sectors))) = (&self.fault, &self.top) else {
+            return Ok(());
+        };
+        if pushes == fault.after {
+            device::fail(top, &self.name, sectors, fault.fails)?;
+        }
+        if Some(pushes) == fault.until {
+            device::heal(top, &self.name, sectors)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn pushed(&mut self, _number: usize) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "outage: the kernel backend runs on Linux only",
+        ))
+    }
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn run<A, W, C, EW, EC>(
     kernel: &Kernel,
     seed: u64,
+    recovery: Option<Budget>,
     workload: W,
     check: C,
 ) -> Result<Report, Error>
@@ -182,32 +333,84 @@ where
     use crate::run::Marker;
 
     let device = device::Device::create(kernel)?;
-    let mut acks = Acks::new(Marker::Device(kernel.name.clone()));
+    let marks = Marks {
+        name: kernel.name.clone(),
+        fault: kernel.fault,
+        top: device.top(),
+    };
+    // A device that fails before the first push fails now.
+    marks.switch(0)?;
+    let mut acks = Acks::new(Marker::Device(marks));
     let done = workload(&kernel.mount, &mut acks);
+    let pushed = acks.len();
     let log_path = device.finish()?;
-    done.map_err(|e| Error::Workload(e.to_string()))?;
+    let failed = kernel.fault.is_some_and(|fault| pushed >= fault.after);
+    match done {
+        Ok(()) => {}
+        // The store stopped when its device failed, as it should.
+        Err(_) if failed => {}
+        Err(e) => return Err(Error::Workload(e.to_string())),
+    }
     let acks = acks.finish()?;
     if acks.is_empty() {
         return Err(Error::NoAcknowledgement);
     }
+    if let (Some(fault), false) = (kernel.fault, failed) {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "outage: the device was set to fail after {} pushes and the workload pushed {pushed}",
+                fault.after
+            ),
+        )));
+    }
     let log = Log::open(&log_path)?;
-    Replayer::new(&kernel.work, kernel.size)
+    let replayer = Replayer::new(&kernel.work, kernel.size)
         .subsets(kernel.subsets)
         .tears(kernel.tears)
-        .seed(seed)
-        .run(&log, &acks, |image, acked| {
-            device::mount_image(image, &kernel.mount, kernel.fs)
-                .map_err(|e| format!("the file system does not mount: {e}"))?;
-            let checked = crate::run::guarded(&kernel.mount, acked, &check);
-            let unmounted = device::unmount(&kernel.mount);
-            checked.and(unmounted.map_err(|e| format!("could not unmount the state: {e}")))
+        .block(kernel.block)
+        .seed(seed);
+    let mut check_image = |image: &Path, acked: &[A]| {
+        device::mount_image(image, &kernel.mount, kernel.fs)
+            .map_err(|e| format!("the file system does not mount: {e}"))?;
+        let checked = crate::run::guarded(&kernel.mount, acked, &check);
+        let unmounted = device::unmount(&kernel.mount);
+        checked.and(unmounted.map_err(|e| format!("could not unmount the state: {e}")))
+    };
+    let mut recover = |image: &Path, acked: &[A]| {
+        device::logged_check(kernel, image, || {
+            crate::run::guarded(&kernel.mount, acked, &check)
         })
+    };
+    replay::Explore {
+        replayer: &replayer,
+        log: &log,
+        acks: &acks,
+        from: kernel.fault.map(|_| replay::FAULT),
+        note: kernel.fault.map(|fault| {
+            format!(
+                "the device failed {} once {} values had been pushed{}",
+                match fault.fails {
+                    Fails::Writes => "every write and flush",
+                    Fails::Everything => "every request",
+                },
+                fault.after,
+                match fault.until {
+                    Some(until) => format!(", and worked again from push {until} on"),
+                    None => String::new(),
+                }
+            )
+        }),
+        second: recovery,
+    }
+    .run(&mut check_image, &mut recover)
 }
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn run<A, W, C, EW, EC>(
     _kernel: &Kernel,
     _seed: u64,
+    _recovery: Option<Budget>,
     _workload: W,
     _check: C,
 ) -> Result<Report, Error>
@@ -234,11 +437,18 @@ mod tests {
             .size(1)
             .log_size(2)
             .subsets(3)
-            .tears(4);
+            .tears(4)
+            .block(4096)
+            .fault(Fault::everything(9).until(2));
         assert_eq!(
-            (k.fs, k.size, k.log_size, k.subsets, k.tears),
-            (FileSystem::Xfs, 1, 2, 3, 4)
+            (k.fs, k.size, k.log_size, k.subsets, k.tears, k.block),
+            (FileSystem::Xfs, 1, 2, 3, 4, 4096)
         );
+        // A device cannot work again before it has failed.
+        assert_eq!(k.fault.map(|f| (f.after, f.until)), Some((9, Some(10))));
+        assert_eq!(Fault::writes(5).until(7).until, Some(7));
+        let plain = Kernel::new("w", "m");
+        assert_eq!((plain.tears, plain.block, plain.fault), (3, 0, None));
         assert_eq!(k.mount_point(), Path::new("m"));
         assert!(k.name.starts_with("outage-"));
     }
@@ -256,6 +466,11 @@ mod tests {
         );
         assert!(matches!(result, Err(Error::Unsupported(_))));
         assert!(!ran.get());
-        assert!(mark("x", 0).is_err());
+        let mut marks = Marks {
+            name: "x".to_owned(),
+            fault: None,
+            top: None,
+        };
+        assert!(marks.pushed(0).is_err());
     }
 }

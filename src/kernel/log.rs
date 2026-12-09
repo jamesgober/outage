@@ -79,6 +79,14 @@ impl Entry {
         self.len > 0 && self.flags & (FLUSH | FUA | DISCARD | MARK) == 0
     }
 
+    /// A write of data, cached or FUA: not a discard, a mark or a bare
+    /// flush. A power cut while the device is writing it can leave only
+    /// its first part there.
+    #[must_use]
+    pub fn is_write(&self) -> bool {
+        self.len > 0 && self.flags & (DISCARD | MARK) == 0
+    }
+
     pub(crate) fn describe(&self) -> String {
         let mut kinds = Vec::new();
         if self.is_flush() {

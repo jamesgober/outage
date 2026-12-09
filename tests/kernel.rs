@@ -1,8 +1,11 @@
-//! The kernel backend on a real device: a careful log passes and a log that
-//! never syncs fails, on a real ext4 or XFS file system over dm-log-writes.
+//! The kernel backend on a real device, on a real ext4 or XFS file system
+//! over dm-log-writes: the careful toy stores pass, and each planted bug is
+//! caught by the part of the backend that is there for it (a lost write, a
+//! torn write, a device that fails, a second crash during recovery).
 //!
-//! Needs Linux, root (or passwordless `sudo`), the `dm-log-writes` module,
-//! and a mount point it may use. Run by the CI job "Kernel backend":
+//! Needs Linux, root (or passwordless `sudo`), the `dm-log-writes` and
+//! `dm-flakey` modules, and a mount point it may use. Run by the CI job
+//! "Kernel backend":
 //!
 //! ```text
 //! OUTAGE_KERNEL_WORK=/tmp/outage OUTAGE_KERNEL_MNT=/mnt/outage \
@@ -20,10 +23,10 @@ mod toys;
 use std::path::{Path, PathBuf};
 
 use outage::{
-    Acks, Error, Outage,
-    kernel::{FileSystem, Kernel},
+    Acks, Budget, Error, Failure, Outage,
+    kernel::{Fault, FileSystem, Kernel},
 };
-use toys::{Log, LogFlavor};
+use toys::{FoldFlavor, Log, LogFlavor, PageFlavor};
 
 fn kernel(name: &str) -> Kernel {
     let var =
@@ -116,4 +119,235 @@ fn test_kernel_missing_directory_sync_is_reported_either_way() {
         }
         Err(other) => panic!("the run did not reach a verdict: {other}"),
     }
+}
+
+fn failed(what: &str, result: Result<outage::Report, Error>) -> Box<Failure> {
+    match result {
+        Err(Error::Failed(failure)) => {
+            eprintln!("{what}:\n{failure}");
+            failure
+        }
+        other => panic!("{what}: expected a failing crash state, got {other:?}"),
+    }
+}
+
+// ----- torn writes --------------------------------------------------------------------
+
+fn page_workload(flavor: PageFlavor) -> impl FnOnce(&Path, &mut Acks<u64>) -> std::io::Result<()> {
+    move |dir, acks| {
+        toys::page_create(dir)?;
+        acks.push(0);
+        for version in 1..=4u64 {
+            toys::page_put(dir, version, flavor)?;
+            acks.push(version);
+        }
+        Ok(())
+    }
+}
+
+fn page_check(flavor: PageFlavor) -> impl Fn(&Path, &[u64]) -> Result<(), String> {
+    move |dir, acked| {
+        let last = acked.last().copied().unwrap_or(0);
+        let (version, whole) =
+            toys::page_get(dir, flavor).map_err(|e| format!("the page does not open: {e}"))?;
+        if !whole {
+            return Err(format!(
+                "the page claims version {version} and holds parts of two versions"
+            ));
+        }
+        if version != last && version != last + 1 {
+            return Err(format!(
+                "the page holds version {version}; {last} was acknowledged"
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "needs root and dm-log-writes"]
+fn test_kernel_page_kept_in_two_slots_passes_with_torn_writes() {
+    let report = Outage::new()
+        .kernel(kernel("page-careful"))
+        .run(
+            page_workload(PageFlavor::Careful),
+            page_check(PageFlavor::Careful),
+        )
+        .unwrap();
+    eprintln!("page in two slots: {report}");
+    assert_eq!(report.acknowledgements, 5);
+}
+
+/// The page is 1024 bytes. The file system writes it inside one 4096-byte
+/// block, and the device takes that write 512 bytes at a time.
+#[test]
+#[ignore = "needs root and dm-log-writes"]
+fn test_kernel_page_overwritten_in_place_is_caught_by_a_torn_write() {
+    let failure = failed(
+        "page overwritten in place",
+        Outage::new().kernel(kernel("page-in-place")).run(
+            page_workload(PageFlavor::InPlace),
+            page_check(PageFlavor::InPlace),
+        ),
+    );
+    assert!(
+        failure.message().contains("parts of two versions"),
+        "{failure}"
+    );
+    assert!(
+        failure.lost().iter().any(|l| l.contains("was torn")),
+        "{failure}"
+    );
+    assert!(failure.kept_at().is_some_and(Path::exists));
+}
+
+/// On a device that takes 4096 bytes whole there is nothing to tear in a
+/// page that lies inside one block, and the same store passes: the finding
+/// above is about the tear and nothing else.
+#[test]
+#[ignore = "needs root and dm-log-writes"]
+fn test_kernel_page_overwritten_in_place_passes_when_the_device_block_is_4096() {
+    let report = Outage::new()
+        .kernel(kernel("page-in-place-4096").block(4096))
+        .run(
+            page_workload(PageFlavor::InPlace),
+            page_check(PageFlavor::InPlace),
+        )
+        .unwrap();
+    eprintln!("page overwritten in place, 4096-byte device blocks: {report}");
+    // And with tears off.
+    let report = Outage::new()
+        .kernel(kernel("page-in-place-whole").tears(0))
+        .run(
+            page_workload(PageFlavor::InPlace),
+            page_check(PageFlavor::InPlace),
+        )
+        .unwrap();
+    eprintln!("page overwritten in place, no tears: {report}");
+}
+
+// ----- a device that fails -------------------------------------------------------------
+
+#[test]
+#[ignore = "needs root, dm-log-writes and dm-flakey"]
+fn test_kernel_careful_log_stops_when_the_device_fails() {
+    for fault in [Fault::writes(4), Fault::everything(4)] {
+        let report = Outage::new()
+            .kernel(kernel("fault-careful").fault(fault))
+            .run(workload(LogFlavor::Careful), check)
+            .unwrap();
+        eprintln!("careful log, {fault:?}: {report}");
+        // Four values were acknowledged before the device failed, and the
+        // log acknowledged nothing after.
+        assert_eq!(report.acknowledgements, 4, "{fault:?}: {report}");
+        assert!(report.states_checked >= 1, "{report}");
+    }
+}
+
+#[test]
+#[ignore = "needs root, dm-log-writes and dm-flakey"]
+fn test_kernel_ignored_sync_error_is_caught_when_the_device_fails() {
+    let failure = failed(
+        "a log that ignores a failed sync",
+        Outage::new()
+            .kernel(kernel("fault-ignored").fault(Fault::writes(4)))
+            .run(workload(LogFlavor::IgnoresSyncError), check),
+    );
+    assert!(
+        failure
+            .message()
+            .contains("value 5 was acknowledged and is gone"),
+        "{failure}"
+    );
+    assert!(
+        failure.to_string().contains("the device failed"),
+        "{failure}"
+    );
+}
+
+#[test]
+#[ignore = "needs root and dm-log-writes"]
+fn test_kernel_a_fault_the_workload_never_reaches_is_an_error() {
+    let result = Outage::new()
+        .kernel(kernel("fault-late").fault(Fault::writes(100)))
+        .run(workload(LogFlavor::Careful), check);
+    match result {
+        Err(Error::Io(e)) => assert!(e.to_string().contains("pushed 8"), "{e}"),
+        other => panic!("expected an error about the fault, got {other:?}"),
+    }
+}
+
+// ----- a second crash, during recovery -----------------------------------------------------
+
+fn fold_workload() -> impl FnOnce(&Path, &mut Acks<u64>) -> std::io::Result<()> {
+    |dir, acks| {
+        let mut journal = toys::fold_create(dir)?;
+        for index in 0..4u64 {
+            toys::fold_append(&mut journal, index, index + 100)?;
+            acks.push(index + 100);
+        }
+        Ok(())
+    }
+}
+
+fn fold_check(flavor: FoldFlavor) -> impl Fn(&Path, &[u64]) -> Result<(), String> {
+    move |dir, acked| {
+        let found =
+            toys::fold_open(dir, flavor).map_err(|e| format!("the store does not open: {e}"))?;
+        match acked
+            .iter()
+            .zip(found.iter().chain(std::iter::repeat(&0)))
+            .find(|(a, f)| a != f)
+        {
+            None => Ok(()),
+            Some((want, _)) => Err(format!(
+                "value {want} was acknowledged and is gone: found {found:?}"
+            )),
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs root and dm-log-writes"]
+fn test_kernel_careful_recovery_passes_every_second_crash() {
+    let report = Outage::new()
+        .kernel(kernel("fold-careful"))
+        .recovery(Budget::new(16, 4_000))
+        .run(fold_workload(), fold_check(FoldFlavor::Careful))
+        .unwrap();
+    eprintln!("careful recovery: {report}");
+    assert!(report.recovery_states_checked > 0, "{report}");
+    assert!(report.recovery_crash_points > 0, "{report}");
+}
+
+/// Recovery empties its journal before the rebuilt data file is synced.
+/// Nothing is wrong while it runs to its end, so every state of the
+/// workload passes; a power cut during recovery leaves the empty journal
+/// and not the data.
+#[test]
+#[ignore = "needs root and dm-log-writes"]
+fn test_kernel_recovery_that_empties_its_journal_first_is_caught_by_a_second_crash() {
+    let once = Outage::new()
+        .kernel(kernel("fold-once"))
+        .without_recovery_crashes()
+        .run(fold_workload(), fold_check(FoldFlavor::TruncatesBeforeSync))
+        .unwrap();
+    eprintln!("recovery never cut: {once}");
+    assert_eq!(once.recovery_states_checked, 0);
+    let failure = failed(
+        "recovery that empties its journal first",
+        Outage::new()
+            .kernel(kernel("fold-twice"))
+            .recovery(Budget::new(16, 4_000))
+            .run(fold_workload(), fold_check(FoldFlavor::TruncatesBeforeSync)),
+    );
+    assert!(
+        failure.message().contains("was acknowledged and is gone"),
+        "{failure}"
+    );
+    let second = failure
+        .during_recovery()
+        .expect("the failure needs the second crash");
+    assert!(second.operations() > 0, "{failure}");
+    assert!(failure.kept_at().is_some_and(Path::exists));
 }
