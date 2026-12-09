@@ -11,8 +11,8 @@ mod toys;
 
 use std::path::Path;
 
-use outage::{Acks, Error, Report};
-use toys::{CellFlavor, FoldFlavor, Log, LogFlavor, PageFlavor};
+use outage::{Acks, Error, Model, Outage, Report, failpoint};
+use toys::{CellFlavor, FoldFlavor, Log, LogFlavor, PageFlavor, ShelfFlavor, Spool, SpoolFlavor};
 
 fn show(title: &str, result: Result<Report, Error>) {
     println!("== {title}");
@@ -27,7 +27,10 @@ fn log_run(flavor: LogFlavor) -> Result<Report, Error> {
         move |dir: &Path, acks: &mut Acks<u64>| {
             let mut log = Log::create(dir, flavor)?;
             for value in 1..=6u64 {
-                log.append(value)?;
+                if log.append(value).is_err() {
+                    // The store refused: nothing more is acknowledged.
+                    break;
+                }
                 acks.push(value);
             }
             std::io::Result::Ok(())
@@ -125,6 +128,78 @@ fn fold_run(flavor: FoldFlavor) -> Result<Report, Error> {
     )
 }
 
+/// The log again, with the third append's sync failing once.
+fn retry_run(flavor: LogFlavor) -> Result<Report, Error> {
+    let mut scope = failpoint::scope();
+    let _ = scope.arm(
+        "outage.fs.sync",
+        failpoint::When::Nth(4),
+        failpoint::Action::Error(std::io::ErrorKind::Other),
+    );
+    log_run(flavor)
+}
+
+/// Two name changes in one directory, under the rule that keeps any of them.
+fn shelf_run(flavor: ShelfFlavor) -> Result<Report, Error> {
+    Outage::new().model(Model::unordered()).run(
+        |dir: &Path, acks: &mut Acks<u64>| {
+            for generation in 0..4u64 {
+                toys::shelf_put(dir, generation, 100 + generation, flavor)?;
+                acks.push(100 + generation);
+            }
+            std::io::Result::Ok(())
+        },
+        |dir: &Path, acked: &[u64]| {
+            let last = acked.last().copied().unwrap_or(0);
+            match toys::shelf_get(dir).map_err(|e| format!("the shelf does not open: {e}"))? {
+                Some(value) if value == last || value == last + 1 => Ok(()),
+                Some(value) => Err(format!("the shelf holds {value}; {last} was acknowledged")),
+                None => Err(format!(
+                    "value {last} was acknowledged and no generation is left"
+                )),
+            }
+        },
+    )
+}
+
+/// A log that is emptied and written again, where lost bytes can read as
+/// what the file held before. Each acknowledgement lists what the spool may
+/// hold from then on.
+fn spool_run(flavor: SpoolFlavor) -> Result<Report, Error> {
+    Outage::new().model(Model::strict().stale(true)).run(
+        |dir: &Path, acks: &mut Acks<Vec<Vec<u64>>>| {
+            let mut spool = Spool::create(dir, flavor)?;
+            let mut held: Vec<u64> = Vec::new();
+            for round in 0..2u64 {
+                for value in 1..=3u64 {
+                    let mut next = held.clone();
+                    next.push(10 * round + value);
+                    acks.push(vec![held.clone(), next.clone()]);
+                    spool.append(10 * round + value)?;
+                    held = next;
+                    acks.push(vec![held.clone()]);
+                }
+                if round == 0 {
+                    acks.push(vec![held.clone(), Vec::new()]);
+                    spool.reset()?;
+                    held.clear();
+                    acks.push(vec![held.clone()]);
+                }
+            }
+            std::io::Result::Ok(())
+        },
+        |dir: &Path, acked: &[Vec<Vec<u64>>]| {
+            let found = Spool::recover(dir).map_err(|e| format!("the spool does not open: {e}"))?;
+            match acked.last() {
+                Some(allowed) if !allowed.contains(&found) => Err(format!(
+                    "the spool holds {found:?}; it may hold {allowed:?}"
+                )),
+                _ => Ok(()),
+            }
+        },
+    )
+}
+
 fn main() {
     show("a log that syncs every append", log_run(LogFlavor::Careful));
     show(
@@ -155,5 +230,29 @@ fn main() {
     show(
         "a journal emptied at open before the rebuilt data is synced",
         fold_run(FoldFlavor::TruncatesBeforeSync),
+    );
+    show(
+        "a log that stops when a sync fails",
+        retry_run(LogFlavor::Careful),
+    );
+    show(
+        "a log that syncs again when a sync fails",
+        retry_run(LogFlavor::RetriesSync),
+    );
+    show(
+        "a new generation whose name is synced before the old one is removed",
+        shelf_run(ShelfFlavor::Careful),
+    );
+    show(
+        "a new generation and the removal of the old one under one directory sync",
+        shelf_run(ShelfFlavor::OneDirSync),
+    );
+    show(
+        "a log emptied by putting a new file in its place",
+        spool_run(SpoolFlavor::Careful),
+    );
+    show(
+        "a log emptied by cutting it and writing it again",
+        spool_run(SpoolFlavor::CutsAndRewrites),
     );
 }

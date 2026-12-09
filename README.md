@@ -281,9 +281,12 @@ Every recorded operation takes effect at once for the running code and stays pen
 |---|---|
 | **Blocks** | A file is a sequence of blocks (512 bytes by default). Each block independently keeps the first few of the pending operations that touch it: none, all, or any prefix. A block never has a later write without the earlier writes to that same block. |
 | **Length** | A file's length is what it was after some prefix of its pending operations, chosen apart from its blocks. Bytes inside the length that no surviving write covers read as zero. |
+| **Stale bytes** (`Model::stale(true)`) | Where a file grew and the bytes written there were lost, the place can also read as what was on the device before: the file's own bytes from before it was cut shorter, or noise. Old records that come back whole are what a store that reuses a file has to survive. |
 | **File sync** | `sync_all` and `sync_data` make that file's bytes and length durable, and nothing else. The two are not told apart. |
+| **A sync that fails** | A failpoint can fail a sync. The blocks it was to write are then dropped: on the disk or not, and no later sync settles them unless they are written again. Linux does this. A store that syncs again and carries on is caught. `Model::failed_sync_drops(false)` keeps them pending instead. |
 | **Names, strict** (default) | A create, rename or removal is durable only when its directory is synced (a rename between directories: the destination). Each directory keeps a prefix, in order, of its pending name changes. A rename is one change. A file whose name did not survive is gone, whatever was synced through its handle. |
 | **Names, ordered** | All pending name changes form one sequence; any sync makes the earlier ones durable; a crash keeps a prefix of the rest. |
+| **Names, unordered** | As strict, and a directory keeps any of its pending name changes, a later one without an earlier one included. For file systems that order nothing. |
 | **Recovery** | The operations the check does on a crash state follow the same rules, with that state as the durable disk. A second crash can come after any of its writes, length changes or name changes. One level: the recovery after the second crash is not cut again. |
 
 The strict rule is what POSIX promises and no more. Many file systems do more, so a failure found under it may not reproduce on your machine. It is still code relying on something no standard promises, and the standard advice (sync the directory) fixes it.
@@ -298,8 +301,7 @@ Whatever the kernel and the file system did. The states are the device after eve
 - Anything about I/O that bypasses `outage::fs` in the in-process backend: memory maps, io_uring, IOCP, direct I/O through raw handles, writes by another process. Use the kernel backend for those.
 - `Path::exists`, `Path::is_dir` and `Path::metadata` call `std::fs` directly and never see a simulated disk. Use `fs::exists` and `fs::metadata`.
 - What APFS or NTFS do. There is no kernel backend for macOS or Windows.
-- A directory that keeps a later name change without an earlier one of its own (a file system without ordered metadata).
-- Bit rot, misdirected writes, tears inside a block (set the block size to 1 for those), stale bytes in a grown file, hard links, permissions and file locks.
+- Bit rot, misdirected writes, tears inside a block (set the block size to 1 for those), another file's bytes in a grown file, hard links, permissions and file locks.
 - More than one crash during recovery. The in-process backend cuts recovery once; the kernel backend runs the check once per state and does not cut it at all.
 - Thread interleavings. Operations are recorded in the order the disk saw them; a multi-threaded workload may record a different order on another run. The states of one recorded order are repeatable from the seed.
 - A minimal workload. The report gives the earliest failing crash point and the fewest losses at it; outage cannot remove operations from the middle of what the store did.

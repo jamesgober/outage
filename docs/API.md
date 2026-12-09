@@ -230,10 +230,24 @@ A crash point with no more than `per_point` states has all of them checked. The 
 |---|---|
 | `Model::strict()` | 512-byte blocks, `Names::Strict`. The default |
 | `Model::ordered()` | 512-byte blocks, `Names::Ordered` |
+| `Model::unordered()` | 512-byte blocks, `Names::Unordered` |
 | `block(bytes)` | The unit that reaches the disk whole or not at all; `0` is taken as `1` |
-| `block_size()`, `names()` | The settings |
-| `Names::Strict` | A name change is durable when its directory is synced |
+| `stale(on)` | Whether lost bytes in a file that grew can read as what was there before, as well as zeroes. Off by default |
+| `failed_sync_drops(on)` | Whether a failed sync drops the blocks it was to write, so that a later sync does not settle them. On by default |
+| `block_size()`, `names()`, `stale_bytes()`, `drops_on_failed_sync()` | The settings |
+| `Names::Strict` | A name change is durable when its directory is synced; a crash keeps a prefix of a directory's pending changes |
 | `Names::Ordered` | Name changes are durable in order at any sync |
+| `Names::Unordered` | As strict, and a crash keeps any of a directory's pending changes, in no order |
+
+```rust
+use outage::{Model, Outage};
+
+// A store that empties a file and writes it again, on a file system that
+// may show the old blocks.
+let result = Outage::new()
+    .model(Model::strict().stale(true))
+    .run(workload, check);
+```
 
 The rules themselves are in [CRASH-MODEL.md](./CRASH-MODEL.md).
 
@@ -429,7 +443,7 @@ Triggers count hits. There is no probability, so a run repeats exactly.
 
 ### Points the simulated disk reaches
 
-Before applying or recording the operation: `outage.fs.create` (a new file or directory), `outage.fs.write`, `outage.fs.set_len`, `outage.fs.sync` (a file), `outage.fs.sync_dir`, `outage.fs.rename`, `outage.fs.remove`. An operation that fails this way did not happen and is not recorded.
+Before applying or recording the operation: `outage.fs.create` (a new file or directory), `outage.fs.write`, `outage.fs.set_len`, `outage.fs.sync` (a file), `outage.fs.sync_dir`, `outage.fs.rename`, `outage.fs.remove`. An operation that fails this way did not happen and is not recorded, with one exception: a failed file sync is recorded as such, because what it leaves behind is a rule of the model (`Model::failed_sync_drops`).
 
 ---
 

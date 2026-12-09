@@ -25,9 +25,12 @@ A pass from outage means: no explored state of the model breaks the rule "what w
   - [Crash points](#crash-points)
   - [Blocks](#blocks)
   - [Length](#length)
+  - [Stale bytes](#stale-bytes)
   - [File sync](#file-sync)
+  - [A sync that fails](#a-sync-that-fails)
   - [Names, strict rule](#names-strict-rule)
   - [Names, ordered rule](#names-ordered-rule)
+  - [Names, unordered rule](#names-unordered-rule)
   - [Which states are explored](#which-states-are-explored)
   - [A second crash, during recovery](#a-second-crash-during-recovery)
   - [What a failure report is](#what-a-failure-report-is)
@@ -89,7 +92,22 @@ A block is the unit that is written whole or not at all. Real devices have 512-b
 
 A file's length is what it was after some prefix of its pending operations, chosen independently of its blocks. So a file can have its new length and none of the new bytes (they read as zero), or all of the new bytes and its old length (they are cut off).
 
-Bytes inside the chosen length that no surviving write covers read as zero. Stale or garbage bytes are not modelled (see below).
+Bytes inside the chosen length that no surviving write covers read as zero, unless the model is told otherwise:
+
+### Stale bytes
+
+`Model::stale(true)`. Off by default.
+
+A file system that records a file's new length before the data is on the device can come back from a power cut with the length and whatever the device held at that place before. With this option on, each file with pending writes has one more choice at a crash: where a write was lost and the file's own bytes do not reach, the block reads as zeroes, or it reads as what was there before. Both are checked.
+
+"What was there before" is, in this order:
+
+- the bytes the file itself held at that offset before it was cut shorter, whether the cut is still pending or was synced long ago;
+- past anything the file ever held, bytes that belong to nobody: fixed noise, never zero, the same for the same file and offset every time.
+
+The first is the case that matters. A store that empties a file and writes it again can find its old records back in place, whole, with good checksums. Nothing but a mark of which round a record belongs to tells them from new ones.
+
+Three things are left as they are. A lost overwrite of bytes the file still has leaves the old bytes, as always. A length set with no write is a hole and reads as zeroes. And a file never shows the bytes of another file: the noise stands for those.
 
 ### File sync
 
@@ -97,7 +115,21 @@ Bytes inside the chosen length that no surviving write covers read as zero. Stal
 
 The two calls are not distinguished. They differ in real systems by timestamps and permissions, which the simulated disk does not have.
 
-A sync that fails through a failpoint records nothing: the file's operations stay pending. (Some kernels drop the dirty pages after a failed fsync; here the writes may still survive or be lost, which covers both outcomes.)
+### A sync that fails
+
+A file sync fails here when a test arms the failpoint `outage.fs.sync`. What happens to the writes it was meant to make durable is a rule of the model, `Model::failed_sync_drops`, on by default.
+
+**On (the default).** The blocks the file had pending are from then on blocks nobody is going to write. Each of them reached the disk or did not, as at any crash. A later sync that succeeds does not settle them: it has nothing to write. So a store that syncs again after a failure, gets `Ok`, and acknowledges, has acknowledged bytes that may not be there, and outage finds that state.
+
+A dropped block is settled the ordinary way if the program writes to it again and syncs: the block then goes to the disk whole, with what was dropped in it. The file's length is settled by the next sync that has something to write.
+
+This is what Linux does with a failed writeback: the pages are marked clean. The kernel backend showed it on a real device in CI, on XFS, kernel 7.0: with the device failing, `fsync` returned an error; with the device back, the same `fsync` returned `Ok` and the block still held the old value.
+
+**Off.** The writes stay pending and the next successful sync makes them durable, as on a system that keeps the pages dirty.
+
+Once a failed sync has dropped blocks, each dropped block is a single choice (on the disk as it stood at the failure, or not); the states in which it had only some of the earlier writes are checked at the crash points before the failure and not after it.
+
+A failed directory sync changes nothing: its name changes stay pending.
 
 ### Names, strict rule
 
@@ -125,12 +157,22 @@ This is how a file system behaves that journals its metadata in order and commit
 
 outage does not claim that NTFS, APFS or any other file system follows exactly this rule.
 
+### Names, unordered rule
+
+`Names::Unordered`, `Model::unordered()`.
+
+A name change is durable when its directory is synced, as under the strict rule. What differs is the crash: a directory keeps any of its pending name changes, not a prefix. A later change can be there without an earlier one.
+
+This is a file system that writes its directories in no order, as one without a journal may; ext2 and FAT promise none. A store that creates a new file, removes the old one and then syncs the directory once passes under the other two rules and loses both files under this one. The fix is the same as ever: sync the directory after the change that must not be lost, before the change that depends on it.
+
+Each pending name change is a choice of its own here, so the states at a crash point double with every one. The budget bounds them as it bounds blocks.
+
 ### Which states are explored
 
-At a crash point the choices are independent: one per touched block (how many of its pending operations it keeps), one per file whose length is pending, one per directory with pending name changes (strict) or one for all name changes (ordered). The number of states is the product of the choices.
+At a crash point the choices are independent: one per touched block (how many of its pending operations it keeps), one per file whose length is pending, one per directory with pending name changes (strict), one for all name changes (ordered) or one per name change (unordered), and with stale bytes on, one per file with pending writes. The number of states is the product of the choices.
 
 - If the product fits `Budget::per_point` (64 by default), every state at that crash point is checked.
-- Otherwise a fixed list is checked first: nothing kept; everything kept; data without names; names without data; names and lengths without bytes; then, for each pending operation from the newest back, that operation alone lost, that operation alone kept, and for a write over several blocks its first, middle and last block boundary as a tear, head kept and tail kept. Seeded random states fill the rest of the budget.
+- Otherwise a fixed list is checked first: nothing kept; everything kept; data without names; names without data; names and lengths without bytes (and the same with stale bytes, when they are on); then, for each pending operation from the newest back, that operation alone lost, that operation alone kept, and for a write over several blocks its first, middle and last block boundary as a tear, head kept and tail kept. Seeded random states fill the rest of the budget.
 - `Budget::total` (20,000 by default) bounds the checks of a whole run.
 - Two states with the same files, bytes and names, checked against the same acknowledgements, are checked once.
 
@@ -170,9 +212,8 @@ That is the shortest prefix of the recorded operations and a set of losses at it
 - I/O that does not go through `outage::fs`: memory-mapped files, io_uring, IOCP, direct I/O through raw descriptors or handles, and writes by another process.
 - `Path::exists`, `Path::is_dir`, `Path::metadata` and the like, which call `std::fs` directly.
 - Async file APIs.
-- A directory that keeps a later name change without an earlier one of its own, as a file system without ordered metadata could.
 - A tear inside a block.
-- Stale or garbage bytes in a grown file, as a file system that exposes unwritten blocks could show.
+- The bytes of another file showing in a grown one. With stale bytes on, what shows is the file's own old bytes or noise.
 - Hard links, symbolic links, permissions, timestamps, file locks.
 - Windows sharing rules.
 - A crash during the recovery that follows a second crash. One level of crash during recovery is explored, not two.
