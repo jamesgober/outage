@@ -37,6 +37,7 @@ include = [
     "/src/**/*",
     "/tests/**/*",
     "/examples/**/*",
+    "/benches/**/*",
     "/docs/**/*",
     "/Cargo.toml",
     "/README.md",
@@ -73,6 +74,14 @@ default = []
 # DEV DEPENDENCIES
 # #################################
 [dev-dependencies]
+
+
+# BENCHMARKS
+# #################################
+# A plain program, no harness: `cargo bench --bench states`.
+[[bench]]
+name    = "states"
+harness = false
 
 
 # RELEASE PROFILE
