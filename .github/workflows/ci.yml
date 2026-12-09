@@ -75,6 +75,25 @@ jobs:
           --skip real_paths
           --skip real_directory
 
+  # The dm-log-writes log reader and the replay over it, on arbitrary bytes.
+  # A short run on every push: the long ones are run by hand.
+  fuzz:
+    name: Fuzz (log reader, 2 minutes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz
+        run: |
+          mkdir -p fuzz/corpus/log
+          cargo fuzz run log fuzz/corpus/log fuzz/seeds/log -- -max_len=32768 -max_total_time=120
+
   # A target no runner tests natively: static Linux.
   musl:
     name: Check (x86_64-unknown-linux-musl)

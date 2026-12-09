@@ -39,6 +39,9 @@ no longer cost their whole size at every crash state.
   it.
 - `benches/states.rs`: crash states checked per second against the size of
   the store. `cargo bench --bench states` runs it.
+- A fuzz target for the `dm-log-writes` log reader and the replay over it
+  (`fuzz/`, `cargo +nightly fuzz run log fuzz/seeds/log`). CI runs it for
+  two minutes on every push.
 
 ### Changed
 
@@ -69,6 +72,12 @@ no longer cost their whole size at every crash state.
   On my machine a store of 64 MiB went from 6 states a second to 497 with a
   check that reads the whole file, and to 5,433 with a check that reads the
   tail of it. `benches/states.rs` prints the table.
+
+### Fixed
+
+- A replay refuses a log entry that reaches past the end of the device it
+  was given, with `InvalidData`. A damaged log could name a discard of any
+  length, and the replay wrote that many zeroes to the image.
 
 ## [0.4.0] - 2026-12-09
 

@@ -271,6 +271,24 @@ struct Images<'a> {
     state_path: PathBuf,
     whole: usize,
     made_base: bool,
+    /// The size of the device: no entry may reach past it.
+    size: u64,
+}
+
+/// A log entry that does not fit the device it is replayed onto. Applying
+/// it would grow the image, by as much as a damaged log says.
+fn fits(entry: &Entry, n: usize, size: u64) -> io::Result<()> {
+    match entry.offset().checked_add(entry.len()) {
+        Some(end) if end <= size => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "outage: dm-log-writes log: entry {n} ({}) reaches past the end of the \
+                 {size}-byte device",
+                entry.describe()
+            ),
+        )),
+    }
 }
 
 impl<'a> Images<'a> {
@@ -290,12 +308,14 @@ impl<'a> Images<'a> {
             state_path,
             whole: 0,
             made_base: true,
+            size,
         })
     }
 
     /// Starts from the image at `base_path`, which the walk changes.
     fn onto(log: &'a Log, base_path: PathBuf, state_path: PathBuf) -> io::Result<Self> {
         let base = OpenOptions::new().read(true).write(true).open(&base_path)?;
+        let size = base.metadata()?.len();
         Ok(Self {
             log,
             base,
@@ -303,6 +323,7 @@ impl<'a> Images<'a> {
             state_path,
             whole: 0,
             made_base: false,
+            size,
         })
     }
 
@@ -314,6 +335,7 @@ impl<'a> Images<'a> {
             let Some(entry) = entries.get(self.whole) else {
                 break;
             };
+            fits(entry, self.whole, self.size)?;
             self.log.apply(&self.base, entry)?;
             self.whole += 1;
         }
@@ -329,6 +351,7 @@ impl<'a> Images<'a> {
         let image = OpenOptions::new().write(true).open(&self.state_path)?;
         for (n, bytes) in parts {
             if let Some(entry) = entries.get(n) {
+                fits(entry, n, self.size)?;
                 self.log
                     .apply_part(&image, entry, bytes.unwrap_or(entry.len()))?;
             }
@@ -947,6 +970,38 @@ mod tests {
         let disorder = Replayer::new(&dir, 512).run(&log, &[(), ()], |_, _| Ok(()));
         assert!(matches!(disorder, Err(Error::Io(_))));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_replay_refuses_an_entry_that_reaches_past_the_device() {
+        for discard in [false, true] {
+            let dir = temp(if discard {
+                "past-discard"
+            } else {
+                "past-write"
+            });
+            let mut b = Builder::new(512);
+            let _ = b.mark("a0");
+            let _ = if discard {
+                // A damaged header can claim any length: no data follows a
+                // discard, so only the device's size can refuse it.
+                b.discard(2, u64::MAX / 1024)
+            } else {
+                b.write(3, 2, 7, true)
+            };
+            let log = log_of(&dir, &b);
+            let result = Replayer::new(&dir, 4 * 512).run(&log, &[()], |_, _| Ok(()));
+            match result {
+                Err(Error::Io(e)) => {
+                    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+                    assert!(e.to_string().contains("reaches past the end"), "{e}");
+                }
+                other => panic!("expected a refused entry, got {other:?}"),
+            }
+            let grown = std::fs::metadata(dir.join("outage-base.img")).map_or(0, |m| m.len());
+            assert!(grown <= 4 * 512, "the image grew to {grown} bytes");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
