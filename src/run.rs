@@ -1366,7 +1366,11 @@ impl fmt::Display for Failure {
             )?;
             writeln!(
                 f,
-                "                   (the state as first found, before it was reduced)"
+                "                   (the state as first found, before it was reduced;"
+            )?;
+            writeln!(
+                f,
+                "                   add this run's model and budgets if it set any)"
             )?;
         }
         if let Some(p) = &self.kept_at {
@@ -2615,8 +2619,14 @@ where
     }
 }
 
-/// Restores what the crash took, piece by piece, keeping each restoration
-/// that still fails: first a whole file at a time, then single choices.
+/// How many times a reduction may run the check.
+const REDUCTION_CHECKS: usize = 512;
+
+/// Restores what the crash took, keeping each restoration that still fails:
+/// first a whole file at a time, then the remaining losses in halves, and
+/// again until a pass over them restores nothing. What is left are losses
+/// none of which can be restored on its own, unless the check ran
+/// [`REDUCTION_CHECKS`] times first.
 fn reduce(
     slots: &[Slot],
     mut digits: Vec<u32>,
@@ -2624,18 +2634,27 @@ fn reduce(
     fails: impl Fn(&[u32]) -> Option<String>,
 ) -> (Vec<u32>, String) {
     let mut checks = 0usize;
-    let mut attempt = |digits: &mut Vec<u32>, message: &mut String, which: &[usize]| {
-        if checks >= 256 || which.iter().all(|s| digits[*s] == slots[*s].plain()) {
-            return;
+    // Restores the choices `which`; `true` when the state still fails
+    // (and is kept) or there was nothing to restore.
+    let mut attempt = |digits: &mut Vec<u32>, message: &mut String, which: &[usize]| -> bool {
+        if which.iter().all(|s| digits[*s] == slots[*s].plain()) {
+            return true;
+        }
+        if checks >= REDUCTION_CHECKS {
+            return false;
         }
         checks += 1;
         let mut trial = digits.clone();
         for s in which {
             trial[*s] = slots[*s].plain();
         }
-        if let Some(m) = fails(&trial) {
-            *digits = trial;
-            *message = m;
+        match fails(&trial) {
+            Some(m) => {
+                *digits = trial;
+                *message = m;
+                true
+            }
+            None => false,
         }
     };
     let mut by_file: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
@@ -2645,10 +2664,33 @@ fn reduce(
         }
     }
     for group in by_file.values() {
-        attempt(&mut digits, &mut message, group);
+        let _ = attempt(&mut digits, &mut message, group);
     }
-    for s in 0..slots.len() {
-        attempt(&mut digits, &mut message, &[s]);
+    loop {
+        let lost: Vec<usize> = (0..slots.len())
+            .filter(|s| digits[*s] != slots[*s].plain())
+            .collect();
+        // Halves: a run of losses that do not matter goes in one check, and
+        // one that matters is found in about log2 of them.
+        let mut ranges = vec![(0, lost.len())];
+        while let Some((from, to)) = ranges.pop() {
+            let Some(which) = lost.get(from..to).filter(|w| !w.is_empty()) else {
+                continue;
+            };
+            if !attempt(&mut digits, &mut message, which) && which.len() > 1 {
+                let middle = from + which.len() / 2;
+                ranges.push((middle, to));
+                ranges.push((from, middle));
+            }
+        }
+        // A loss that mattered while another was still there may not
+        // matter now: go again while a pass restores something.
+        let left = (0..slots.len())
+            .filter(|s| digits[*s] != slots[*s].plain())
+            .count();
+        if left == lost.len() || left == 0 {
+            break;
+        }
     }
     (digits, message)
 }

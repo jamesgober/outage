@@ -816,7 +816,9 @@ impl Log {
     ///
     /// # Errors
     ///
-    /// The log or the image cannot be read or written.
+    /// The log or the image cannot be read or written, or the entry reaches
+    /// past the end of the image (`InvalidData`): the image is the device,
+    /// and it is not grown.
     pub fn apply(&self, image: &File, entry: &Entry) -> io::Result<()> {
         self.apply_part(image, entry, entry.len)
     }
@@ -826,6 +828,19 @@ impl Log {
         let bytes = bytes.min(entry.len);
         if bytes == 0 {
             return Ok(());
+        }
+        // The image is the device: nothing is written past its end. A
+        // discard carries no data, so nothing else bounds its length.
+        let size = image.metadata()?.len();
+        if entry.at.checked_add(bytes).is_none_or(|end| end > size) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "outage: dm-log-writes log: an entry ({}) reaches past the end of the \
+                     {size}-byte image",
+                    entry.describe()
+                ),
+            ));
         }
         let mut log = &self.file;
         if !entry.is_discard() {

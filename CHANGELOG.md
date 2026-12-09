@@ -31,6 +31,8 @@ no longer cost their whole size at every crash state.
   failed sync.
 - `Model::stale_bytes()` and `Model::drops_on_failed_sync()` read the
   settings.
+- `Report::crash_points_skipped`: crash points that got no check because
+  the total ran out.
 - Three more planted bugs in `examples/planted_bugs.rs` and the tests, one
   for each of the above.
 - A second, larger workload in the survey (`--load churn`): 96 steps over
@@ -83,9 +85,44 @@ no longer cost their whole size at every crash state.
 
 ### Fixed
 
-- A replay refuses a log entry that reaches past the end of the device it
-  was given, with `InvalidData`. A damaged log could name a discard of any
-  length, and the replay wrote that many zeroes to the image.
+- **A file renamed from one directory into another could end with both
+  names, or back under the old one.** Under the strict rule a directory
+  sync made durable the name changes that directory owns and left the
+  earlier changes of the same file, owned by another directory, to be
+  applied later and out of order. A file created in `tmp`, renamed into
+  `data`, with `data` and then `tmp` synced, was durably in both. A
+  directory made and renamed into place came out as an empty file. A file
+  moved to another directory and back ended in the wrong one. These were
+  false alarms on correct code, in 0.1 to 0.4. Now the names of one file
+  are durable in order: a change that is durable takes every earlier
+  pending change of that file with it. The unordered rule had the same
+  fault and has the same fix; the ordered rule and the kernel backend
+  never had it.
+- **A total budget smaller than the run was spent on its first crash
+  points, and the rest were never checked.** 600 writes without a sync and
+  then an acknowledgement passed with the default budget, because the
+  20,000 checks were gone before the crash point that shows it. The total
+  is now handed out over all crash points by the states each has, at least
+  one check each while there is one for each, and
+  `Report::crash_points_skipped` counts the crash points that got none.
+  Breaking in behaviour: a bounded run checks other states than it did,
+  and a `Replay` from 0.4 names the same state only if the total did not
+  bind.
+- The losses a failure lists are reduced in halves and again until no
+  loss can be restored on its own, within 512 runs of the check. The old
+  reduction stopped after 256 and could list hundreds of losses where one
+  mattered.
+- A write on the simulated disk past 4 GiB is refused, as `set_len`
+  already was. It used to make a file of that length.
+- `kernel::Log::apply` refuses an entry that reaches past the end of the
+  image, with `InvalidData`, and so does a replay. A damaged log could
+  name a discard of any length, and that many zeroes were written.
+- `fs::Metadata::is_file` and `fs::FileType::is_file` on a real path say
+  what `std` says. They were `!is_dir`, so a device or a link that was not
+  followed read as a file.
+- The line a failure prints to check it again says to add the run's model
+  and budgets. With a model or a budget of its own the line alone named
+  another state.
 
 ## [0.4.0] - 2026-12-09
 

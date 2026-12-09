@@ -517,6 +517,11 @@ impl Disk {
         if data.is_empty() {
             return Ok(at);
         }
+        // As in `set_len`: a write far past the end would make a file the
+        // disk cannot hold.
+        if end > (1 << 32) {
+            return Err(invalid("a simulated file is limited to 4 GiB"));
+        }
         crate::failpoint::hit("outage.fs.write")?;
         let op = FileOp::Write {
             offset: at,

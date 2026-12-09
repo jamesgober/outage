@@ -50,7 +50,7 @@
 - **A second crash, during recovery** - when the check writes to the disk (a store's recovery usually does), those writes are cut as well and the check runs again on what a second power cut leaves.
 
 ### **Exploration**
-- **Bounded by default** - at most 64 states per crash point and 20,000 checks per run; crash points with fewer states are checked in full.
+- **Bounded by default** - at most 64 states per crash point and 20,000 checks per run; crash points with fewer states are checked in full. A total too small for the run is spread over every crash point, not spent on the first ones.
 - **Exhaustive mode** - every state the model allows, for small workloads. The report says whether the run was exhaustive.
 - **Repeatable** - the states depend only on the recorded operations and a seed. A failure names one state by number and `replay` checks it alone.
 - **Reduced failures** - the first failure is at the earliest failing crash point explored, cut down to the losses that are needed for it.
@@ -186,7 +186,8 @@ outage: a crash state fails the check
        2  write log @0 +8                              pending, LOST
        3  ack #0
   check it again:  Outage::new().seed(0).replay(Replay::new(3, 0))
-                   (the state as first found, before it was reduced)
+                   (the state as first found, before it was reduced;
+                   add this run's model and budgets if it set any)
 ```
 
 Both outputs are what `cargo run --example quick_start` prints.
@@ -221,7 +222,8 @@ outage: a crash during recovery leaves a state that fails the check
        0  write data @0 +16                            pending, LOST
        1  set_len journal to 0                         pending, reached the disk
   check it again:  Outage::new().seed(0).replay(Replay::new(7, 0).during_recovery(1, 4))
-                   (the state as first found, before it was reduced)
+                   (the state as first found, before it was reduced;
+                   add this run's model and budgets if it set any)
 ```
 
 This is on by default. `Outage::recovery(Budget)` sizes it and `Outage::without_recovery_crashes()` turns it off.
@@ -387,7 +389,7 @@ Whatever the kernel and the file system did. The states are the device after eve
 
 <details>
   <summary><b>The run takes too long, or the report says "a bounded sample"?</b></summary>
-    <p>The number of states grows with every unsynced block. Lower <code>Budget::new(per_point, total)</code>, shorten the workload, or raise the block size. "A bounded sample" means a budget cut the exploration at one crash point or more; it is not a failure.</p>
+    <p>The number of states grows with every unsynced block. Lower <code>Budget::new(per_point, total)</code>, shorten the workload, or raise the block size. "A bounded sample" means a budget cut the exploration at one crash point or more; it is not a failure, and it is not every state either. If the report also says "crash points not reached", the total was smaller than the number of crash points and some were not checked at all: raise the total.</p>
 </details>
 
 <details>

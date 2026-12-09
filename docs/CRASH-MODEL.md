@@ -141,6 +141,10 @@ At a crash each directory keeps a prefix, in order, of its own pending name chan
 
 A rename is one change. The crash state has the old arrangement or the new one, never both names for the file and never neither. A rename over an existing file leaves the old file or the new file under the name.
 
+The names of one file are durable in order. When a name change is durable, every earlier pending change of the same file or directory is durable with it: a file created in `tmp`, renamed into `data`, with `data` synced, is in `data` and not in `tmp`, though `tmp` was never synced. A file system that writes where a file is now has written that the file exists and that it left where it was. Without that the create in `tmp` would outlive the rename that moved it, and the file would come back under its old name when `tmp` was synced. The same holds under the unordered rule.
+
+One case follows from the rule and is easy to miss. A file is renamed out of a name into another directory, the name is given to a new file, and the first directory is synced before the second. The new file then holds the name durably while the old one has arrived nowhere, and a crash loses the old file. Sync the directory a file moved into before its old name is used again.
+
 A file whose name did not survive does not exist in the crash state, whatever was synced through its handle. A directory whose own name did not survive takes everything in it along.
 
 This is what POSIX promises and no more. Many file systems do more, so a failure under this rule may not reproduce on a given machine. It is still code that relies on something no standard promises, and syncing the directory fixes it. The kernel backend shows what one real file system does with the same workload; `tests/kernel.rs` has a case that prints exactly that for a file whose directory is never synced.
@@ -173,7 +177,7 @@ At a crash point the choices are independent: one per touched block (how many of
 
 - If the product fits `Budget::per_point` (64 by default), every state at that crash point is checked.
 - Otherwise a fixed list is checked first: nothing kept; everything kept; data without names; names without data; names and lengths without bytes (and the same with stale bytes, when they are on); then, for each pending operation from the newest back, that operation alone lost, that operation alone kept, and for a write over several blocks its first, middle and last block boundary as a tear, head kept and tail kept. Seeded random states fill the rest of the budget.
-- `Budget::total` (20,000 by default) bounds the checks of a whole run.
+- `Budget::total` (20,000 by default) bounds the checks of a whole run. When it does not cover every planned state, it is handed out over the crash points by the number of states each has, so the last crash points are checked as the first are, each from the top of the list above. While there is at least one check for every crash point ahead, every crash point gets one. When there is not, the seed picks the crash points that get one, and `Report::crash_points_skipped` counts the rest.
 - Two states with the same files, bytes and names, checked against the same acknowledgements, are checked once.
 
 `Budget::exhaustive()` lifts both bounds. `Report::exhaustive` is `true` only when every state at every crash point was checked.
@@ -203,7 +207,7 @@ What this does not cover: recovery that is correct for one second crash and wron
 
 Crash points are walked in order, so the reported one is the earliest at which an explored state fails. The failing state is then reduced: what the crash took is restored piece by piece, first a file at a time and then one choice at a time, and a restoration is kept if the check still fails. The report lists the losses that are left.
 
-That is the shortest prefix of the recorded operations and a set of losses at its end, none of which can be dropped on its own. It is not the smallest possible workload: outage cannot take operations out of the middle of what the store did.
+That is the shortest prefix of the recorded operations and a set of losses at its end, none of which can be dropped on its own. The reduction runs the check at most 512 times; a failure that needs more keeps the losses it had not got to. It is not the smallest possible workload: outage cannot take operations out of the middle of what the store did.
 
 `Failure::replay` names the state as it was first found. `Outage::replay` with the same seed, model and budgets runs that one state again. For a failure with a second crash it names both: `Replay::new(point, state).during_recovery(point, state)`.
 

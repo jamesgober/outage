@@ -264,6 +264,7 @@ What a run that found no failure covered. Fields:
 | `operations` | Recorded operations, acknowledgements included (kernel backend: log entries) |
 | `acknowledgements` | Acknowledgements pushed |
 | `crash_points` | Crash points walked |
+| `crash_points_skipped` | Crash points no state was checked at because the total ran out. Zero unless the total is smaller than the number of crash points |
 | `states_checked` | States the check ran on |
 | `duplicates_skipped` | States skipped because the same disk was already checked against the same acknowledgements |
 | `exhaustive` | Whether every state of the model at every crash point was checked |

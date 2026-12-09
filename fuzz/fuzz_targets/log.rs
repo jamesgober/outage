@@ -78,6 +78,17 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(report) = result {
         assert_eq!(report.states_checked, states);
     }
+    // Each entry applied by hand to an image of the device: an entry that
+    // would write past its end is refused, and the image never grows.
+    let applied = dir.join("applied.img");
+    let image = fs::File::create(&applied).expect("an image");
+    image.set_len(DEVICE).expect("the image's size");
+    for entry in log.entries() {
+        let _ = log.apply(&image, entry);
+    }
+    let len = image.metadata().expect("the image").len();
+    assert_eq!(len, DEVICE, "an entry applied by hand grew the image");
+    drop(image);
     for image in ["outage-base.img", "outage-state.img"] {
         if let Ok(meta) = fs::metadata(dir.join(image)) {
             assert!(meta.len() <= DEVICE, "{image} grew past the device");

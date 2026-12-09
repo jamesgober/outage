@@ -1073,3 +1073,33 @@ fn test_a_total_smaller_than_the_crash_points_is_spread_and_counted() {
 fn always_ok_u8(_: &Path, _: &[u8]) -> Result<(), String> {
     Ok(())
 }
+
+#[test]
+fn test_a_failure_with_hundreds_of_losses_is_reduced_to_the_one_that_matters() {
+    // 300 blocks nobody synced; the check looks at the first of them.
+    let result = Outage::new().budget(Budget::new(4, 1_000_000)).run(
+        |dir: &Path, acks: &mut Acks<()>| {
+            let mut file = fs::File::create(dir.join("f"))?;
+            fs::File::open(dir)?.sync_all()?;
+            for i in 0..300u32 {
+                file.write_all(&[(i % 251) as u8 + 1; 512])?;
+            }
+            acks.push(());
+            std::io::Result::Ok(())
+        },
+        |dir: &Path, _: &[()]| match fs::read(dir.join("f")) {
+            Ok(bytes) if bytes.first() == Some(&1) => Ok(()),
+            _ => Err("the first block is not there".to_owned()),
+        },
+    );
+    match result {
+        Err(Error::Failed(failure)) => {
+            assert!(
+                failure.lost().len() <= 2,
+                "{} losses listed",
+                failure.lost().len()
+            );
+        }
+        other => panic!("the missing sync was not found: {other:?}"),
+    }
+}
