@@ -27,7 +27,7 @@ Everything the [API reference](./API.md) documents, by the names and signatures 
 - the two closures, `workload(&Path, &mut Acks<A>)` and `check(&Path, &[A])`, and what each may return;
 - `Acks`, `Budget`, `Replay`, `Model` and `Names`;
 - `Report`, `Failure`, `RecoveryCrash`, `Image` and `Error`, with their methods, the fields of `Report`, and the traits they implement (`Display` on `Report`, `Failure`, `Error` and `Replay`; `std::error::Error` and `From<io::Error>` on `Error`);
-- `outage::fs`: every type and function in it has the signature of its namesake in `std::fs`, and outside a run it is that namesake;
+- `outage::fs`: every type and function in it has the signature of its namesake in `std::fs`, and outside a run it is that namesake. The [API reference](./API.md#outagefs) lists which of `std::fs` is there and what each call answers on a simulated disk;
 - `outage::failpoint`: `hit`, `scope`, `global_scope`, `Scope`, `When`, `Action`, and the names of the points the simulated disk reaches (`outage.fs.create`, `outage.fs.write`, `outage.fs.set_len`, `outage.fs.sync`, `outage.fs.sync_dir`, `outage.fs.rename`, `outage.fs.remove`);
 - `outage::kernel`: `Kernel`, `FileSystem`, `Fault`, `Log`, `Entry` and `Replayer`;
 - `VERSION`.
@@ -36,11 +36,14 @@ Everything the [API reference](./API.md) documents, by the names and signatures 
 
 A name that stays while its meaning moves is not stable, so these are frozen too:
 
-- **The crash model.** The rules in [CRASH-MODEL.md](./CRASH-MODEL.md) for blocks, lengths, file syncs, directory syncs and names, under each of `Names::Strict`, `Names::Ordered` and `Names::Unordered`. A state the model calls possible in 1.0 stays possible in 1.x under the same settings, and a state it calls impossible stays impossible. A new rule arrives as an option that is off until asked for.
+- **The crash model.** The rules in [CRASH-MODEL.md](./CRASH-MODEL.md) for blocks, lengths (a length inside one write that grew the file included), file syncs, directory syncs and names, under each of `Names::Strict`, `Names::Ordered` and `Names::Unordered`. A state the model calls possible in 1.0 stays possible in 1.x under the same settings, and a state it calls impossible stays impossible. A new rule arrives as an option that is off until asked for.
 - **The defaults.** `Model::strict()` with 512-byte blocks, stale bytes off, and a failed sync dropping what it could not write. `Budget::default()` of 64 states at a crash point and 20,000 in all. A second crash during recovery on by default, with 16 and 20,000 in process and 16 and 2,000 on the kernel backend. On the kernel backend: ext4, a 512 MiB device, 16 subsets of each run of cached writes, 3 tears a write, torn at 4,096-byte boundaries.
-- **What a pass and a failure mean.** `Ok(Report)` means every state checked passed; `Report::exhaustive` and `Report::recovery_exhaustive` are `true` only when no budget cut the run short. `Error::Failed` carries the first failing state in the order of exploration, reduced.
+- **What a pass and a failure mean.** `Ok(Report)` means every state checked passed; `Report::exhaustive` and `Report::recovery_exhaustive` are `true` only when no budget cut the run short, and `Report::crash_points_skipped` counts the crash points a small total left without a check. `Error::Failed` carries the first failing state in the order of exploration, reduced.
+- **A bounded run reaches the end of the workload.** A total that does not cover every planned state is handed out over the crash points, so the last ones are checked as the first are.
+- **A setting that cannot be honoured is an error.** A `model`, a `budget` or a `replay` next to `kernel` stops the run with `Error::Unsupported`. Nothing is ignored in silence.
 - **One run is repeatable.** The same recorded operations, model, budgets and seed give the same states in the same order, and `Failure::replay` names a state that `Outage::replay` builds again.
 - **What the kernel backend runs as root.** `modprobe`, `losetup`, `blockdev`, `dmsetup`, `mkfs.ext4` or `mkfs.xfs`, `mkdir`, `mount`, `chown`, `sync` and `umount`, each through `sudo -n` when the process is not root, and nothing else. A machine that allows exactly these keeps working through 1.x.
+- **Where the kernel backend lets root work.** Only on files it made itself, by name, in a work directory that belongs to the calling user and that nobody else can write to; a work directory that does not qualify is refused before any command runs.
 - **The toolchain.** Rust 1.85 or later, raised only in a minor release and said in the changelog. No runtime dependencies.
 
 ### What can still grow
@@ -61,7 +64,11 @@ These are the calls I have not made. Each has the answer I lean to.
 2. **`Report` has public fields; every other result type has methods.** The fields are plain counts and the struct is `#[non_exhaustive]`, so nothing is at risk. It is still two styles in one module. Changing it touches every test that reads a count. I lean to leaving it.
 3. **The default for a failed sync.** Dropping the unwritten blocks is what Linux does, and CI saw it do so on ext4 and on XFS. A system that keeps the pages dirty writes them at the next sync. The default follows Linux because that is where most of this code runs and because it is the stricter of the two. `Model::failed_sync_drops(false)` gives the other. If 1.0 should default to the lenient rule instead, this is the moment.
 4. **The kernel backend's budgets.** 16 subsets, 3 tears and 2,000 second crashes were set by what finishes in a CI job on GitHub's runners. They are defaults, so they are behaviour, and they were tuned on one kind of machine.
-5. **How much of `std::fs` the shim has to cover.** Links, permissions, timestamps and locks are not there, and neither is anything that does not go through `std::fs` at all: memory maps, direct I/O, io_uring, async runtimes. The kernel backend is the answer for those today. Whether 1.0 needs any of them in process is open; I lean to no.
+5. **How much of `std::fs` the shim has to cover.** Permissions and locks are not there, a simulated disk has no links and keeps no times, and nothing that does not go through `std::fs` at all is seen: memory maps, direct I/O, io_uring, async runtimes. The kernel backend is the answer for those today. Whether 1.0 needs any of them in process is open; I lean to no, with one exception worth a look: file locks, which many stores take on a lock file and which could be recorded as a no-op once the minimum Rust has `File::lock`.
+6. **`Budget::new(per_point, total)` takes two numbers of one type.** Swapped, it compiles and gives a run that plans 20,000 states at a crash point and stops after 64. The report shows it (few crash points reached, a bounded sample), but nothing stops it. Named setters would, at the price of a second way to build a budget. I lean to leaving `new` and saying so in its docs.
+7. **`Replayer::run` takes a check that returns `Result<(), String>`; `Outage::run` takes any error that prints.** The low-level one is mostly given closures that only look at a state and return `Ok(())`, and with a generic error each of those needs a type written out. I lean to leaving the two different.
+8. **A sampled crash point holds at most 65,536 states.** A sample is a list in memory, so it has a limit of its own whatever `per_point` says. Whether that number is the right one is open; nobody has asked for more.
+9. **A thread the workload leaves running.** It keeps reaching the same directory, and what it writes lands in the state being checked. The docs say to join them. Catching it would mean telling a stray thread from one the check started, and I do not see how without false alarms.
 
 ## Not in 1.0
 
@@ -71,6 +78,7 @@ Said here so that nobody waits for them:
 - **More than one crash during recovery.** One level is explored on both backends.
 - **A device that fails one request in many, or one sector.** A fault on the kernel backend is the whole device from one moment on.
 - **Thread interleavings.** Operations are recorded in the order the disk saw them.
+- **Lengths between block boundaries.** A file can end inside a write at a block boundary, not in the middle of a block.
 
 Each of these can arrive in 1.x as an addition. None needs a break.
 
