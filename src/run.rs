@@ -20,6 +20,27 @@ use crate::{
 ///
 /// The workload pushes one value each time the store acknowledges something;
 /// the check later receives the values pushed before the crash.
+///
+/// A change that a crash may leave either done or not done needs two
+/// values: one pushed before it starts, saying what it would make, and one
+/// after the store acknowledges it. A check that finds the first without
+/// the second accepts both outcomes.
+///
+/// ```
+/// #[derive(Debug, PartialEq)]
+/// enum Ack {
+///     Replacing { to: u64 },
+///     Replaced { to: u64 },
+/// }
+///
+/// # fn put(_: u64) -> std::io::Result<()> { Ok(()) }
+/// # fn workload(acks: &mut outage::Acks<Ack>) -> std::io::Result<()> {
+/// acks.push(Ack::Replacing { to: 7 });
+/// put(7)?;
+/// acks.push(Ack::Replaced { to: 7 });
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct Acks<A> {
     values: Vec<A>,

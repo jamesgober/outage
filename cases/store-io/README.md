@@ -40,6 +40,19 @@ The check runs on every crash state:
 
 Step 3 is not in store-io's own test. Each state here is a fresh copy of the device, so a writable open costs nothing and cannot disturb the next state.
 
+## The result
+
+One run, on GitHub's `ubuntu-26.04` runner, kernel `7.0.0-1020-azure`, Rust 1.100.1: [run 48302322077](https://github.com/jamesgober/outage/actions/runs/48302322077), 2026-12-09. store-io chose io_uring there.
+
+| File system | Crash states checked | Crash points | Log entries | Outcome |
+|---|---|---|---|---|
+| ext4 | 696 | 336 | 951 | passes |
+| XFS | 426 | 296 | 872 | passes |
+
+Every state passed both opens. The counts depend on when the file system wrote things back, so another run will not match them exactly.
+
+In the same run `dry` passed on Linux (io_uring), on macOS (one system call per operation) and on Windows (I/O completion ports).
+
 ## What it covers
 
 - store-io's Linux write path as published: direct I/O through io_uring. The workload prints the interface store-io chose and why, so the job log says which one ran.
