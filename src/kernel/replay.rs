@@ -425,7 +425,7 @@ impl<'a> Images<'a> {
 /// # std::fs::remove_dir_all(&dir)?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Replayer {
     work: PathBuf,
     size: u64,
@@ -1561,7 +1561,7 @@ mod tests {
         assert_eq!(failure.message(), "the second write without the first");
         assert_eq!((failure.point(), failure.acknowledged()), (0, 1));
         assert!(failure.lost().is_empty());
-        let crash = failure.during_recovery().unwrap();
+        let crash = failure.recovery_crash().unwrap();
         // Recovery logged three entries; the run of two ends at the second.
         assert_eq!((crash.point(), crash.operations()), (1, 3));
         assert!(crash.lost()[0].contains("only [1]"), "{:?}", crash.lost());
@@ -1580,7 +1580,7 @@ mod tests {
         let Err(Error::Failed(failure)) = result else {
             panic!("the first check should fail");
         };
-        assert!(failure.during_recovery().is_none());
+        assert!(failure.recovery_crash().is_none());
         assert_eq!(sectors(failure.kept_at().unwrap()), [0, 0, 0, 0]);
         let _ = std::fs::remove_dir_all(&dir);
     }

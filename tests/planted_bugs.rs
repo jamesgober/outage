@@ -422,7 +422,7 @@ fn test_truncate_before_sync_is_caught_by_a_crash_during_recovery() {
         "{failure}"
     );
     let second = failure
-        .during_recovery()
+        .recovery_crash()
         .expect("the failure needs a second crash");
     // The second crash took recovery's writes of the data file and kept the
     // emptied journal.
@@ -446,7 +446,7 @@ fn test_truncate_before_sync_is_caught_by_a_crash_during_recovery() {
 
     // And the state it names fails alone.
     let replay = failure.replay().unwrap();
-    assert!(replay.recovery().is_some());
+    assert!(replay.recovery_crash().is_some());
     let alone = failed(
         Outage::new()
             .replay(replay)
@@ -454,8 +454,8 @@ fn test_truncate_before_sync_is_caught_by_a_crash_during_recovery() {
     );
     assert_eq!(alone.message(), failure.message());
     assert_eq!(
-        alone.during_recovery().map(|c| c.point()),
-        Some(replay.recovery().unwrap().0)
+        alone.recovery_crash().map(|c| c.point()),
+        Some(replay.recovery_crash().unwrap().0)
     );
     // The first crash alone, without the second, passes.
     let first_only = Outage::new()
@@ -495,7 +495,7 @@ fn shelf_check(dir: &Path, acked: &[u64]) -> Result<(), String> {
 fn test_careful_shelf_passes_every_state_under_every_name_rule() {
     for model in [Model::strict(), Model::ordered(), Model::unordered()] {
         let report = Outage::new()
-            .model(model.clone())
+            .model(model)
             .budget(Budget::exhaustive())
             .run(shelf_workload(ShelfFlavor::Careful), shelf_check)
             .unwrap();

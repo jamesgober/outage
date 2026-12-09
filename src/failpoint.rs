@@ -135,6 +135,8 @@ thread_local! {
     static LOCAL: RefCell<Vec<Point>> = const { RefCell::new(Vec::new()) };
     /// Above zero while a check runs on this thread: no point fires.
     static QUIET: Cell<u32> = const { Cell::new(0) };
+    /// Whether this thread holds the one global scope.
+    static HOLDS_TURN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// While this lives, no point fires on the thread that made it and no hit
@@ -208,15 +210,19 @@ pub fn hit(name: &str) -> io::Result<()> {
 
 #[cold]
 fn hit_armed(name: &str) -> io::Result<()> {
-    if QUIET.with(Cell::get) > 0 {
+    // A point can be reached while a thread is ending, from the destructor
+    // of something the store kept per thread. This thread's own points are
+    // gone by then; the global ones still count.
+    if QUIET.try_with(Cell::get).unwrap_or(0) > 0 {
         return Ok(());
     }
-    let local = LOCAL.with(|l| count(&mut l.borrow_mut(), name));
-    let fired = match local {
-        Some(action) => Some(action),
-        None => count(&mut global(), name),
-    };
-    match fired {
+    let local = LOCAL
+        .try_with(|l| count(&mut l.borrow_mut(), name))
+        .ok()
+        .flatten();
+    // Both tables count the hit, whichever fires.
+    let global = count(&mut global(), name);
+    match local.or(global) {
         None => Ok(()),
         Some(Action::Error(kind)) => Err(io::Error::new(kind, format!("failpoint `{name}` fired"))),
     }
@@ -276,7 +282,23 @@ pub fn scope() -> Scope {
 ///
 /// Only one global scope exists at a time: this call waits until any other
 /// is dropped. Two tests that both need one therefore run one after the
-/// other, and every other test runs in parallel as usual.
+/// other.
+///
+/// Every thread means every thread of the process. While the scope is
+/// held, its points also fire in other tests that run at the same time and
+/// reach the same names, the built-in `outage.fs.*` points included. Keep
+/// a test that arms a built-in point globally in a test binary of its own,
+/// or run that binary with `--test-threads=1`. A point with a name only
+/// this test's store reaches needs neither.
+///
+/// When a point of the calling thread's own scope and a global point have
+/// the same name, both count the hit and the thread's own decides what
+/// happens.
+///
+/// # Panics
+///
+/// If the calling thread already holds the global scope: waiting for it
+/// would never end. Arm the second point on the scope there is.
 ///
 /// # Examples
 ///
@@ -293,8 +315,14 @@ pub fn scope() -> Scope {
 /// ```
 #[must_use = "points are disarmed when the scope is dropped"]
 pub fn global_scope() -> Scope {
+    assert!(
+        !HOLDS_TURN.with(Cell::get),
+        "outage: this thread already holds the global failpoint scope; arm the point on that one"
+    );
+    let turn = GLOBAL_TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    HOLDS_TURN.with(|h| h.set(true));
     Scope {
-        turn: Some(GLOBAL_TURN.lock().unwrap_or_else(PoisonError::into_inner)),
+        turn: Some(turn),
         ids: Vec::new(),
         not_send: PhantomData,
     }
@@ -409,6 +437,9 @@ impl Drop for Scope {
         let ids = std::mem::take(&mut self.ids);
         if self.turn.is_some() {
             global().retain(|p| !ids.contains(&p.id));
+            // The scope cannot move to another thread, so this is the
+            // thread that took the turn.
+            let _ = HOLDS_TURN.try_with(|h| h.set(false));
         } else {
             LOCAL.with(|l| l.borrow_mut().retain(|p| !ids.contains(&p.id)));
         }
@@ -508,5 +539,60 @@ mod tests {
         }
         assert!(hit(name).is_err());
         assert_eq!(s.hits(name), 2);
+    }
+
+    #[test]
+    fn test_a_second_global_scope_on_one_thread_panics_instead_of_waiting() {
+        let held = global_scope();
+        let second = std::panic::catch_unwind(|| drop(global_scope()));
+        let message = second.unwrap_err();
+        let message = message.downcast_ref::<&str>().copied().unwrap_or_default();
+        assert!(message.contains("already holds"), "{message}");
+        drop(held);
+        // And once it is dropped the thread can take it again.
+        drop(global_scope());
+    }
+
+    #[test]
+    fn test_a_global_point_counts_a_hit_the_threads_own_point_decided() {
+        let name = "failpoint.tests.both";
+        let mut all = global_scope();
+        let _ = all.arm(name, When::Nth(2), Action::Error(ErrorKind::Other));
+        let mut mine = scope();
+        let _ = mine.arm(name, When::Nth(1), Action::Error(ErrorKind::StorageFull));
+        // The thread's own point fires on the first hit.
+        assert_eq!(hit(name).unwrap_err().kind(), ErrorKind::StorageFull);
+        assert_eq!((mine.hits(name), all.hits(name)), (1, 1));
+        // The global point saw that hit, so the next one is its second.
+        assert_eq!(hit(name).unwrap_err().kind(), ErrorKind::Other);
+    }
+
+    #[test]
+    fn test_a_point_reached_while_a_thread_ends_does_not_panic() {
+        struct AtExit;
+        impl Drop for AtExit {
+            fn drop(&mut self) {
+                // Reached from a destructor of the thread's own storage.
+                let _ = hit("failpoint.tests.at-exit");
+            }
+        }
+        thread_local! {
+            static KEPT: AtExit = const { AtExit };
+        }
+        let name = "failpoint.tests.at-exit-other";
+        let mut all = global_scope();
+        let _ = all.arm(name, When::Always, Action::Error(ErrorKind::Other));
+        std::thread::spawn(|| {
+            KEPT.with(|_| ());
+            // Touch this thread's tables so they exist and are torn down.
+            let mut s = scope();
+            let _ = s.arm(
+                "failpoint.tests.at-exit",
+                When::Always,
+                Action::Error(ErrorKind::Other),
+            );
+        })
+        .join()
+        .unwrap();
     }
 }

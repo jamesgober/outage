@@ -348,7 +348,7 @@ impl Round {
 
     fn outage(&self) -> Outage {
         Outage::new()
-            .model(self.model.clone())
+            .model(self.model)
             .budget(self.budget)
             .recovery(self.recovery)
             .seed(self.seed)
@@ -409,8 +409,8 @@ fn round(round: &Round, tallies: &mut [Tally]) -> Result<(), String> {
                 match (store.run)(round.steps, true, &outage.clone().replay(replay)) {
                     Err(Error::Failed(again))
                         if again.point() == failure.point()
-                            && again.during_recovery().map(RecoveryCrash::point)
-                                == failure.during_recovery().map(RecoveryCrash::point) => {}
+                            && again.recovery_crash().map(RecoveryCrash::point)
+                                == failure.recovery_crash().map(RecoveryCrash::point) => {}
                     other => {
                         return Err(format!(
                             "{name}: {replay} did not give a failure at the same crash point\n\

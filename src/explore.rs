@@ -11,8 +11,60 @@ use crate::{
 /// The states to check at one crash point, and whether they are all of them.
 #[derive(Debug)]
 pub(crate) struct Plan {
-    pub(crate) states: Vec<Vec<u32>>,
+    states: States,
     pub(crate) complete: bool,
+}
+
+/// The states of a plan, by number.
+#[derive(Debug)]
+enum States {
+    /// Every combination of digits, the first slot changing fastest. None
+    /// of them is stored: a state's digits are worked out from its number.
+    Every { radixes: Vec<u32>, count: usize },
+    /// A sample.
+    List(Vec<Vec<u32>>),
+}
+
+/// The most states one crash point is sampled at. A sample is held in
+/// memory, so it has a limit of its own whatever the budget says.
+pub(crate) const SAMPLED_MOST: usize = 1 << 16;
+
+impl Plan {
+    /// How many states the plan has.
+    pub(crate) fn len(&self) -> usize {
+        match &self.states {
+            States::Every { count, .. } => *count,
+            States::List(list) => list.len(),
+        }
+    }
+
+    /// The digits of state number `state`.
+    pub(crate) fn get(&self, state: usize) -> Option<Vec<u32>> {
+        match &self.states {
+            States::List(list) => list.get(state).cloned(),
+            States::Every { radixes, count } => {
+                if state >= *count {
+                    return None;
+                }
+                let mut left = state;
+                let digits = radixes
+                    .iter()
+                    .map(|radix| {
+                        let radix = (*radix).max(1) as usize;
+                        let digit = left % radix;
+                        left /= radix;
+                        digit as u32
+                    })
+                    .collect();
+                Some(digits)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn all(&self) -> Vec<Vec<u32>> {
+        (0..self.len()).filter_map(|i| self.get(i)).collect()
+    }
 }
 
 /// How many states the slots allow, saturating.
@@ -23,15 +75,20 @@ pub(crate) fn count(slots: &[Slot]) -> u128 {
 }
 
 /// Every state when they fit `cap`; otherwise a fixed list followed by
-/// seeded random states, `cap` in all. Depends only on its arguments.
+/// seeded random states, `cap` in all and at most [`SAMPLED_MOST`]. Depends
+/// only on its arguments.
 pub(crate) fn plan(pending: &Pending, slots: &[Slot], cap: usize, seed: u64) -> Plan {
     let total = count(slots);
     if total <= cap as u128 {
         return Plan {
-            states: every(slots),
+            states: States::Every {
+                radixes: slots.iter().map(Slot::radix).collect(),
+                count: total as usize,
+            },
             complete: true,
         };
     }
+    let cap = cap.min(SAMPLED_MOST);
     let mut out = Picked::new(cap);
     let full: Vec<u32> = slots.iter().map(Slot::full).collect();
     let none = vec![0u32; slots.len()];
@@ -168,7 +225,7 @@ pub(crate) fn plan(pending: &Pending, slots: &[Slot], cap: usize, seed: u64) -> 
         out.push(state);
     }
     Plan {
-        states: out.list,
+        states: States::List(out.list),
         complete: false,
     }
 }
@@ -208,7 +265,9 @@ impl Picked {
     }
 }
 
-/// Every combination of digits, the first slot changing fastest.
+/// Every combination of digits, the first slot changing fastest: the list
+/// a complete plan stands for.
+#[cfg(test)]
 fn every(slots: &[Slot]) -> Vec<Vec<u32>> {
     let mut out = Vec::new();
     let mut digits = vec![0u32; slots.len()];
@@ -266,8 +325,13 @@ mod tests {
         assert_eq!(count(&slots), 8);
         let plan = plan(&p, &slots, 8, 1);
         assert!(plan.complete);
-        assert_eq!(plan.states.len(), 8);
-        let distinct: HashSet<_> = plan.states.iter().collect();
+        assert_eq!(plan.len(), 8);
+        // A complete plan is the same list, in the same order, as counting
+        // through the digits.
+        assert_eq!(plan.all(), every(&slots));
+        assert_eq!(plan.get(8), None);
+        let states = plan.all();
+        let distinct: HashSet<_> = states.iter().collect();
         assert_eq!(distinct.len(), 8);
     }
 
@@ -276,7 +340,7 @@ mod tests {
         let p = Pending::new(Tree::empty());
         let plan = plan(&p, &[], 4, 1);
         assert!(plan.complete);
-        assert_eq!(plan.states, vec![Vec::<u32>::new()]);
+        assert_eq!(plan.all(), vec![Vec::<u32>::new()]);
     }
 
     #[test]
@@ -287,20 +351,20 @@ mod tests {
         assert!(count(&slots) > 1 << 30);
         let a = plan(&p, &slots, 40, 9);
         assert!(!a.complete);
-        assert_eq!(a.states.len(), 40);
-        let distinct: HashSet<_> = a.states.iter().collect();
+        let a = a.all();
+        assert_eq!(a.len(), 40);
+        let distinct: HashSet<_> = a.iter().collect();
         assert_eq!(distinct.len(), 40);
-        assert!(a.states[0].iter().all(|d| *d == 0));
+        assert!(a[0].iter().all(|d| *d == 0));
         let full: Vec<u32> = slots.iter().map(Slot::full).collect();
-        assert_eq!(a.states[1], full);
+        assert_eq!(a[1], full);
         assert!(
-            a.states
-                .iter()
+            a.iter()
                 .all(|s| s.iter().zip(&slots).all(|(d, sl)| *d < sl.radix()))
         );
         // Same inputs, same plan; another seed, another tail.
-        assert_eq!(plan(&p, &slots, 40, 9).states, a.states);
-        assert_ne!(plan(&p, &slots, 40, 10).states, a.states);
+        assert_eq!(plan(&p, &slots, 40, 9).all(), a);
+        assert_ne!(plan(&p, &slots, 40, 10).all(), a);
     }
 
     #[test]
@@ -308,7 +372,7 @@ mod tests {
         let m = Model::strict().block(4);
         let p = pending(&m, &[(0, 64), (64, 64)]);
         let slots = p.slots(&m);
-        let a = plan(&p, &slots, 64, 1);
+        let a = plan(&p, &slots, 64, 1).all();
         // Blocks 16..32 belong to the second write: first block kept, rest lost,
         // everything of the first write kept.
         let want: Vec<u32> = slots
@@ -318,6 +382,37 @@ mod tests {
                 _ => s.full(),
             })
             .collect();
-        assert!(a.states.contains(&want));
+        assert!(a.contains(&want));
+    }
+
+    #[test]
+    fn test_a_complete_plan_of_a_billion_states_stores_none_of_them() {
+        let m = Model::strict().block(4);
+        // 30 blocks and a length: 31 lengths times 2^30 block choices.
+        let p = pending(&m, &[(0, 120)]);
+        let slots = p.slots(&m);
+        let total = count(&slots);
+        assert!(total > 1 << 30);
+        let plan = plan(&p, &slots, usize::MAX, 1);
+        assert!(plan.complete);
+        assert_eq!(plan.len() as u128, total);
+        // The first is everything lost, the last everything kept.
+        assert!(plan.get(0).unwrap().iter().all(|d| *d == 0));
+        let full: Vec<u32> = slots.iter().map(Slot::full).collect();
+        assert_eq!(plan.get(plan.len() - 1).unwrap(), full);
+        assert_eq!(plan.get(plan.len()), None);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "builds 65,536 states")]
+    fn test_a_sample_has_a_limit_of_its_own() {
+        let m = Model::strict().block(4);
+        // More states than a usize counts.
+        let p = pending(&m, &[(0, 400)]);
+        let slots = p.slots(&m);
+        assert!(count(&slots) > u128::from(u64::MAX));
+        let plan = plan(&p, &slots, usize::MAX, 1);
+        assert!(!plan.complete);
+        assert_eq!(plan.len(), SAMPLED_MOST);
     }
 }

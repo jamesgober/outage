@@ -406,7 +406,7 @@ fn test_kernel_recovery_that_empties_its_journal_first_is_caught_by_a_second_cra
         "{failure}"
     );
     let second = failure
-        .during_recovery()
+        .recovery_crash()
         .expect("the failure needs the second crash");
     assert!(second.operations() > 0, "{failure}");
     assert!(failure.kept_at().is_some_and(Path::exists));

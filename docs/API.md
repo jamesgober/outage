@@ -177,7 +177,9 @@ let result = Outage::new()
     .run(workload, check);
 ```
 
-With `kernel`, `model` and `budget` do not apply; the kernel backend has its own settings on `Kernel`. `recovery`, `without_recovery_crashes` and `seed` apply to both. `replay` is for the in-process backend.
+With `kernel`, the file system decides what a crash keeps, and the backend has its own limits on `Kernel`. A `model`, a `budget` or a `replay` set next to `kernel` (to anything but the default) stops the run with `Error::Unsupported`, since a run that ignored it would look like it had not. `recovery`, `without_recovery_crashes` and `seed` apply to both backends.
+
+**Threads.** The workload and the check must join the threads they start before they return. Every crash state is put at the directory the workload ran in, so a thread left running keeps reaching that path, and what it writes lands in whichever state is being checked. A handle from before the crash is cut off and fails every call; a path is not.
 
 **Crashes during recovery.** When the check passes on a crash state, the operations it did there were recorded. outage cuts them like the workload's: after each of recovery's writes, length changes and name changes it builds the states a second crash could leave, and runs the check on each with the same acknowledgements. For `recovery(budget)`, `per_point` bounds the states at one crash point inside recovery and `total` bounds these checks over the run, spread evenly over the workload's crash states. One level: the recovery after the second crash is not cut again. A check that only reads has nothing to cut.
 
@@ -222,7 +224,7 @@ acks.push(Ack::Replaced { to: 7 });
 | `Budget::exhaustive()` | No limit: every state of the model at every crash point |
 | `per_point()`, `total()` | The limits |
 
-A crash point with no more than `per_point` states has all of them checked. The number of states at a crash point is the product of the choices there and grows with every unsynced block, so `exhaustive()` is for small workloads.
+A crash point with no more than `per_point` states has all of them checked. One with more is sampled, `per_point` states and never more than 65,536. The number of states at a crash point is the product of the choices there and grows with every unsynced block, so `exhaustive()` is for small workloads.
 
 ### `Model` and `Names`
 
@@ -295,9 +297,14 @@ What a run that found no failure covered. Fields:
 |---|---|
 | `message()` | What the check returned, or its panic message |
 | `point()` | The crash point: the crash happens just after this recorded operation (from 0) |
+| `operation()` | That operation, as the report prints it |
+| `operations()` | How many operations the workload recorded in all (kernel backend: entries in its log) |
 | `acknowledged()` | How many acknowledgements preceded the crash |
 | `lost()` | One line per loss: a write lost or torn, a length not updated, a name change not made durable. With a second crash, what the first one took |
-| `during_recovery()` | The second crash, when the failure needs one: a [`RecoveryCrash`](#recoverycrash) |
+| `trace()` | The recorded operations up to the crash, one line each, with what became of each (the last forty of a long record) |
+| `seed()` | The seed of the run |
+| `rules()` | The rules the run was under, as the report prints them |
+| `recovery_crash()` | The second crash, when the failure needs one: a [`RecoveryCrash`](#recoverycrash) |
 | `replay()` | The state as first found, for `Outage::replay`; `None` on the kernel backend |
 | `image()` | The failing disk (in-process backend); after a second crash, the disk that one left |
 | `kept_at()` | Where the failing device image was kept (kernel backend); after a second crash, the image that one left |
@@ -311,12 +318,14 @@ The second crash of a failure that needs two. The first crash left a state the c
 | Method | Returns |
 |---|---|
 | `point()` | The second crash point: just after this operation of recovery (from 0). On the kernel backend, this entry of recovery's log |
+| `operation()` | That operation, as the report prints it |
 | `operations()` | How many operations recovery did on the first state when nothing cut it (kernel backend: entries logged) |
+| `trace()` | Recovery's operations up to the second crash, one line each |
 | `lost()` | One line per loss among recovery's own pending operations |
 
 ```rust
 if let Err(outage::Error::Failed(failure)) = result {
-    if let Some(second) = failure.during_recovery() {
+    if let Some(second) = failure.recovery_crash() {
         eprintln!("recovery was cut after its operation {}", second.point());
     }
 }
@@ -331,7 +340,7 @@ One crash state of a run by number. A `Failure` gives one and prints it as the c
 | `Replay::new(point, state)` | State number `state` at crash point `point` of the workload |
 | `during_recovery(point, state)` | The state a second crash leaves: recovery ran on the first state and was cut after its own operation `point`, in state number `state` there |
 | `point()`, `state()` | The crash point and the state's number there |
-| `recovery()` | The second crash as `(point, state)`, if there is one |
+| `recovery_crash()` | The second crash as `(point, state)`, if there is one |
 
 `Display` prints the expression, for example `Replay::new(7, 0).during_recovery(1, 4)`.
 
@@ -360,6 +369,7 @@ A stand-in for the part of `std::fs` that storage code uses. A path under a simu
 | `open`, `create`, `create_new`, `options` | yes |
 | `sync_all`, `sync_data` | yes; on a simulated disk a directory handle syncs that directory's names, and the two calls are the same |
 | `set_len`, `metadata`, `try_clone` | yes |
+| `set_modified` | yes on a real path; on a simulated disk it succeeds and nothing is recorded |
 | `Read`, `Write`, `Seek` for `File` and `&File` | yes |
 | `std::os::unix::fs::FileExt` (`read_at`, `write_at`, ...) | yes, on Unix |
 | `std::os::windows::fs::FileExt` (`seek_read`, `seek_write`) | yes, on Windows |
@@ -367,20 +377,24 @@ A stand-in for the part of `std::fs` that storage code uses. A path under a simu
 
 ### `OpenOptions`
 
-`new`, `read`, `write`, `append`, `truncate`, `create`, `create_new`, `open`, as in `std`. Platform extensions (`custom_flags`, `mode`, `share_mode`) are not provided.
+`new`, `read`, `write`, `append`, `truncate`, `create`, `create_new`, `open`, as in `std`, the combinations `std` refuses included (`append` with `truncate`, `truncate` or `create` without write access).
+
+`std::os::unix::fs::OpenOptionsExt` (`mode`, `custom_flags`) and `std::os::windows::fs::OpenOptionsExt` (`access_mode`, `share_mode`, `custom_flags`, `attributes`, `security_qos_flags`) are implemented. On a real path they are passed on. A simulated disk keeps no permissions and has no flags, so there they are ignored: `O_APPEND` or `O_DIRECT` given as a custom flag does nothing.
 
 ### `Metadata`, `FileType`, `ReadDir`, `DirEntry`
 
 This module's own types.
 
-- `Metadata`: `len()`, `is_dir()`, `is_file()`, `file_type()`.
-- `FileType`: `is_dir()`, `is_file()`.
+- `Metadata`: `len()`, `is_dir()`, `is_file()`, `is_symlink()`, `file_type()`, and `modified()`, `accessed()`, `created()`. A simulated disk keeps no times: the three answer `ErrorKind::Unsupported` there.
+- `FileType`: `is_dir()`, `is_file()`, `is_symlink()`.
 - `ReadDir`: an iterator of `io::Result<DirEntry>`; on a simulated disk in name order.
 - `DirEntry`: `path()`, `file_name()`, `metadata()`, `file_type()`.
 
 ### Functions
 
-`read_dir`, `metadata`, `exists`, `create_dir`, `create_dir_all`, `remove_file`, `remove_dir`, `remove_dir_all`, `rename`, `read`, `read_to_string`, `write`, `copy`, each as in `std::fs`.
+`read_dir`, `metadata`, `symlink_metadata`, `exists`, `canonicalize`, `create_dir`, `create_dir_all`, `remove_file`, `remove_dir`, `remove_dir_all`, `rename`, `read`, `read_to_string`, `write`, `copy`, `hard_link`, `read_link`, each as in `std::fs` on a real path.
+
+On a simulated disk there are no links: `symlink_metadata` is `metadata`, `canonicalize` resolves `.` and `..` and checks that the path exists, `read_link` answers `InvalidInput`, and `hard_link` answers `Unsupported`.
 
 `rename` between a simulated disk and another file system is refused with `ErrorKind::CrossesDevices`.
 
@@ -388,9 +402,17 @@ This module's own types.
 
 - On a simulated disk a directory can be opened with `File::open` on every host, so that it can be synced.
 - The simulated disk has POSIX name rules on every host.
-- Links, permissions, timestamps and locks are not provided.
+- A simulated disk has no links and keeps no times, no permissions and no open flags.
+- Permissions (`set_permissions`, `Metadata::permissions`) and locks (`File::lock` and the rest) are not here. Code that needs them keeps calling `std::fs` for those, and outage does not see it.
+- There is no way from a `File` to the `std::fs::File` or the descriptor under it (`AsFd`, `AsRawFd`, `AsHandle`): a file on a simulated disk has none.
 - `Path::exists`, `Path::is_dir` and `Path::metadata` call `std::fs` directly; use `fs::exists` and `fs::metadata`.
 - A handle from before a crash fails every later operation.
+
+### Paths
+
+A path is on a simulated disk when it starts with the directory the workload and the check were given. That directory is absolute, so a relative path is never on one and goes to the real file system, as does any path the store built some other way. On Windows the `\\?\` form of a path under that directory is taken as the same path.
+
+A `..` is resolved by name, and one that would leave the simulated disk stays at its root. Names are compared as UTF-8; a name that is not valid UTF-8 is compared after a lossy conversion, so keep test names valid.
 
 ---
 
@@ -415,9 +437,11 @@ Points fire in the workload and not in the check. While the check closure runs, 
 | Function | Points fire on | Notes |
 |---|---|---|
 | `scope()` | the calling thread only | Tests running in parallel do not see each other's points |
-| `global_scope()` | every thread | Only one exists at a time; a second call waits for the first to be dropped |
+| `global_scope()` | every thread of the process | Only one exists at a time; a second call waits for the first to be dropped, and panics on the thread that already holds it |
 
 `Scope::arm(name, when, action)` arms a point; `Scope::hits(name)` is how many times it was reached since. Dropping the scope disarms its points.
+
+A global scope reaches other tests that run at the same time. A test that arms one of the built-in `outage.fs.*` points globally belongs in a test binary of its own, or in one run with `--test-threads=1`. When a thread's own point and a global point have the same name, both count the hit and the thread's own decides what happens.
 
 ```rust
 use outage::failpoint::{self, Action, When};

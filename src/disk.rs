@@ -816,6 +816,15 @@ pub(crate) fn find(path: &Path) -> Option<(Arc<Disk>, Vec<String>)> {
     if MOUNTED.load(Ordering::Acquire) == 0 {
         return None;
     }
+    // On Windows `\\?\C:\dir` names the same file as `C:\dir`.
+    #[cfg(windows)]
+    let plain = path
+        .to_str()
+        .and_then(|s| s.strip_prefix(r"\\?\"))
+        .filter(|rest| !rest.starts_with("UNC"))
+        .map(PathBuf::from);
+    #[cfg(windows)]
+    let path = plain.as_deref().unwrap_or(path);
     let disks = DISKS.read().unwrap_or_else(PoisonError::into_inner);
     for disk in disks.iter() {
         let Ok(below) = path.strip_prefix(&disk.root) else {

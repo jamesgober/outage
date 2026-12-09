@@ -82,7 +82,7 @@ use crate::run::{Acks, Budget, Error, Report};
 /// # let _ = kernel;
 /// assert_ne!(FileSystem::Xfs, FileSystem::Ext4);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FileSystem {
     /// ext4, 4096-byte blocks.
@@ -92,7 +92,7 @@ pub enum FileSystem {
 }
 
 /// What a failing device refuses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Fails {
     Writes,
     Everything,
@@ -125,7 +125,7 @@ pub(crate) enum Fails {
 /// let fault = Fault::writes(5).until(7);
 /// # let _ = fault;
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Fault {
     pub(crate) fails: Fails,
     pub(crate) after: usize,
@@ -215,7 +215,7 @@ impl Fault {
 ///     .subsets(64);
 /// assert_eq!(kernel.mount_point(), std::path::Path::new("/mnt/outage"));
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 // Off Linux the backend refuses to run, and reads none of this.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct Kernel {

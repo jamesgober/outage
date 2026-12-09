@@ -49,6 +49,19 @@ no longer cost their whole size at every crash state.
   the first round where a careful store fails, a run is not repeatable, a
   failure does not replay, or a run that checked every state missed the
   bug. `cargo run --release --example soak -- --seconds 600`.
+- `Failure::operations()`, `operation()`, `trace()`, `seed()` and `rules()`,
+  and `RecoveryCrash::operation()` and `trace()`: the rest of what the
+  report prints, as values.
+- More of `std::fs` in `outage::fs`, so that swapping the import compiles
+  for more stores: `canonicalize`, `symlink_metadata`, `hard_link`,
+  `read_link`, `File::set_modified`, `Metadata::modified`, `accessed`,
+  `created` and `is_symlink`, `FileType::is_symlink`, and the platform's
+  `OpenOptionsExt` on `OpenOptions`. On a real path each is the `std` call.
+  A simulated disk has no links, times, permissions or open flags; the API
+  reference says what each one answers there.
+- `Model` is `Copy`, and `Model`, `Names`, `Budget`, `Replay`, `Fault`,
+  `FileSystem`, `Kernel` and `Replayer` are `Hash`. `Kernel` and `Replayer`
+  are `PartialEq` and `Eq`.
 
 ### Changed
 
@@ -82,6 +95,17 @@ no longer cost their whole size at every crash state.
   On my machine a store of 64 MiB went from 6 states a second to 497 with a
   check that reads the whole file, and to 5,433 with a check that reads the
   tail of it. `benches/states.rs` prints the table.
+- `Failure::during_recovery()` is `Failure::recovery_crash()`, and
+  `Replay::recovery()` is `Replay::recovery_crash()`. `during_recovery`
+  is now only the builder on `Replay`, and `recovery` only the setting on
+  `Outage`. Migration: rename the two calls.
+- On the kernel backend, a `model`, a `budget` or a `replay` set to
+  anything but its default now stops the run with `Error::Unsupported`.
+  They were ignored there, so a run looked like it had used them.
+  Migration: take the call off the kernel run; the kernel backend's limits
+  are on `Kernel`.
+- `failpoint::global_scope()` panics on a thread that already holds the
+  global scope. It used to wait for itself and never return.
 
 ### Fixed
 
@@ -135,6 +159,18 @@ no longer cost their whole size at every crash state.
 - The line a failure prints to check it again says to add the run's model
   and budgets. With a model or a budget of its own the line alone named
   another state.
+- A run with a large `per_point` no longer lists every state of a crash
+  point before it checks the first. `Budget::exhaustive()` on a crash point
+  with thirty unsynced blocks used to build a thousand million states in
+  memory; they are now counted through. A sampled crash point holds at
+  most 65,536 states.
+- On a simulated disk `OpenOptions` refuses `append` with `truncate`, as
+  `std` does.
+- On Windows the `\?\` form of a path under a simulated disk is served by
+  the disk. It used to go to the real file system and fail.
+- A failpoint reached from a destructor while its thread is ending no
+  longer panics, and a global point counts a hit that the thread's own
+  point of the same name decided.
 
 ## [0.4.0] - 2026-12-09
 

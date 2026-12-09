@@ -44,7 +44,7 @@ use crate::{
 /// assert_eq!(Model::ordered().names(), Names::Ordered);
 /// assert!(ordered.run(workload, check).is_ok());
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Names {
     /// Only when the directory holding the name is synced (for a rename, the
@@ -90,7 +90,7 @@ pub enum Names {
 /// assert!(!model.stale_bytes());
 /// assert!(model.stale(true).stale_bytes());
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Model {
     block: u32,
     names: Names,

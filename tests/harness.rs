@@ -578,7 +578,7 @@ fn test_a_check_that_trips_over_its_own_interrupted_run_is_reported_as_such() {
     let Err(Error::Failed(failure)) = outage::check(workload, check) else {
         panic!("the stale lock must be found");
     };
-    let second = failure.during_recovery().expect("a second crash");
+    let second = failure.recovery_crash().expect("a second crash");
     assert_eq!(second.point(), 0);
     assert_eq!(second.operations(), 1);
     assert!(second.lost().is_empty(), "{failure}");
@@ -1101,5 +1101,45 @@ fn test_a_failure_with_hundreds_of_losses_is_reduced_to_the_one_that_matters() {
             );
         }
         other => panic!("the missing sync was not found: {other:?}"),
+    }
+}
+
+/// The kernel backend takes its rules from the file system. A model, a
+/// budget or a replay set next to it would be ignored, so the run stops.
+#[test]
+fn test_a_setting_the_kernel_backend_cannot_honour_is_an_error() {
+    use outage::kernel::Kernel;
+
+    let kernel = || Kernel::new("outage-no-such-work", "outage-no-such-mount");
+    let cases = [
+        (Outage::new().model(Model::ordered()), "takes no model"),
+        (Outage::new().budget(Budget::new(8, 100)), "takes no budget"),
+        (Outage::new().replay(Replay::new(0, 0)), "takes no replay"),
+    ];
+    for (outage, expected) in cases {
+        let ran = std::cell::Cell::new(false);
+        let result = outage.kernel(kernel()).run(
+            |_: &Path, _: &mut Acks<()>| {
+                ran.set(true);
+                Ok::<(), String>(())
+            },
+            |_: &Path, _: &[()]| Ok::<(), String>(()),
+        );
+        match result {
+            Err(Error::Unsupported(why)) => assert!(why.contains(expected), "{why}"),
+            other => panic!("expected a refusal that it {expected}, got {other:?}"),
+        }
+        assert!(!ran.get(), "the workload ran");
+    }
+    // The defaults, set by hand, are not a mistake.
+    let plain = Outage::new()
+        .model(Model::default())
+        .budget(Budget::default());
+    let result = plain.kernel(kernel()).run(
+        |_: &Path, _: &mut Acks<()>| Err::<(), &str>("stop here"),
+        |_: &Path, _: &[()]| Ok::<(), String>(()),
+    );
+    if let Err(Error::Unsupported(why)) = result {
+        assert!(!why.contains("takes no"), "{why}");
     }
 }

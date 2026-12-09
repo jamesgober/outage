@@ -34,10 +34,14 @@
 //!   fails as it does in `std`.
 //! - The simulated disk has POSIX name rules on every host: renaming over an
 //!   open file and removing an open file succeed.
-//! - [`Metadata`] and [`FileType`] are this module's own types and carry the
-//!   length and the kind only.
-//! - Links, permissions, timestamps and locks are not here. Code that needs
-//!   them keeps calling `std::fs` for those and outage does not see it.
+//! - [`Metadata`] and [`FileType`] are this module's own types. They carry
+//!   the length, the kind and, for a real path, the times.
+//! - A simulated disk has no links and keeps no times, no permissions and
+//!   no open flags. [`hard_link`] and the times of a [`Metadata`] answer
+//!   [`io::ErrorKind::Unsupported`] there, and the platform's `OpenOptionsExt`
+//!   settings are ignored.
+//! - Permissions and locks are not here. Code that needs them keeps calling
+//!   `std::fs` for those and outage does not see it.
 //! - `Path::exists`, `Path::is_dir` and `Path::metadata` call `std::fs`
 //!   directly and never see a simulated disk. Use [`exists`] and
 //!   [`metadata`].
@@ -50,6 +54,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::SystemTime,
 };
 
 use crate::disk::{self, Disk, Ino, OpenHow};
@@ -380,6 +385,38 @@ impl File {
         }
     }
 
+    /// Sets the file's modified time, as [`std::fs::File::set_modified`]. A
+    /// simulated disk keeps no times: there the call succeeds and nothing is
+    /// recorded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::{Duration, SystemTime};
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-file-set-modified-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// let file = fs::File::create(dir.join("a"))?;
+    /// let then = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    /// file.set_modified(then)?;
+    /// assert_eq!(file.metadata()?.modified()?, then);
+    /// # drop(file);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The real file system's error.
+    pub fn set_modified(&self, time: SystemTime) -> io::Result<()> {
+        match &self.0 {
+            Inner::Real(f) => f.set_modified(time),
+            Inner::Sim(_) => Ok(()),
+        }
+    }
+
     /// The file's length and kind.
     ///
     /// # Examples
@@ -549,9 +586,12 @@ impl std::os::windows::fs::FileExt for File {
 
 /// How a file is opened, as [`std::fs::OpenOptions`].
 ///
-/// Platform extensions (`custom_flags`, `mode`, `share_mode`) are not here:
-/// code that needs them, for direct I/O say, keeps `std::fs::OpenOptions`
-/// for that open and outage does not see the file.
+/// The platform's extension trait is here too
+/// (`std::os::unix::fs::OpenOptionsExt`,
+/// `std::os::windows::fs::OpenOptionsExt`). Its settings go to the real file
+/// system unchanged. A simulated disk keeps no permissions and has no flags,
+/// so there they are ignored: a file opened for direct I/O, say, is served
+/// like any other.
 ///
 /// # Examples
 ///
@@ -582,6 +622,75 @@ pub struct OpenOptions {
     truncate: bool,
     create: bool,
     create_new: bool,
+    platform: Platform,
+}
+
+/// The platform's own open settings, kept as given. A real open hands them
+/// to `std::fs::OpenOptions`; a simulated disk ignores them.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, Default)]
+struct Platform {
+    mode: Option<u32>,
+    custom_flags: Option<i32>,
+}
+
+#[cfg(unix)]
+impl Platform {
+    fn apply(self, real: &mut std::fs::OpenOptions) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        if let Some(mode) = self.mode {
+            let _ = real.mode(mode);
+        }
+        if let Some(flags) = self.custom_flags {
+            let _ = real.custom_flags(flags);
+        }
+    }
+}
+
+/// The platform's own open settings, kept as given. A real open hands them
+/// to `std::fs::OpenOptions`; a simulated disk ignores them.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, Default)]
+struct Platform {
+    access_mode: Option<u32>,
+    share_mode: Option<u32>,
+    custom_flags: Option<u32>,
+    attributes: Option<u32>,
+    security_qos_flags: Option<u32>,
+}
+
+#[cfg(windows)]
+impl Platform {
+    fn apply(self, real: &mut std::fs::OpenOptions) {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        if let Some(access) = self.access_mode {
+            let _ = real.access_mode(access);
+        }
+        if let Some(share) = self.share_mode {
+            let _ = real.share_mode(share);
+        }
+        if let Some(flags) = self.custom_flags {
+            let _ = real.custom_flags(flags);
+        }
+        if let Some(attributes) = self.attributes {
+            let _ = real.attributes(attributes);
+        }
+        if let Some(flags) = self.security_qos_flags {
+            let _ = real.security_qos_flags(flags);
+        }
+    }
+}
+
+/// No open settings of its own on this platform.
+#[cfg(not(any(unix, windows)))]
+#[derive(Debug, Clone, Copy, Default)]
+struct Platform;
+
+#[cfg(not(any(unix, windows)))]
+impl Platform {
+    fn apply(self, _real: &mut std::fs::OpenOptions) {}
 }
 
 impl OpenOptions {
@@ -794,6 +903,7 @@ impl OpenOptions {
                 .truncate(self.truncate)
                 .create(self.create)
                 .create_new(self.create_new);
+            self.platform.apply(&mut real);
             return real.open(path).map(|f| File(Inner::Real(f)));
         };
         let write = self.write || self.append;
@@ -801,6 +911,14 @@ impl OpenOptions {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "outage: creating or truncating needs write or append access",
+            ));
+        }
+        // As `std`: `create_new` makes the file, so there is nothing to empty
+        // and `truncate` is not looked at.
+        if self.append && self.truncate && !self.create_new {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "outage: a file cannot be opened to append and be truncated",
             ));
         }
         if !self.read && !write {
@@ -834,9 +952,99 @@ impl OpenOptions {
     }
 }
 
+/// The Unix open settings, as on [`std::fs::OpenOptions`]. A real path gets
+/// them unchanged. A simulated disk keeps no permissions and has no flags,
+/// so there they are ignored.
+///
+/// # Examples
+///
+/// ```
+/// use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir()
+///     .join(format!("outage-doc-open-options-ext-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::OpenOptions::new()
+///     .write(true)
+///     .create_new(true)
+///     .mode(0o600)
+///     .open(dir.join("a"))?;
+/// // Nobody but the owner can read the new file.
+/// let mode = std::fs::metadata(dir.join("a"))?.permissions().mode();
+/// assert_eq!(mode & 0o077, 0);
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+#[cfg(unix)]
+impl std::os::unix::fs::OpenOptionsExt for OpenOptions {
+    fn mode(&mut self, mode: u32) -> &mut Self {
+        self.platform.mode = Some(mode);
+        self
+    }
+
+    fn custom_flags(&mut self, flags: i32) -> &mut Self {
+        self.platform.custom_flags = Some(flags);
+        self
+    }
+}
+
+/// The Windows open settings, as on [`std::fs::OpenOptions`]. A real path
+/// gets them unchanged. A simulated disk keeps no permissions and has no
+/// flags, so there they are ignored.
+///
+/// # Examples
+///
+/// ```
+/// use std::os::windows::fs::OpenOptionsExt;
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir()
+///     .join(format!("outage-doc-open-options-ext-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// // Share mode zero: nothing else opens the file while this handle lives.
+/// let file = fs::OpenOptions::new()
+///     .write(true)
+///     .create_new(true)
+///     .share_mode(0)
+///     .open(dir.join("a"))?;
+/// assert!(fs::File::open(dir.join("a")).is_err());
+/// drop(file);
+/// assert!(fs::File::open(dir.join("a")).is_ok());
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+#[cfg(windows)]
+impl std::os::windows::fs::OpenOptionsExt for OpenOptions {
+    fn access_mode(&mut self, access: u32) -> &mut Self {
+        self.platform.access_mode = Some(access);
+        self
+    }
+
+    fn share_mode(&mut self, val: u32) -> &mut Self {
+        self.platform.share_mode = Some(val);
+        self
+    }
+
+    fn custom_flags(&mut self, flags: u32) -> &mut Self {
+        self.platform.custom_flags = Some(flags);
+        self
+    }
+
+    fn attributes(&mut self, val: u32) -> &mut Self {
+        self.platform.attributes = Some(val);
+        self
+    }
+
+    fn security_qos_flags(&mut self, flags: u32) -> &mut Self {
+        self.platform.security_qos_flags = Some(flags);
+        self
+    }
+}
+
 // ----- metadata and directories ----------------------------------------------------
 
-/// A file's or directory's length and kind.
+/// A file's or directory's length and kind and, for a real path, its times.
 ///
 /// # Examples
 ///
@@ -856,7 +1064,18 @@ impl OpenOptions {
 pub struct Metadata {
     is_dir: bool,
     is_file: bool,
+    is_symlink: bool,
     len: u64,
+    /// `None` on a simulated disk, which keeps no times.
+    times: Option<Times>,
+}
+
+/// A real file's times as the platform gave them; `None` for one it has not.
+#[derive(Debug, Clone, Copy)]
+struct Times {
+    modified: Option<SystemTime>,
+    accessed: Option<SystemTime>,
+    created: Option<SystemTime>,
 }
 
 impl Metadata {
@@ -864,7 +1083,13 @@ impl Metadata {
         Self {
             is_dir: m.is_dir(),
             is_file: m.is_file(),
+            is_symlink: m.is_symlink(),
             len: m.len(),
+            times: Some(Times {
+                modified: m.modified().ok(),
+                accessed: m.accessed().ok(),
+                created: m.created().ok(),
+            }),
         }
     }
 
@@ -873,8 +1098,26 @@ impl Metadata {
         Self {
             is_dir,
             is_file: !is_dir,
+            is_symlink: false,
             len,
+            times: None,
         }
+    }
+
+    /// One of the times, picked by `of`; `what` names it in the error.
+    fn time(&self, what: &str, of: fn(&Times) -> Option<SystemTime>) -> io::Result<SystemTime> {
+        let Some(times) = &self.times else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "outage: a simulated disk keeps no times",
+            ));
+        };
+        of(times).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("outage: this platform gave no {what} time"),
+            )
+        })
     }
 
     /// The length in bytes (zero for a directory on a simulated disk).
@@ -960,7 +1203,107 @@ impl Metadata {
         FileType {
             is_dir: self.is_dir,
             is_file: self.is_file,
+            is_symlink: self.is_symlink,
         }
+    }
+
+    /// Whether this is a symbolic link, as [`std::fs::Metadata::is_symlink`].
+    /// Only [`symlink_metadata`] and a directory entry can say yes; nothing
+    /// on a simulated disk is a link.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-metadata-is-symlink-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// assert!(!fs::symlink_metadata(dir.join("a"))?.is_symlink());
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub fn is_symlink(&self) -> bool {
+        self.is_symlink
+    }
+
+    /// When the file was last changed, as [`std::fs::Metadata::modified`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-metadata-modified-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// let modified = fs::metadata(dir.join("a"))?.modified()?;
+    /// assert_eq!(modified, std::fs::metadata(dir.join("a"))?.modified()?);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::Unsupported`] on a simulated disk, which keeps no
+    /// times, and where the platform has no such time.
+    pub fn modified(&self) -> io::Result<SystemTime> {
+        self.time("modified", |t| t.modified)
+    }
+
+    /// When the file was last read, as [`std::fs::Metadata::accessed`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::SystemTime;
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-metadata-accessed-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// let accessed = fs::metadata(dir.join("a"))?.accessed()?;
+    /// assert!(accessed > SystemTime::UNIX_EPOCH);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::Unsupported`] on a simulated disk, which keeps no
+    /// times, and where the platform has no such time.
+    pub fn accessed(&self) -> io::Result<SystemTime> {
+        self.time("accessed", |t| t.accessed)
+    }
+
+    /// When the file was made, as [`std::fs::Metadata::created`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-metadata-created-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// // Not every platform and file system keeps this time.
+    /// let created = fs::metadata(dir.join("a"))?.created().ok();
+    /// assert_eq!(created, std::fs::metadata(dir.join("a"))?.created().ok());
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::Unsupported`] on a simulated disk, which keeps no
+    /// times, and where the platform or the file system has no such time.
+    pub fn created(&self) -> io::Result<SystemTime> {
+        self.time("created", |t| t.created)
     }
 }
 
@@ -984,6 +1327,7 @@ impl Metadata {
 pub struct FileType {
     is_dir: bool,
     is_file: bool,
+    is_symlink: bool,
 }
 
 impl FileType {
@@ -1024,6 +1368,28 @@ impl FileType {
     #[must_use]
     pub fn is_file(&self) -> bool {
         self.is_file
+    }
+
+    /// Whether this is a symbolic link, as [`std::fs::FileType::is_symlink`].
+    /// Nothing on a simulated disk is a link.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use outage::fs;
+    ///
+    /// # let dir = std::env::temp_dir()
+    /// #     .join(format!("outage-doc-file-type-is-symlink-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// fs::write(dir.join("a"), b"hello")?;
+    /// let entry = fs::read_dir(&dir)?.next().expect("one entry")?;
+    /// assert!(!entry.file_type()?.is_symlink());
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub fn is_symlink(&self) -> bool {
+        self.is_symlink
     }
 }
 
@@ -1266,6 +1632,37 @@ pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
     }
 }
 
+/// As [`metadata`], but a symbolic link is described itself and not
+/// followed, as [`std::fs::symlink_metadata`]. A simulated disk has no
+/// links, so there the two are the same.
+///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir()
+///     .join(format!("outage-doc-fs-symlink-metadata-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::write(dir.join("a"), b"hello")?;
+/// let meta = fs::symlink_metadata(dir.join("a"))?;
+/// assert!(meta.is_file());
+/// assert!(!meta.is_symlink());
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// The path does not exist.
+pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
+    let path = path.as_ref();
+    match disk::find(path) {
+        None => std::fs::symlink_metadata(path).map(Metadata::real),
+        Some(_) => metadata(path),
+    }
+}
+
 /// Whether `path` names something, as [`std::fs::exists`]. Use this instead
 /// of `Path::exists`, which never sees a simulated disk.
 ///
@@ -1294,6 +1691,43 @@ pub fn exists<P: AsRef<Path>>(path: P) -> io::Result<bool> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         },
+    }
+}
+
+/// The absolute path of what `path` names, with `.`, `..` and links
+/// resolved, as [`std::fs::canonicalize`]. A simulated disk has no links:
+/// there the answer is the path below the disk's directory with `.` and
+/// `..` resolved, and it is still a path on that disk.
+///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir()
+///     .join(format!("outage-doc-fs-canonicalize-{}", std::process::id()));
+/// fs::create_dir_all(dir.join("sub"))?;
+/// fs::write(dir.join("a"), b"hello")?;
+/// let plain = fs::canonicalize(dir.join("a"))?;
+/// assert!(plain.is_absolute());
+/// assert_eq!(fs::canonicalize(dir.join("sub").join("..").join("a"))?, plain);
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// The path does not exist.
+pub fn canonicalize<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
+    let path = path.as_ref();
+    match disk::find(path) {
+        None => std::fs::canonicalize(path),
+        Some((disk, parts)) => {
+            let _ = disk.stat(&parts)?;
+            let mut resolved = disk.root.clone();
+            resolved.extend(&parts);
+            Ok(resolved)
+        }
     }
 }
 
@@ -1578,6 +2012,74 @@ pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<u64> {
     let bytes = read(from)?;
     write(to, &bytes)?;
     Ok(bytes.len() as u64)
+}
+
+/// Gives a file a second name, as [`std::fs::hard_link`]. A simulated disk
+/// has no hard links and refuses.
+///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir().join(format!("outage-doc-fs-hard-link-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::write(dir.join("a"), b"hello")?;
+/// fs::hard_link(dir.join("a"), dir.join("b"))?;
+/// assert_eq!(fs::read(dir.join("b"))?, b"hello");
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// The original does not exist, or the new name is taken. With either path
+/// on a simulated disk, [`io::ErrorKind::Unsupported`].
+pub fn hard_link<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> io::Result<()> {
+    let (original, link) = (original.as_ref(), link.as_ref());
+    if disk::find(original).is_none() && disk::find(link).is_none() {
+        return std::fs::hard_link(original, link);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "outage: a simulated disk has no hard links",
+    ))
+}
+
+/// Where a symbolic link points, as [`std::fs::read_link`]. Nothing on a
+/// simulated disk is a link, so there the call fails for every path.
+///
+/// # Examples
+///
+/// ```
+/// use outage::fs;
+///
+/// let dir = std::env::temp_dir().join(format!("outage-doc-fs-read-link-{}", std::process::id()));
+/// fs::create_dir_all(&dir)?;
+/// fs::write(dir.join("a"), b"hello")?;
+/// // A plain file is not a link.
+/// assert!(fs::read_link(dir.join("a")).is_err());
+/// fs::remove_dir_all(&dir)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// The path does not exist, or is not a link. On a simulated disk that is
+/// [`io::ErrorKind::NotFound`] for a missing path and
+/// [`io::ErrorKind::InvalidInput`] for any other.
+pub fn read_link<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
+    let path = path.as_ref();
+    match disk::find(path) {
+        None => std::fs::read_link(path),
+        Some((disk, parts)) => {
+            let _ = disk.stat(&parts)?;
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "outage: not a link; a simulated disk has none",
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
