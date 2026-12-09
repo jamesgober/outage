@@ -123,7 +123,7 @@ A file sync fails here when a test arms the failpoint `outage.fs.sync`. What hap
 
 A dropped block is settled the ordinary way if the program writes to it again and syncs: the block then goes to the disk whole, with what was dropped in it. The file's length is settled by the next sync that has something to write.
 
-This is what Linux does with a failed writeback: the pages are marked clean. The kernel backend showed it on a real device in CI, on XFS, kernel 7.0: with the device failing, `fsync` returned an error; with the device back, the same `fsync` returned `Ok` and the block still held the old value.
+This is what Linux does with a failed writeback: the pages are marked clean. The kernel backend showed it on a real device in CI, on ext4 and on XFS, kernel 7.0: with the device failing, `fsync` returned an error; with the device back, the same `fsync` returned `Ok` and the block still held the old value.
 
 **Off.** The writes stay pending and the next successful sync makes them durable, as on a system that keeps the pages dirty.
 
