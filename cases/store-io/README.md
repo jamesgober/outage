@@ -9,6 +9,10 @@ cargo run --manifest-path cases/store-io/Cargo.toml -- dry
 # Every crash state. Linux, root or passwordless sudo, the dm-log-writes module.
 cargo run --release --manifest-path cases/store-io/Cargo.toml -- \
   kernel --fs ext4 --work /tmp/outage-store-io --mount /mnt/outage
+
+# The same workload on a device that fails part-way. Also needs dm-flakey.
+cargo run --release --manifest-path cases/store-io/Cargo.toml -- \
+  faults --fs ext4 --work /tmp/outage-store-io --mount /mnt/outage
 ```
 
 `--fs xfs` runs the same on XFS.
@@ -40,16 +44,31 @@ The check runs on every crash state:
 
 Step 3 is not in store-io's own test. Each state here is a fresh copy of the device, so a writable open costs nothing and cannot disturb the next state.
 
+The writable open writes: it is the store's recovery. Those writes are logged and cut as well, so a state can be the device after a second power cut, part-way through recovery. The check then runs on that state from step 1.
+
+`faults` is the same workload and the same check on a device that stops working. It runs the workload once for every fourth value it pushes and fails the device right after that push, first every write and flush (`dm-flakey`), then every request (`dm-error`). From there store-io may return errors, and the workload stops at the first one. What it had acknowledged before has to be on the device in every state from the failure on.
+
 ## The result
 
-One run, on GitHub's `ubuntu-26.04` runner, kernel `7.0.0-1020-azure`, Rust 1.100.1: [run 48302322077](https://github.com/jamesgober/outage/actions/runs/48302322077), 2026-12-09. store-io chose io_uring there.
+One run, on GitHub's `ubuntu-26.04` runner, kernel 7.0, Rust 1.100.1: [run 48412723562](https://github.com/jamesgober/outage/actions/runs/48412723562), 2026-12-09. store-io chose io_uring there.
 
-| File system | Crash states checked | Crash points | Log entries | Outcome |
-|---|---|---|---|---|
-| ext4 | 696 | 336 | 951 | passes |
-| XFS | 426 | 296 | 872 | passes |
+A power cut, writes torn at 4,096-byte boundaries:
 
-Every state passed both opens. The counts depend on when the file system wrote things back, so another run will not match them exactly.
+| File system | Crash states checked | Crash points | Log entries | More after a second crash | Outcome |
+|---|---|---|---|---|---|
+| ext4 | 739 | 336 | 957 | 4,000 at 3,191 points inside recovery | passes |
+| XFS | 493 | 296 | 872 | 4,000 at 3,773 points inside recovery | passes |
+
+A device that fails, one run for every fourth of the 109 pushes:
+
+| File system | What fails | Runs | Crash states from the failure on | More after a second crash | Outcome |
+|---|---|---|---|---|---|
+| ext4 | every write and flush | 28 | 99 | 1,120 | passes |
+| ext4 | every request | 28 | 106 | 1,120 | passes |
+| XFS | every write and flush | 28 | 99 | 1,120 | passes |
+| XFS | every request | 28 | 106 | 1,120 | passes |
+
+Every state passed both opens. The second crashes are a bounded sample: 4,000 states in the first table, 40 for each run in the second. The counts depend on when the file system wrote things back, so another run will not match them exactly.
 
 In the same run `dry` passed on Linux (io_uring), on macOS (one system call per operation) and on Windows (I/O completion ports).
 
@@ -58,23 +77,28 @@ In the same run `dry` passed on Linux (io_uring), on macOS (one system call per 
 - store-io's Linux write path as published: direct I/O through io_uring. The workload prints the interface store-io chose and why, so the job log says which one ran.
 - ext4 and XFS, on the kernel of GitHub's Ubuntu runner.
 - The device as it stood after every logged write, flush, FUA write and mark, from the store's creation on, and for each run of writes still in the device's cache before a flush, up to 64 of the states that keep only some of them.
+- Torn writes: each write also cut short at up to three 4,096-byte boundaries.
 - The file system's own journal replay on every one of those states: each is mounted the way it would be after a power cut.
+- A second power cut, during the mount and the writable open of a state that passed: up to 4,000 such states in a run, spread evenly over the first crash states.
+- A device that fails after a push and does not come back, with `dm-flakey` and with `dm-error`: store-io has to stop, and what it acknowledged has to be there.
 
 ## What it does not cover
 
 - **The Windows and macOS write paths.** `dry` runs there and shows the workload and the check agree. No crash state is built on either.
 - **The path store-io takes on a device it trusts.** The device here is a loop device on a virtual machine, which store-io refuses to call durable. The case uses store-io's labelled override, and under it store-io uses its most conservative primitive. The cheaper paths it takes with evidence about the device did not run.
-- **A second crash during recovery.** The kernel backend runs the check once per state and does not cut the writes of the writable open.
-- **Torn writes.** `Kernel::tears` is left off: a write reaches the device whole or not at all.
-- **Device errors**, and a drive that acknowledges a flush and loses the data anyway.
+- **Every second crash.** The second crashes are a sample with a budget, and the recovery that follows one is not cut again.
+- **Tears inside a 4,096-byte block.** `--block 512` cuts finer. It also cuts the file system's own blocks, and a file system that then does not mount is reported as a failing state.
+- **A device that fails one request in many, or comes back.** Here it fails whole, from one push on.
+- **A drive that acknowledges a flush and loses the data anyway.**
 - **Other workloads.** This is one workload of about a hundred steps. A pass means no state built from it breaks the rule. It is not a proof about store-io.
 
 ## In CI
 
-Two jobs in the `CI` workflow run this folder on every push:
+Three jobs in the `CI` workflow run this folder on every push:
 
 - `Case (store-io, no power cut)` on Linux, macOS and Windows: format, clippy, `dry`.
 - `Case (store-io, dm-log-writes)` on ext4 and on XFS: `kernel`, with the report in the job summary. A run that checked no state fails.
+- `Case (store-io, a device that fails)` on ext4 and on XFS: `faults --step 4`, with its two lines in the job summary.
 
 If a state ever fails there, the job fails and says so, and the report goes to an encrypted artifact instead of the log. A failure would be a durability bug in a published crate. It gets fixed in store-io before the details are printed in public.
 
@@ -85,6 +109,7 @@ If a state ever fails there, the job fails and says so, and the report goes to a
 ```rust
 let report = Outage::new()
     .kernel(Kernel::new(work, mount).file_system(fs).subsets(64))
+    .recovery(Budget::new(8, 4_000))
     .run(workload, check)?;
 ```
 

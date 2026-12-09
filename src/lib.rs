@@ -132,12 +132,11 @@
 //!   abstract model, and the strict name rule promises less than many file
 //!   systems deliver. The kernel backend shows what one kernel and one file
 //!   system really did.
-//! - Bit rot, misdirected writes, tears inside a block, stale bytes in a
-//!   grown file, hard links, permissions and locks.
-//! - More than one crash during recovery. The in-process backend cuts the
-//!   check's own writes once ([`Outage::recovery`]); the recovery after that
-//!   second crash runs to its end. The kernel backend runs the check once
-//!   per state.
+//! - Bit rot, misdirected writes, tears inside a block, hard links,
+//!   permissions and locks.
+//! - More than one crash during recovery. Both backends cut the check's own
+//!   writes once ([`Outage::recovery`]); the recovery after that second
+//!   crash runs to its end.
 //!
 //! A workload that writes from several threads records the order the disk
 //! saw, which can differ from run to run; the states of one recorded order
