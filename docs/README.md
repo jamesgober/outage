@@ -22,6 +22,7 @@
 | [Crash model](./CRASH-MODEL.md) | The rules a crash follows on each backend and on each platform, why each rule is what it is, and what is left out |
 | [API reference](./API.md) | Every public item with its behaviour, errors and examples |
 | [Changelog](../CHANGELOG.md) | What changed in each version |
+| [Release notes](./release/) | One page for each version from 0.4.0: what it was for, and what to change when upgrading |
 | [Survey](./SURVEY.md) | The kernel backend against nine published storage crates on ext4 and XFS, whole writes and one power cut: versions, workloads, states checked, results, and what a pass does not mean |
 | [Architecture](./ARCHITECTURE.md) | The modules, what happens during one run on each backend, what is held in memory, and the design choices |
 | [Performance](./PERFORMANCE.md) | States a second against the size of the store, the length of the workload and the bytes not yet synced, with the command that measures them |
