@@ -6,12 +6,23 @@
 //! cargo bench --bench states -- 1 16 64 256 1024
 //! ```
 //!
-//! The arguments are store sizes in MiB (default: 1, 16, 64 and 256). For
-//! each size the workload writes that much to one file and syncs it, then
-//! appends 64 records of four blocks each, syncing and acknowledging after
-//! every one. Two checks are timed on the same workload: one that reads the
-//! records after the preloaded part, as a store with a checkpoint would, and
-//! one that reads the whole file.
+//! Three tables.
+//!
+//! **Against the size of the store.** The arguments are store sizes in MiB
+//! (default: 1, 16, 64 and 256). For each size the workload writes that
+//! much to one file and syncs it, then appends 64 records of four blocks
+//! each, syncing and acknowledging after every one. Two checks are timed on
+//! the same workload: one that reads the records after the preloaded part,
+//! as a store with a checkpoint would, and one that reads the whole file.
+//!
+//! **Against the length of the workload.** A 1 MiB store and 64, 256, 1,024
+//! and 4,096 records, each synced and acknowledged, with the check that
+//! reads the records.
+//!
+//! **Against what is not yet synced.** 1, 8 and 32 MiB written in one piece
+//! and never synced, 200 states of the crash point after it, with a check
+//! that reads the file's length. This is the cost of building one state
+//! when a great deal is pending.
 //!
 //! The numbers are wall-clock time on the machine that runs it, one run
 //! each. Memory: the simulated disk and the record of the workload each hold
@@ -40,6 +51,13 @@ fn record(n: u64) -> Vec<u8> {
 }
 
 fn workload(mib: usize) -> impl FnOnce(&Path, &mut Acks<u64>) -> std::io::Result<()> {
+    workload_of(mib, RECORDS)
+}
+
+fn workload_of(
+    mib: usize,
+    records: u64,
+) -> impl FnOnce(&Path, &mut Acks<u64>) -> std::io::Result<()> {
     move |dir, acks| {
         let mut file = fs::File::create(dir.join("store"))?;
         let mut piece = vec![0u8; MIB];
@@ -50,7 +68,7 @@ fn workload(mib: usize) -> impl FnOnce(&Path, &mut Acks<u64>) -> std::io::Result
         file.sync_all()?;
         fs::File::open(dir)?.sync_all()?;
         acks.push(0);
-        for n in 1..=RECORDS {
+        for n in 1..=records {
             file.write_all(&record(n))?;
             file.sync_data()?;
             acks.push(n);
@@ -122,5 +140,74 @@ fn main() {
             line.push_str(&format!("  {secs:>12.3}  {:>14.0}", states as f64 / secs));
         }
         println!("{line}");
+    }
+    by_length();
+    by_pending();
+}
+
+/// States a second against the number of records the workload appends.
+fn by_length() {
+    println!();
+    println!(
+        "{:>9}  {:>8}  {:>12}  {:>14}",
+        "records", "states", "secs", "states/sec"
+    );
+    for records in [64u64, 256, 1024, 4096] {
+        let started = Instant::now();
+        let report = match Outage::new().run(workload_of(1, records), check(1, false)) {
+            Ok(report) => report,
+            Err(e) => {
+                println!("{records} records: {e}");
+                return;
+            }
+        };
+        let secs = started.elapsed().as_secs_f64();
+        let states = report.states_checked + report.recovery_states_checked;
+        println!(
+            "{records:>9}  {states:>8}  {secs:>12.3}  {:>14.0}",
+            states as f64 / secs
+        );
+    }
+}
+
+/// The time one state takes against the bytes that are pending in it.
+fn by_pending() {
+    println!();
+    println!(
+        "{:>9}  {:>8}  {:>12}  {:>14}",
+        "unsynced", "states", "secs", "ms a state"
+    );
+    for mib in [1usize, 8, 32] {
+        let started = Instant::now();
+        let result = Outage::new()
+            .budget(outage::Budget::new(200, 200))
+            .without_recovery_crashes()
+            .run(
+                move |dir: &Path, acks: &mut Acks<u64>| {
+                    let mut file = fs::File::create(dir.join("store"))?;
+                    file.sync_all()?;
+                    fs::File::open(dir)?.sync_all()?;
+                    acks.push(0);
+                    file.write_all(&vec![7u8; mib * MIB])
+                },
+                |dir: &Path, _: &[u64]| {
+                    fs::metadata(dir.join("store"))
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                },
+            );
+        let report = match result {
+            Ok(report) => report,
+            Err(e) => {
+                println!("{mib} MiB unsynced: {e}");
+                return;
+            }
+        };
+        let secs = started.elapsed().as_secs_f64();
+        let states = report.states_checked;
+        println!(
+            "{mib:>5} MiB  {states:>8}  {secs:>12.3}  {:>14.2}",
+            secs * 1000.0 / states as f64
+        );
     }
 }

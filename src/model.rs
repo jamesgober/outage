@@ -855,6 +855,13 @@ impl Pending {
     /// The disk a crash leaves when it makes the choices `digits` (one per
     /// slot of [`Self::slots`]).
     pub(crate) fn image(&self, model: &Model, slots: &[Slot], digits: &[u32]) -> Tree {
+        self.image_built(model, slots, digits, true)
+    }
+
+    /// [`Self::image`]. With `runs`, neighbouring blocks that kept the same
+    /// operations are built in one piece; without, each block on its own.
+    /// The disk is the same either way, and a test holds the two together.
+    fn image_built(&self, model: &Model, slots: &[Slot], digits: &[u32], runs: bool) -> Tree {
         let block = model.block as usize;
         let mut tree = self.durable.clone();
 
@@ -886,10 +893,48 @@ impl Pending {
             let stale = slots.iter().zip(digits).any(
                 |(slot, digit)| matches!(slot, Slot::Stale { file: f } if f == file && *digit == 1),
             );
+            // Neighbouring blocks that kept the same operations: the first
+            // block, how many, the operations that touch them, how many of
+            // those each kept.
+            let mut run: Option<(u64, u64, &[u32], u32)> = None;
+            let build = |bytes: &mut Bytes, run: Option<(u64, u64, &[u32], u32)>| {
+                let Some((first, count, touching, digit)) = run else {
+                    return;
+                };
+                let start = first.saturating_mul(block as u64);
+                let mut content = vec![0u8; count as usize * block];
+                let _ = base.read_at(start, &mut content);
+                for j in touching.iter().take(digit as usize) {
+                    if let Some((_, op)) = ops.get(*j as usize) {
+                        apply_to_block(&mut content, start, op);
+                    }
+                }
+                bytes.write_at(start, &content);
+            };
             for (slot, digit) in slots.iter().zip(digits) {
                 match slot {
                     Slot::Len { file: f, lens, .. } if f == file => {
                         len = lens.get(*digit as usize).copied().unwrap_or(len);
+                    }
+                    Slot::Block {
+                        file: f,
+                        block: b,
+                        ops: touching,
+                    } if f == file && *digit > 0 && !stale && runs => {
+                        run = match run {
+                            Some((first, count, same, kept))
+                                if first + count == *b
+                                    && kept == *digit
+                                    && same == touching.as_slice()
+                                    && count < RUN_MOST / block as u64 =>
+                            {
+                                Some((first, count + 1, same, kept))
+                            }
+                            other => {
+                                build(&mut bytes, other);
+                                Some((*b, 1, touching.as_slice(), *digit))
+                            }
+                        };
                     }
                     Slot::Block {
                         file: f,
@@ -935,6 +980,7 @@ impl Pending {
                     _ => {}
                 }
             }
+            build(&mut bytes, run);
             bytes.set_len(len);
             if tree.file(*file).is_some() || !tree.nodes.contains_key(file) {
                 tree.set_file(*file, bytes);
@@ -979,7 +1025,11 @@ fn noise(file: Ino, offset: u64) -> u8 {
     z.to_le_bytes()[(offset % 8) as usize] | 1
 }
 
-/// Applies the part of `op` that falls in the block starting at `start`.
+/// The most bytes of neighbouring blocks that are built in one piece.
+const RUN_MOST: u64 = 4 << 20;
+
+/// Applies the part of `op` that falls in `content`, which starts at
+/// `start` in the file: one block, or a run of them.
 fn apply_to_block(content: &mut [u8], start: u64, op: &FileOp) {
     let end = start + content.len() as u64;
     match op {
@@ -1602,5 +1652,56 @@ mod tests {
         let after = p.image(&m, &slots, &[1]);
         assert_eq!(after.lookup(&["old".into()]), Some(3));
         assert_eq!(after.lookup(&["tmp".into()]), None);
+    }
+
+    /// Neighbouring blocks built in one piece give the disk that building
+    /// each block on its own gives: random writes and cuts, some synced,
+    /// and random choices at the crash.
+    #[test]
+    fn test_image_built_in_runs_is_the_image_built_block_by_block() {
+        let mut rng = crate::rng::Rng::new(0x000B_10C5);
+        for round in 0..300u64 {
+            let m = Model::strict().block([4, 8, 16][(round % 3) as usize]);
+            let mut events = vec![link("f", 2)];
+            for _ in 0..rng.below(7) + 1 {
+                let event = match rng.below(8) {
+                    0 => ev(Op::File {
+                        file: 2,
+                        op: FileOp::SetLen {
+                            len: rng.below(120),
+                        },
+                    }),
+                    1 => ev(Op::SyncFile { file: 2 }),
+                    _ => {
+                        let len = rng.below(70) as usize + 1;
+                        let fill = rng.below(250) as u8 + 1;
+                        write(2, rng.below(90), &vec![fill; len])
+                    }
+                };
+                events.push(event);
+            }
+            let p = run(&m, &events);
+            let slots = p.slots(&m);
+            for _ in 0..40 {
+                let pick = rng.below(4);
+                let digits: Vec<u32> = slots
+                    .iter()
+                    .map(|s| match pick {
+                        // Everything kept, and long runs with a break.
+                        0 => s.full(),
+                        1 if rng.below(8) > 0 => s.full(),
+                        _ => rng.below(u64::from(s.radix())) as u32,
+                    })
+                    .collect();
+                let in_runs = p.image_built(&m, &slots, &digits, true);
+                let by_block = p.image_built(&m, &slots, &digits, false);
+                assert_eq!(
+                    content(&in_runs, "f"),
+                    content(&by_block, "f"),
+                    "round {round}, digits {digits:?}"
+                );
+                assert_eq!(in_runs.digest(), by_block.digest());
+            }
+        }
     }
 }
