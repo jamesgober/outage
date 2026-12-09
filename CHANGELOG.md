@@ -108,14 +108,14 @@ whole API before it is frozen.
   `Model::failed_sync_drops(false)`.
 - A failed file sync is recorded and shown in the trace. It was the one
   operation that left nothing behind.
-- File contents on the simulated disk are kept in 64 KiB pieces that crash
-  states share. A state costs what it changes, not the size of its files.
-  On my machine a store of 64 MiB went from 6 states a second to 422 with a
-  check that reads the whole file, and to 5,735 with a check that reads the
-  tail of it. `docs/PERFORMANCE.md` has the tables.
+- File contents on the simulated disk are kept in 64 KiB pieces, in groups
+  of 64, that crash states share. A state costs what it changes, not the
+  size of its files. On my machine a store of 64 MiB went from 6 states a
+  second to 421 with a check that reads the whole file, and to 12,861 with
+  a check that reads the tail of it. `docs/PERFORMANCE.md` has the tables.
 - A state's files are built in runs of neighbouring blocks that kept the
   same operations, not block by block. With 8 MiB pending at a crash point
-  a state took 6.4 ms and takes 4.5.
+  a state took 6.4 ms and takes 4.6.
 - `Failure::during_recovery()` is `Failure::recovery_crash()`, and
   `Replay::recovery()` is `Replay::recovery_crash()`. `during_recovery`
   is now only the builder on `Replay`, and `recovery` only the setting on

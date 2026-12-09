@@ -65,7 +65,7 @@ Runs in one process take turns, because the devices are named for the process.
 
 ## What is kept in memory
 
-- **The live disk and the durable disk.** File contents are held in 64 KiB pieces behind reference counts, each with its digest. A state that changes one block of a large file copies one piece and shares the rest, and hashing it costs one piece.
+- **The live disk and the durable disk.** File contents are held in 64 KiB pieces behind reference counts, each with its digest, and the pieces in groups of 64 with a digest for the group. A state that changes one block of a large file copies one piece and one group's list and shares the rest, and hashing it costs that piece and that group.
 - **The record.** Every write's bytes are in the record once.
 - **The states already checked.** One 128-bit digest and a count per state.
 - **A sample.** When a crash point is sampled, the sampled states are a list, at most 65,536 of them.

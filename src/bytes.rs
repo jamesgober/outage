@@ -4,6 +4,10 @@
 //! file held as one buffer would be copied whole for each state; held in
 //! chunks, a copy shares every chunk it does not change, and its digest is
 //! built from digests the chunks already carry.
+//!
+//! The chunks are held in groups, and a copy shares every group it does not
+//! change. So a copy of a large file costs one pointer for each group, not
+//! one for each chunk, and so does its digest.
 
 use std::sync::{Arc, OnceLock};
 
@@ -35,6 +39,43 @@ impl Clone for Chunk {
     fn clone(&self) -> Self {
         Self::new(self.bytes.clone())
     }
+}
+
+/// How many chunks a group holds. Every group of a file but its last holds
+/// this many.
+const GROUP: usize = 64;
+
+/// A run of chunks, with one digest for all of them.
+#[derive(Clone, Debug, Default)]
+struct Group {
+    chunks: Vec<Arc<Chunk>>,
+    digest: OnceLock<u128>,
+}
+
+impl Group {
+    /// One value made of every chunk's digest, in order.
+    fn digest(&self) -> u128 {
+        *self.digest.get_or_init(|| {
+            let mut all: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+            for chunk in &self.chunks {
+                all =
+                    (all ^ chunk.digest()).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013B);
+                all ^= all >> 61;
+            }
+            all
+        })
+    }
+}
+
+/// A full group of chunks of zeroes, shared by every large hole.
+fn zero_group() -> Arc<Group> {
+    static ZEROES: OnceLock<Arc<Group>> = OnceLock::new();
+    Arc::clone(ZEROES.get_or_init(|| {
+        Arc::new(Group {
+            chunks: vec![zeroes(); GROUP],
+            digest: OnceLock::new(),
+        })
+    }))
 }
 
 /// A full chunk of zeroes, shared by every hole of every file.
@@ -70,7 +111,7 @@ fn digest_of(bytes: &[u8]) -> u128 {
 /// The bytes of one file.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Bytes {
-    chunks: Vec<Arc<Chunk>>,
+    groups: Vec<Arc<Group>>,
     len: u64,
 }
 
@@ -85,6 +126,60 @@ impl From<&[u8]> for Bytes {
 impl Bytes {
     pub(crate) fn len(&self) -> u64 {
         self.len
+    }
+
+    /// How many chunks the file has.
+    fn count(&self) -> usize {
+        match self.groups.split_last() {
+            Some((last, full)) => full.len() * GROUP + last.chunks.len(),
+            None => 0,
+        }
+    }
+
+    fn chunk(&self, index: usize) -> Option<&Arc<Chunk>> {
+        self.groups.get(index / GROUP)?.chunks.get(index % GROUP)
+    }
+
+    /// A chunk to change. Its group stops being shared, and the group's
+    /// digest is to be computed again.
+    fn chunk_mut(&mut self, index: usize) -> Option<&mut Arc<Chunk>> {
+        let group = Arc::make_mut(self.groups.get_mut(index / GROUP)?);
+        group.digest = OnceLock::new();
+        group.chunks.get_mut(index % GROUP)
+    }
+
+    /// Drops every chunk from `chunks` on.
+    fn truncate(&mut self, chunks: usize) {
+        self.groups.truncate(chunks.div_ceil(GROUP));
+        let keep = chunks - self.groups.len().saturating_sub(1) * GROUP;
+        if let Some(last) = self.groups.last_mut() {
+            if last.chunks.len() > keep {
+                let last = Arc::make_mut(last);
+                last.chunks.truncate(keep);
+                last.digest = OnceLock::new();
+            }
+        }
+    }
+
+    /// Adds chunks of zeroes until there are `chunks`.
+    fn extend(&mut self, chunks: usize) {
+        let mut have = self.count();
+        while have < chunks {
+            if have % GROUP == 0 {
+                if chunks - have >= GROUP {
+                    self.groups.push(zero_group());
+                    have += GROUP;
+                    continue;
+                }
+                self.groups.push(Arc::new(Group::default()));
+            }
+            if let Some(last) = self.groups.last_mut() {
+                let last = Arc::make_mut(last);
+                last.chunks.push(zeroes());
+                last.digest = OnceLock::new();
+            }
+            have += 1;
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -104,7 +199,7 @@ impl Bytes {
         while done < want {
             let at = offset + done as u64;
             let (index, within) = ((at / CHUNK as u64) as usize, (at % CHUNK as u64) as usize);
-            let Some(chunk) = self.chunks.get(index) else {
+            let Some(chunk) = self.chunk(index) else {
                 break;
             };
             let n = (chunk.bytes.len().saturating_sub(within)).min(want - done);
@@ -122,26 +217,32 @@ impl Bytes {
         let chunks = usize::try_from(len.div_ceil(CHUNK as u64)).unwrap_or(usize::MAX);
         let last = (len - (chunks.saturating_sub(1) as u64) * CHUNK as u64) as usize;
         if len < self.len {
-            self.chunks.truncate(chunks);
+            self.truncate(chunks);
         } else {
             // The old last chunk becomes a full one before any is added.
-            if self.chunks.len() < chunks {
-                if let Some(old) = self.chunks.last_mut() {
-                    if old.bytes.len() < CHUNK {
-                        Arc::make_mut(old).grow(CHUNK);
-                    }
+            let have = self.count();
+            if 0 < have && have < chunks && self.short(have - 1, CHUNK) {
+                if let Some(old) = self.chunk_mut(have - 1) {
+                    Arc::make_mut(old).grow(CHUNK);
                 }
             }
-            while self.chunks.len() < chunks {
-                self.chunks.push(zeroes());
-            }
+            self.extend(chunks);
         }
-        if let Some(end) = self.chunks.last_mut() {
-            if end.bytes.len() != last {
+        if chunks > 0
+            && self
+                .chunk(chunks - 1)
+                .is_some_and(|c| c.bytes.len() != last)
+        {
+            if let Some(end) = self.chunk_mut(chunks - 1) {
                 Arc::make_mut(end).resize(last);
             }
         }
         self.len = len;
+    }
+
+    /// Whether chunk `index` is there and holds fewer than `len` bytes.
+    fn short(&self, index: usize, len: usize) -> bool {
+        self.chunk(index).is_some_and(|c| c.bytes.len() < len)
     }
 
     /// Writes `data` at `offset`, growing the file if it ends before the
@@ -158,7 +259,7 @@ impl Bytes {
         while done < data.len() {
             let at = offset + done as u64;
             let (index, within) = ((at / CHUNK as u64) as usize, (at % CHUNK as u64) as usize);
-            let Some(chunk) = self.chunks.get_mut(index) else {
+            let Some(chunk) = self.chunk(index) else {
                 break;
             };
             let n = (chunk.bytes.len().saturating_sub(within)).min(data.len() - done);
@@ -167,11 +268,13 @@ impl Bytes {
             }
             let piece = &data[done..done + n];
             // A write of what is already there changes nothing and shares
-            // the chunk still.
+            // the chunk, and its group, still.
             if chunk.bytes[within..within + n] != *piece {
-                let chunk = Arc::make_mut(chunk);
-                chunk.bytes[within..within + n].copy_from_slice(piece);
-                chunk.digest = OnceLock::new();
+                if let Some(chunk) = self.chunk_mut(index) {
+                    let chunk = Arc::make_mut(chunk);
+                    chunk.bytes[within..within + n].copy_from_slice(piece);
+                    chunk.digest = OnceLock::new();
+                }
             }
             done += n;
         }
@@ -185,10 +288,17 @@ impl Bytes {
         }
         let mut out = self.clone();
         let whole = (top.len / CHUNK as u64) as usize;
-        for (mine, theirs) in out.chunks.iter_mut().zip(&top.chunks).take(whole) {
+        // Whole groups first, then the whole chunks after them.
+        let groups = whole / GROUP;
+        for (mine, theirs) in out.groups.iter_mut().zip(&top.groups).take(groups) {
             *mine = Arc::clone(theirs);
         }
-        if let Some(last) = top.chunks.get(whole) {
+        for index in groups * GROUP..whole {
+            if let (Some(theirs), Some(mine)) = (top.chunk(index), out.chunk_mut(index)) {
+                *mine = Arc::clone(theirs);
+            }
+        }
+        if let Some(last) = top.chunk(whole) {
             out.write_at((whole * CHUNK) as u64, &last.bytes);
         }
         out
@@ -197,23 +307,25 @@ impl Bytes {
     /// Every byte, in one buffer.
     pub(crate) fn to_vec(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(usize::try_from(self.len).unwrap_or(0));
-        for chunk in &self.chunks {
-            out.extend_from_slice(&chunk.bytes);
+        for piece in self.pieces() {
+            out.extend_from_slice(piece);
         }
         out
     }
 
     /// The file's bytes piece by piece, in order.
     pub(crate) fn pieces(&self) -> impl Iterator<Item = &[u8]> {
-        self.chunks.iter().map(|chunk| chunk.bytes.as_slice())
+        self.groups
+            .iter()
+            .flat_map(|group| group.chunks.iter().map(|chunk| chunk.bytes.as_slice()))
     }
 
     /// Feeds what identifies these bytes to `eat`: the length and each
-    /// chunk's digest. Two files with the same bytes feed the same.
+    /// group's digest. Two files with the same bytes feed the same.
     pub(crate) fn digest_into(&self, eat: &mut impl FnMut(&[u8])) {
         eat(&self.len.to_le_bytes());
-        for chunk in &self.chunks {
-            eat(&chunk.digest().to_le_bytes());
+        for group in &self.groups {
+            eat(&group.digest().to_le_bytes());
         }
     }
 }
@@ -235,6 +347,14 @@ impl Chunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether the two hold chunk `index` as one chunk.
+    fn shared(a: &Bytes, b: &Bytes, index: usize) -> bool {
+        match (a.chunk(index), b.chunk(index)) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 
     fn digest(bytes: &Bytes) -> Vec<u8> {
         let mut out = Vec::new();
@@ -336,13 +456,14 @@ mod tests {
         a.write_at(0, &vec![1u8; 3 * CHUNK]);
         let mut b = a.clone();
         b.write_at(CHUNK as u64 + 1, &[2]);
-        assert!(Arc::ptr_eq(&a.chunks[0], &b.chunks[0]));
-        assert!(!Arc::ptr_eq(&a.chunks[1], &b.chunks[1]));
-        assert!(Arc::ptr_eq(&a.chunks[2], &b.chunks[2]));
+        assert!(shared(&a, &b, 0));
+        assert!(!shared(&a, &b, 1));
+        assert!(shared(&a, &b, 2));
         // Writing what is already there shares everything.
         let mut c = a.clone();
         c.write_at(5, &[1, 1, 1]);
-        assert!(Arc::ptr_eq(&a.chunks[0], &c.chunks[0]));
+        assert!(shared(&a, &c, 0));
+        assert!(Arc::ptr_eq(&a.groups[0], &c.groups[0]));
         // Laid under another: the other's bytes, then these.
         let mut long = Bytes::default();
         long.write_at(0, &vec![3u8; 2 * CHUNK + 10]);
@@ -352,12 +473,73 @@ mod tests {
         let mut want = vec![4u8; CHUNK + 5];
         want.extend_from_slice(&vec![3u8; CHUNK + 5]);
         assert_eq!(both.to_vec(), want);
-        assert!(Arc::ptr_eq(&both.chunks[0], &short.chunks[0]));
+        assert!(shared(&both, &short, 0));
         assert_eq!(short.under(&long).to_vec(), long.to_vec());
         // A large empty file costs one chunk.
         let mut sparse = Bytes::default();
         sparse.set_len(1 << 30);
-        assert!(Arc::ptr_eq(&sparse.chunks[0], &sparse.chunks[1000]));
+        assert!(Arc::ptr_eq(
+            sparse.chunk(0).unwrap(),
+            sparse.chunk(1000).unwrap()
+        ));
+        assert!(Arc::ptr_eq(&sparse.groups[0], &sparse.groups[15]));
         assert_eq!(a.to_vec(), vec![1u8; 3 * CHUNK]);
+    }
+
+    #[test]
+    fn test_a_copy_shares_the_groups_it_does_not_change() {
+        let g = (GROUP * CHUNK) as u64;
+        let mut a = Bytes::default();
+        a.write_at(0, &vec![1u8; 3 * GROUP * CHUNK + 10]);
+        assert_eq!(a.groups.len(), 4);
+        let before = digest(&a);
+        let mut b = a.clone();
+        b.write_at(g + 7, &[2]);
+        assert!(Arc::ptr_eq(&a.groups[0], &b.groups[0]));
+        assert!(!Arc::ptr_eq(&a.groups[1], &b.groups[1]));
+        assert!(Arc::ptr_eq(&a.groups[2], &b.groups[2]));
+        assert!(Arc::ptr_eq(&a.groups[3], &b.groups[3]));
+        // In the changed group the other chunks are shared still.
+        assert!(!shared(&a, &b, GROUP));
+        assert!(shared(&a, &b, GROUP + 1));
+        // The change shows in the digest, and the original keeps its own.
+        assert_ne!(digest(&a), digest(&b));
+        assert_eq!(digest(&a), before);
+        // Changed back, the bytes and the digest are the first ones again.
+        b.write_at(g + 7, &[1]);
+        assert_eq!(digest(&a), digest(&b));
+        assert_eq!(a.to_vec(), b.to_vec());
+
+        // Cut inside the second group and grown past the third: what was
+        // cut reads as zeroes, and the count of chunks follows the length.
+        let mut c = a.clone();
+        c.set_len(g + 5);
+        assert_eq!((c.groups.len(), c.count()), (2, GROUP + 1));
+        c.set_len(2 * g + CHUNK as u64 + 1);
+        assert_eq!((c.groups.len(), c.count()), (3, 2 * GROUP + 2));
+        let mut plain = vec![1u8; GROUP * CHUNK + 5];
+        plain.resize(2 * GROUP * CHUNK + CHUNK + 1, 0);
+        assert_eq!(c.to_vec(), plain);
+        let mut made = Bytes::default();
+        made.write_at(0, &plain);
+        assert_eq!(digest(&c), digest(&made));
+        let mut buf = [9u8; 8];
+        assert_eq!(c.read_at(g + 2, &mut buf), 8);
+        assert_eq!(buf, [1, 1, 1, 0, 0, 0, 0, 0]);
+        c.set_len(0);
+        assert!(c.groups.is_empty() && c.is_empty());
+
+        // Laid under a longer file, whole groups of the top are shared.
+        let mut top = Bytes::default();
+        top.write_at(0, &vec![5u8; GROUP * CHUNK + 2 * CHUNK + 3]);
+        let both = a.under(&top);
+        assert!(Arc::ptr_eq(&both.groups[0], &top.groups[0]));
+        assert!(shared(&both, &top, GROUP + 1));
+        let mut want = vec![5u8; GROUP * CHUNK + 2 * CHUNK + 3];
+        want.resize(3 * GROUP * CHUNK + 10, 1);
+        assert_eq!(both.to_vec(), want);
+        let mut made = Bytes::default();
+        made.write_at(0, &want);
+        assert_eq!(digest(&both), digest(&made));
     }
 }

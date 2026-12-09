@@ -47,12 +47,12 @@ The workload writes the store's size to one file and syncs it, then appends 64 r
 
 | Store | States | Check reads the records | Check reads the whole file |
 |---|---|---|---|
-| 1 MiB | 1,870 | 43,688 states a second | 5,557 states a second |
-| 16 MiB | 1,867 | 16,960 | 1,978 |
-| 64 MiB | 1,872 | 5,735 | 422 |
-| 256 MiB | 1,869 | 1,588 | 107 |
+| 1 MiB | 1,870 | 44,805 states a second | 4,956 states a second |
+| 16 MiB | 1,867 | 29,054 | 2,007 |
+| 64 MiB | 1,872 | 12,861 | 421 |
+| 256 MiB | 1,869 | 3,906 | 102 |
 
-Synced data is not copied for a state: a file is held in 64 KiB pieces and a state shares every piece it did not change. A state still costs more on a larger store: 0.6 ms at 256 MiB against 0.02 ms at 1 MiB, with the check that reads the records. A check that reads the whole store pays for the reading, 9 ms a state at 256 MiB, and that is the check's own time.
+Synced data is not copied for a state: a file is held in 64 KiB pieces, in groups of 64, and a state shares every piece and every group it did not change. The times are for the whole run, so the larger rows also carry the workload writing the store once. With the check that reads the records, a run at 256 MiB comes to 0.26 ms a state against 0.02 ms at 1 MiB. A check that reads the whole store pays for the reading, 10 ms a state at 256 MiB, and that is the check's own time.
 
 ### Against the length of the workload
 
@@ -60,10 +60,10 @@ A 1 MiB store, then the given number of 2 KiB records, each synced and acknowled
 
 | Records | States checked | Seconds | States a second |
 |---|---|---|---|
-| 64 | 1,870 | 0.04 | 42,116 |
-| 256 | 7,509 | 0.25 | 29,641 |
-| 1,024 | 19,999 | 1.55 | 12,880 |
-| 4,096 | 19,999 | 5.41 | 3,698 |
+| 64 | 1,870 | 0.04 | 44,706 |
+| 256 | 7,509 | 0.25 | 30,309 |
+| 1,024 | 19,999 | 1.51 | 13,216 |
+| 4,096 | 19,999 | 5.30 | 3,774 |
 
 The last two rows stop at the default total of 20,000 checks, spread over the whole workload. The rate falls because the check reads more records as the file grows, not because a state costs more to build.
 
@@ -74,8 +74,8 @@ One write of the given size, never synced, and 200 states asked for at the crash
 | Unsynced | Time for one state |
 |---|---|
 | 1 MiB | 0.83 ms |
-| 8 MiB | 4.49 ms |
-| 32 MiB | 16.75 ms |
+| 8 MiB | 4.63 ms |
+| 32 MiB | 17.19 ms |
 
 This is the one cost that is the model's own. Every block that is pending is a choice, and a state is built from those choices, so a state costs about half a millisecond for each MiB that is pending at the crash point. A store that syncs every few kilobytes never sees it. A store that writes tens of megabytes between syncs gets some dozens of states a second, and the default budget of 20,000 checks then takes minutes.
 
