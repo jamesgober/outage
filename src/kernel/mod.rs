@@ -243,10 +243,10 @@ impl Kernel {
     /// write to. It is made with mode 0700 if it is missing; one that
     /// belongs to someone else, or that its group or others can write to,
     /// is refused. One run at a time uses a work directory and a mount
-    /// point: a run that finds something mounted at `mount_point` stops
-    /// with an error. The process name is in the device's name
-    /// (`outage-<pid>`), so two runs in one process must not overlap; run
-    /// kernel tests with `--test-threads=1`.
+    /// point. Runs in one process take turns by themselves, so kernel tests
+    /// of one test binary need no `--test-threads=1`. Two processes need a
+    /// work directory and a mount point each: a run that finds something
+    /// mounted at `mount_point` stops with an error.
     ///
     /// A run that fails leaves the failing state's image in `work`
     /// ([`Failure::kept_at`](crate::Failure::kept_at)). Everything else
@@ -505,6 +505,14 @@ where
     EC: fmt::Display,
 {
     use crate::run::Marker;
+
+    // One run at a time in a process: the devices are named for the
+    // process, and tests of one binary share a mount point more often than
+    // not. A second run waits here for the first.
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     // Root commands are given these paths: absolute, so that none can be
     // read as an option.
