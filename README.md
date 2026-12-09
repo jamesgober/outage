@@ -59,7 +59,7 @@
 ### **Two backends**
 - **In process** - a simulated disk with written-down rules. Works wherever Rust does.
 - **Kernel** - a real file system on `dm-log-writes`: the device after every logged write, flush and FUA write, subsets of the writes still cached before each flush, and writes torn between blocks. io_uring, direct I/O and memory maps included, because nothing is replaced.
-- **A second crash there too** - each state that passes is mounted through a log of its own, and what the file system and the store write while recovering is cut the same way.
+- **A second crash there too** - each state that passes is mounted through a log of its own, and what the store writes while it recovers, once the file system has mounted, is cut the same way.
 - **A device that fails** - `Fault::writes(n)` and `Fault::everything(n)` make the device refuse requests from the workload's nth acknowledgement on (`dm-flakey`, `dm-error`). A store that reports success after a failed sync is caught.
 
 ### **Failpoints**
@@ -304,7 +304,7 @@ The strict rule is what POSIX promises and no more. Many file systems do more, s
 
 ### Kernel
 
-Whatever the kernel and the file system did. The states are the device after every logged entry, the device with only some of the writes that were still cached before a flush, applied in log order, and the device with a write cut short between two 4096-byte blocks. Each state that passes is then mounted through a second log, and what the mount and the check write is cut the same way: a second crash, during recovery. With `Kernel::fault` the device fails part-way instead, and the states are those from the failure on.
+Whatever the kernel and the file system did. The states are the device after every logged entry, the device with only some of the writes that were still cached before a flush, applied in log order, and the device with a write cut short between two 4096-byte blocks. Each state that passes is then mounted through a second log, and what the check writes once the mount has finished is cut the same way: a second crash, during the store's recovery. The file system's own journal replay runs whole in every state. With `Kernel::fault` the device fails part-way instead, and the states are those from the failure on.
 
 ### What outage does not tell you
 

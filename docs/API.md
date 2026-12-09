@@ -189,7 +189,7 @@ let result = Outage::new()
     .run(workload, check);
 ```
 
-On the kernel backend the same thing is done with a second log: each state that passes is mounted through a `log-writes` target of its own, what the mount and the check write there is logged, and those entries are cut like the workload's. `per_point` bounds the subsets and tears at one entry and `total` the checks over the run. The details are in [CRASH-MODEL.md](./CRASH-MODEL.md#a-second-crash-on-the-kernel-backend).
+On the kernel backend the same thing is done with a second log: each state that passes is mounted through a `log-writes` target of its own, what the check writes there once the mount has finished is logged, and those entries are cut like the workload's. The file system's journal replay at the mount is not cut. `per_point` bounds the subsets and tears at one entry and `total` the checks over the run. The details are in [CRASH-MODEL.md](./CRASH-MODEL.md#a-second-crash-on-the-kernel-backend).
 
 A check that leaves something behind and later takes it for damage (a lock file it refuses to open twice, say) fails after a second crash. The report names the second crash, so it is easy to tell from a real loss. Make the check tolerate its own interrupted run, or call `without_recovery_crashes()`.
 

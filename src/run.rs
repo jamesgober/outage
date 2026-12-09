@@ -815,10 +815,10 @@ impl Outage {
     ///
     /// The kernel backend does the same with a second log: each state that
     /// passes is mounted through a `log-writes` target of its own, and what
-    /// the mount and the check write there is cut like the workload's
-    /// writes. `per_point` bounds the subsets and tears at one logged
-    /// entry. The default there is 16 and 2,000, since every state is a
-    /// device image and a mount.
+    /// the check writes there, once the mount has finished, is cut like the
+    /// workload's writes. `per_point` bounds the subsets and tears at one
+    /// logged entry. The default there is 16 and 2,000, since every state
+    /// is a device image and a mount.
     ///
     /// ```
     /// use outage::{Budget, Outage};

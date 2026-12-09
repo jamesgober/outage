@@ -16,9 +16,10 @@ device that fails instead of losing power.
 ### Added
 
 - **A second crash on the kernel backend.** Each state that passes is
-  mounted again through a `log-writes` target of its own; what the mount and
-  the check write there (the file system's journal replay and the store's
-  recovery) is logged and cut like the workload's writes. `Outage::recovery`
+  mounted again through a `log-writes` target of its own; what the check
+  writes there once the mount has finished (the store's recovery) is logged
+  and cut like the workload's writes. The file system's own journal replay
+  at the mount is not cut. `Outage::recovery`
   and `Outage::without_recovery_crashes` now apply to both backends. The
   default budget on the kernel backend is `Budget::new(16, 2_000)`.
   `Failure::during_recovery` reports the second crash, and
