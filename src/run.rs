@@ -3038,6 +3038,7 @@ fn fates(pending: &Pending, slots: &[Slot], digits: &[u32]) -> BTreeMap<usize, S
         let mut len_digit = None;
         let mut len_after: &[u32] = &[];
         let mut lens: &[u64] = &[];
+        let mut inside: &[(u32, u64)] = &[];
         let mut stale = false;
         for (slot, digit) in slots.iter().zip(digits) {
             match slot {
@@ -3057,19 +3058,28 @@ fn fates(pending: &Pending, slots: &[Slot], digits: &[u32]) -> BTreeMap<usize, S
                     file: f,
                     lens: l,
                     after,
+                    inside: i,
                 } if f == file => {
                     len_digit = Some(*digit);
                     len_after = after;
                     lens = l;
+                    inside = i;
                 }
                 _ => {}
             }
         }
         // The operations whose length the file kept: those up to the last
         // one that gives the chosen length.
-        let covered: BTreeSet<usize> = match len_digit {
-            None => (0..ops.len()).collect(),
-            Some(d) => {
+        // A length inside one write: the file ends part-way through that
+        // write, and the operations before it kept their lengths.
+        let cut_in: Option<usize> = len_digit
+            .and_then(|d| (d as usize).checked_sub(lens.len() - inside.len()))
+            .and_then(|k| inside.get(k))
+            .map(|(j, _)| *j as usize);
+        let covered: BTreeSet<usize> = match (len_digit, cut_in) {
+            (None, _) => (0..ops.len()).collect(),
+            (Some(_), Some(j)) => (0..j).collect(),
+            (Some(d), None) => {
                 let upto = len_after.iter().rposition(|a| *a == d).map_or(0, |p| p + 1);
                 (0..upto).collect()
             }
@@ -3087,7 +3097,21 @@ fn fates(pending: &Pending, slots: &[Slot], digits: &[u32]) -> BTreeMap<usize, S
             } else {
                 ""
             };
-            let fate = if kept < all && kept == 0 {
+            let fate = if let (true, Some(len)) = (cut_in == Some(j), chosen_len) {
+                if kept < all && kept == 0 {
+                    format!(
+                        "its bytes did not reach the disk, and the file ends at {len}, inside \
+                         this write{instead}"
+                    )
+                } else if kept < all {
+                    format!(
+                        "torn: {kept} of its {all} blocks reached the disk, and the file ends \
+                         at {len}, inside this write{instead}"
+                    )
+                } else {
+                    format!("the file ends at {len}, part-way through this write")
+                }
+            } else if kept < all && kept == 0 {
                 format!("its bytes did not reach the disk{instead}")
             } else if kept < all {
                 format!("torn: {kept} of its {all} blocks reached the disk{instead}")

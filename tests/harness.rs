@@ -149,7 +149,8 @@ fn test_budget_bounds_the_states_and_says_the_run_was_not_exhaustive() {
 #[test]
 fn test_exhaustive_budget_checks_every_state_of_a_small_workload() {
     // One 1200-byte write over three 512-byte blocks and a length change:
-    // 2 lengths, 2 choices per block.
+    // 2 choices per block, and 4 lengths: before the write, after it, and
+    // inside it after its first block and after its second.
     let seen = std::cell::RefCell::new(std::collections::BTreeSet::new());
     let report = Outage::new()
         .budget(Budget::exhaustive())
@@ -169,9 +170,14 @@ fn test_exhaustive_budget_checks_every_state_of_a_small_workload() {
         )
         .unwrap();
     assert!(report.exhaustive);
-    // The empty file, and the full length with each of the 8 block patterns.
+    // The empty file; the full length with each of the 8 block patterns;
+    // 512 bytes with or without the first block; 1024 bytes with each of
+    // the 4 patterns of the first two.
     let seen = seen.borrow();
-    assert_eq!(seen.len(), 9, "{report}");
+    assert_eq!(seen.len(), 1 + 8 + 2 + 4, "{report}");
+    assert!(seen.contains(&vec![9u8; 512]));
+    assert!(seen.contains(&vec![0u8; 512]));
+    assert!(seen.contains(&vec![9u8; 1024]));
     assert!(seen.contains(&Vec::new()));
     assert!(seen.contains(&vec![9u8; 1200]));
     let mut middle_only = vec![0u8; 1200];
@@ -1142,4 +1148,65 @@ fn test_a_setting_the_kernel_backend_cannot_honour_is_an_error() {
     if let Err(Error::Unsupported(why)) = result {
         assert!(!why.contains("takes no"), "{why}");
     }
+}
+
+/// A file system moves a growing file's length on as the blocks of one
+/// write reach the disk, so a crash can leave the file ending inside the
+/// write. A store that takes the length for a whole number of records is
+/// caught by that state and by no other.
+#[test]
+fn test_a_length_inside_one_append_is_a_state() {
+    const RECORD: usize = 400;
+    let workload = |dir: &Path, acks: &mut Acks<()>| {
+        let mut log = fs::File::create(dir.join("log"))?;
+        log.sync_all()?;
+        fs::File::open(dir)?.sync_all()?;
+        acks.push(());
+        // Three records in one write, not yet synced.
+        log.write_all(&[7u8; 3 * RECORD])
+    };
+    let check = |dir: &Path, _: &[()]| {
+        let len = fs::metadata(dir.join("log"))
+            .map_err(|e| e.to_string())?
+            .len();
+        if len % RECORD as u64 == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "the log is {len} bytes, not a whole number of records"
+            ))
+        }
+    };
+    let Err(Error::Failed(failure)) = Outage::new().run(workload, check) else {
+        panic!("a log cut inside a write was not caught");
+    };
+    // 512 or 1024: a block boundary inside the 1200-byte write.
+    assert!(
+        failure.message().contains("512 bytes") || failure.message().contains("1024 bytes"),
+        "{failure}"
+    );
+    assert_eq!(failure.lost().len(), 1, "{failure}");
+    assert!(
+        failure.lost()[0].contains("part-way through this write"),
+        "{failure}"
+    );
+    // The state is found again by its number.
+    let again = Outage::new()
+        .replay(failure.replay().unwrap())
+        .run(workload, check);
+    assert!(matches!(again, Err(Error::Failed(_))));
+    // A store that cuts the partial record off instead passes.
+    let tolerant = |dir: &Path, _: &[()]| {
+        let len = fs::metadata(dir.join("log"))
+            .map_err(|e| e.to_string())?
+            .len();
+        let whole = len - len % RECORD as u64;
+        let bytes = fs::read(dir.join("log")).map_err(|e| e.to_string())?;
+        match bytes.get(..whole as usize) {
+            Some(_) => Ok(()),
+            None => Err("short read".to_owned()),
+        }
+    };
+    let report = Outage::new().run(workload, tolerant).unwrap();
+    assert!(report.exhaustive);
 }

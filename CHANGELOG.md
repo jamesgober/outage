@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The in-process model can leave a file ending inside one write. A write
+  that grows a file over several blocks adds up to three lengths to the
+  choices at a crash: after its first block, after half of them, and
+  before its last. Real file systems move the length on as the blocks
+  reach the device, so a crash during a large append can leave a file that
+  is longer than before and shorter than the write made it. A store that
+  appends several records at once and takes the length for a whole number
+  of records is caught by this and was not before. The report says "the
+  file ends at N, part-way through this write".
+- Kernel-backend runs in one process take turns by themselves. Kernel
+  tests in one test binary no longer need `--test-threads=1`.
+
+### Changed
+
+- A run of the same workload checks more states than it did, and a
+  bounded run samples different ones, because of the lengths above.
+
 ## [0.5.0] - 2026-12-10
 
 Three more things the in-process model can do to a store, and files that

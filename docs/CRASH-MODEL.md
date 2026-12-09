@@ -92,6 +92,10 @@ A block is the unit that is written whole or not at all. Real devices have 512-b
 
 A file's length is what it was after some prefix of its pending operations, chosen independently of its blocks. So a file can have its new length and none of the new bytes (they read as zero), or all of the new bytes and its old length (they are cut off).
 
+A write that grows the file adds lengths of its own. A file system moves a growing file's length on as the blocks of the write reach the device, so a crash can leave the file ending inside one write: longer than it was before, shorter than the write made it. The model takes the block boundaries inside the write for these lengths: after its first block, after half of its blocks, and before its last. A write within one block adds none. A store that appends several records in one write and takes the length for a whole number of records meets a file that ends in the middle of one.
+
+These lengths are chosen independently of the blocks, like the others: the file can end inside the write with the blocks before that point on the disk, or without them.
+
 Bytes inside the chosen length that no surviving write covers read as zero, unless the model is told otherwise:
 
 ### Stale bytes
@@ -177,7 +181,7 @@ At a crash point the choices are independent: one per touched block (how many of
 
 - If the product fits `Budget::per_point` (64 by default), every state at that crash point is checked. They are counted through, not listed, so `Budget::exhaustive()` costs time and not memory.
 - A crash point with more states than `per_point` is sampled: `per_point` states, and never more than 65,536, because a sample is held in memory. That limit is also what `Budget::exhaustive()` gets at a crash point with more states than a `usize` counts, and the report then says the run was not exhaustive.
-- Otherwise a fixed list is checked first: nothing kept; everything kept; data without names; names without data; names and lengths without bytes (and the same with stale bytes, when they are on); then, for each pending operation from the newest back, that operation alone lost, that operation alone kept, and for a write over several blocks its first, middle and last block boundary as a tear, head kept and tail kept. Seeded random states fill the rest of the budget.
+- Otherwise a fixed list is checked first: nothing kept; everything kept; data without names; names without data; names and lengths without bytes (and the same with stale bytes, when they are on); then, for each pending operation from the newest back, that operation alone lost, that operation alone kept, and for a write over several blocks its first, middle and last block boundary as a tear (where the write grew the file, also with the file ending at the tear), head kept and tail kept. Seeded random states fill the rest of the budget.
 - `Budget::total` (20,000 by default) bounds the checks of a whole run. When it does not cover every planned state, it is handed out over the crash points by the number of states each has, so the last crash points are checked as the first are, each from the top of the list above. While there is at least one check for every crash point ahead, every crash point gets one. When there is not, the seed picks the crash points that get one, and `Report::crash_points_skipped` counts the rest.
 - Two states with the same files, bytes and names, checked against the same acknowledgements, are checked once.
 

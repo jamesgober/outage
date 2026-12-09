@@ -413,11 +413,16 @@ pub(crate) enum Slot {
         ops: Vec<u32>,
     },
     /// A file's length is `lens[digit]`. `after[j]` is the digit that gives
-    /// the length after pending operation `j`.
+    /// the length after pending operation `j`. The lengths after those are
+    /// the ones a crash leaves part-way through one write that grew the
+    /// file: `inside[k]` says which write and which block the length
+    /// `lens[after_count + k]` ends before, where `after_count` is the
+    /// number of lengths that are not inside a write.
     Len {
         file: Ino,
         lens: Vec<u64>,
         after: Vec<u32>,
+        inside: Vec<(u32, u64)>,
     },
     /// A directory (or, under the ordered rule, the whole disk) keeps the
     /// first `digit` of the name changes in `ops` (indices into the pending
@@ -742,14 +747,37 @@ impl Pending {
             let mut len = start;
             let mut lens = vec![start];
             let mut after = Vec::with_capacity(ops.len());
+            // Lengths inside one write: (the write, the block the length
+            // ends before, the length).
+            let mut partial: Vec<(u32, u64, u64)> = Vec::new();
             let mut blocks: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
             for (j, (_, op)) in ops.iter().enumerate() {
                 match op {
                     FileOp::Write { offset, data } => {
                         if !data.is_empty() {
                             let last = offset + data.len() as u64 - 1;
-                            for b in offset / block..=last / block {
+                            let (first_block, last_block) = (offset / block, last / block);
+                            for b in first_block..=last_block {
                                 blocks.entry(b).or_default().push(j as u32);
+                            }
+                            if last + 1 > len {
+                                // The write grows the file. A file system
+                                // moves the length on as the blocks reach
+                                // the disk, so a crash can leave it at a
+                                // block boundary inside the write: after
+                                // the first block, half of them, and all
+                                // but the last.
+                                let n = last_block - first_block + 1;
+                                let mut cuts = vec![1, n / 2, n.saturating_sub(1)];
+                                cuts.retain(|c| *c > 0 && *c < n);
+                                cuts.dedup();
+                                for cut in cuts {
+                                    let ends_before = first_block + cut;
+                                    let at = ends_before.saturating_mul(block);
+                                    if at > len {
+                                        partial.push((j as u32, ends_before, at));
+                                    }
+                                }
                             }
                             len = len.max(last + 1);
                         }
@@ -773,11 +801,19 @@ impl Pending {
                 };
                 after.push(digit as u32);
             }
+            let mut inside = Vec::new();
+            for (j, ends_before, at) in partial {
+                if !lens.contains(&at) {
+                    lens.push(at);
+                    inside.push((j, ends_before));
+                }
+            }
             if lens.len() > 1 {
                 slots.push(Slot::Len {
                     file: *file,
                     lens,
                     after,
+                    inside,
                 });
             }
             for (b, ops) in blocks {
@@ -1093,7 +1129,16 @@ mod tests {
             .iter()
             .find(|s| matches!(s, Slot::Len { .. }))
             .unwrap();
-        assert_eq!((len.radix(), len.full()), (2, 1));
+        // The length before the first write, after both, and inside the
+        // first: after its first block and after its second.
+        assert_eq!((len.radix(), len.full()), (4, 1));
+        match len {
+            Slot::Len { lens, inside, .. } => {
+                assert_eq!(lens, &[0, 10, 4, 8]);
+                assert_eq!(inside, &[(0, 1), (0, 2)]);
+            }
+            _ => unreachable!(),
+        }
         assert_eq!(slots.iter().filter(|s| !s.is_names()).count(), 4);
     }
 

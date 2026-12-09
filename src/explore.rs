@@ -192,6 +192,24 @@ pub(crate) fn plan(pending: &Pending, slots: &[Slot], cap: usize, seed: u64) -> 
                     for (s, pos) in &touched[..cut] {
                         head[*s] = *pos + 1;
                     }
+                    // The same tear with the file ending at it: the length
+                    // moved on with the blocks that reached the disk.
+                    let ends_at = touched.get(cut).and_then(|(s, _)| match &slots[*s] {
+                        Slot::Block { block, .. } => Some(*block),
+                        _ => None,
+                    });
+                    let short = len_of.get(file).and_then(|s| match &slots[*s] {
+                        Slot::Len { lens, inside, .. } => inside
+                            .iter()
+                            .position(|(op, before)| op == j && Some(*before) == ends_at)
+                            .map(|k| (*s, (lens.len() - inside.len() + k) as u32)),
+                        _ => None,
+                    });
+                    if let Some((s, digit)) = short {
+                        let mut ends = head.clone();
+                        ends[s] = digit;
+                        out.push(ends);
+                    }
                     out.push(head);
                     let mut tail = lost.clone();
                     for (s, pos) in &touched[cut..] {
@@ -321,18 +339,19 @@ mod tests {
         let m = Model::strict().block(4);
         let p = pending(&m, &[(0, 8)]);
         let slots = p.slots(&m);
-        // Length (2 values) and two blocks (2 values each).
-        assert_eq!(count(&slots), 8);
-        let plan = plan(&p, &slots, 8, 1);
+        // Length (3 values: before the write, after it, and after its first
+        // block) and two blocks (2 values each).
+        assert_eq!(count(&slots), 12);
+        let plan = plan(&p, &slots, 12, 1);
         assert!(plan.complete);
-        assert_eq!(plan.len(), 8);
+        assert_eq!(plan.len(), 12);
         // A complete plan is the same list, in the same order, as counting
         // through the digits.
         assert_eq!(plan.all(), every(&slots));
-        assert_eq!(plan.get(8), None);
+        assert_eq!(plan.get(12), None);
         let states = plan.all();
         let distinct: HashSet<_> = states.iter().collect();
-        assert_eq!(distinct.len(), 8);
+        assert_eq!(distinct.len(), 12);
     }
 
     #[test]
@@ -388,7 +407,7 @@ mod tests {
     #[test]
     fn test_a_complete_plan_of_a_billion_states_stores_none_of_them() {
         let m = Model::strict().block(4);
-        // 30 blocks and a length: 31 lengths times 2^30 block choices.
+        // 30 blocks and a length: 2^30 block choices for each length.
         let p = pending(&m, &[(0, 120)]);
         let slots = p.slots(&m);
         let total = count(&slots);
@@ -396,10 +415,18 @@ mod tests {
         let plan = plan(&p, &slots, usize::MAX, 1);
         assert!(plan.complete);
         assert_eq!(plan.len() as u128, total);
-        // The first is everything lost, the last everything kept.
+        // The first is everything lost. The last has every block, and the
+        // last length there is: the one that ends before the last block.
         assert!(plan.get(0).unwrap().iter().all(|d| *d == 0));
         let full: Vec<u32> = slots.iter().map(Slot::full).collect();
-        assert_eq!(plan.get(plan.len() - 1).unwrap(), full);
+        let last = plan.get(plan.len() - 1).unwrap();
+        assert_eq!(last[1..], full[1..]);
+        assert_eq!(last[0], slots[0].radix() - 1);
+        // Everything kept is one of them.
+        let all_kept = (0..plan.len())
+            .rev()
+            .find(|i| plan.get(*i).unwrap() == full);
+        assert!(all_kept.is_some());
         assert_eq!(plan.get(plan.len()), None);
     }
 
