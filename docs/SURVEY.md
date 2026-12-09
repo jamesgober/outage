@@ -32,7 +32,7 @@ Nine configurations pass. One fails, and reproduces a report that has been open 
 
 ## Results
 
-One run, on GitHub's `ubuntu-26.04` runner, kernel `7.0.0-1020-azure`, Rust 1.100.1: [run 47751541989](https://github.com/jamesgober/outage/actions/runs/47751541989), 2026-12-07. The numbers are that run's, and its log prints them. A cell reads: crash states checked, at how many crash points. The counts move a little from run to run with the timing of the file system's own writeback; the outcomes have been the same in every run of these workloads so far.
+One run, on GitHub's `ubuntu-26.04` runner, kernel `7.0.0-1020-azure`, Rust 1.100.1: [run 47751541989](https://github.com/jamesgober/outage/actions/runs/47751541989), 2026-12-07. The numbers are that run's, and its log prints them. A cell reads: crash states checked, at how many crash points. The counts move a little from run to run with the timing of the file system's own writeback; the outcomes have been the same in every run of these workloads so far. The survey ran again on outage 0.4.0, with whole writes and one power cut as here, and every outcome was the same: [run 48412798558](https://github.com/jamesgober/outage/actions/runs/48412798558), 2026-12-09.
 
 | Crate | Version | A record is durable after | ext4 | XFS |
 |---|---|---|---|---|
