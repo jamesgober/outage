@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-10
+
+Three more things the in-process model can do to a store, and files that
+no longer cost their whole size at every crash state.
+
+### Added
+
+- `Names::Unordered` and `Model::unordered()`: a directory keeps any of its
+  pending name changes at a crash, a later one without an earlier one
+  included. For file systems that order nothing. A store that creates the
+  new file, removes the old one and syncs the directory once passes under
+  the other two rules and loses both files under this one.
+- `Model::stale(true)`: where a file grew and the bytes written there were
+  lost, the place can read as what was there before instead of zeroes: the
+  file's own bytes from before it was cut shorter, or noise. A log that is
+  emptied by cutting it and written again gets its old records back, whole.
+- `Model::failed_sync_drops`, on by default: when a failpoint fails a file
+  sync, the blocks it was to write are dropped. They are on the disk or
+  not, and a later sync that succeeds does not settle them unless the
+  program wrote them again. This is what Linux does. A store that syncs
+  again after a failure and carries on is caught, and the report names the
+  failed sync.
+- `Model::stale_bytes()` and `Model::drops_on_failed_sync()` read the
+  settings.
+- Three more planted bugs in `examples/planted_bugs.rs` and the tests, one
+  for each of the above.
+- A second, larger workload in the survey (`--load churn`): 96 steps over
+  24 keys, with values written again and deleted, some of 40 KiB and more,
+  and the crate's own housekeeping run half-way where it has a call for
+  it.
+- `benches/states.rs`: crash states checked per second against the size of
+  the store. `cargo bench --bench states` runs it.
+
+### Changed
+
+- **Breaking in behaviour.** A sync that a failpoint fails used to leave
+  the file's writes pending, so the next sync that succeeded made them
+  durable. Now they are dropped (see above). A test that armed
+  `outage.fs.sync` and expects the old behaviour sets
+  `Model::failed_sync_drops(false)`.
+- A failed file sync is recorded and shown in the trace. It was the one
+  operation that left nothing behind.
+- File contents on the simulated disk are kept in 64 KiB pieces that crash
+  states share. A state costs what it changes, not the size of its files.
+  On my machine a store of 64 MiB went from 6 states a second to 497 with a
+  check that reads the whole file, and to 5,433 with a check that reads the
+  tail of it. `benches/states.rs` prints the table.
+
 ## [0.4.0] - 2026-12-09
 
 The kernel backend catches up with the in-process one and goes past it in

@@ -31,13 +31,16 @@ env:
 
 jobs:
   survey:
-    name: Survey (${{ matrix.fs }})
+    name: Survey (${{ matrix.fs }}, ${{ matrix.load }})
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
         fs: [ext4, xfs]
+        # plain: sixteen records written once each. churn: the larger
+        # workload, with values written again and deleted.
+        load: [plain, churn]
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -70,7 +73,7 @@ jobs:
       # Each workload once with no power cut: the workload and its check
       # agree before any crash state is tried.
       - name: Every workload, no power cut
-        run: survey/target/release/outage-survey dry
+        run: survey/target/release/outage-survey dry --load "${{ matrix.load }}"
       # When a crate fails its check the log says only that one did. The
       # result, with which one and its report, goes to a file that the next
       # step encrypts: the crate's maintainer hears of it before anyone
@@ -83,14 +86,14 @@ jobs:
           sudo mkdir -p /mnt/outage
           # shellcheck disable=SC2086
           survey/target/release/outage-survey kernel \
-            --fs "${{ matrix.fs }}" \
+            --fs "${{ matrix.fs }}"             --load "${{ matrix.load }}" \
             --work "$RUNNER_TEMP/survey" \
             --mount /mnt/outage \
             --failures "$RUNNER_TEMP/failures.txt" \
             $TARGETS | tee "$RUNNER_TEMP/result.md"
           status=${PIPESTATUS[0]}
           {
-            echo "### ${{ matrix.fs }}, kernel $(uname -r)"
+            echo "### ${{ matrix.fs }}, ${{ matrix.load }}, kernel $(uname -r)"
             echo
             cat "$RUNNER_TEMP/result.md"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -110,7 +113,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sealed-report-${{ matrix.fs }}
+          name: sealed-report-${{ matrix.fs }}-${{ matrix.load }}
           path: |
             ${{ runner.temp }}/report.enc
             ${{ runner.temp }}/report.key.enc

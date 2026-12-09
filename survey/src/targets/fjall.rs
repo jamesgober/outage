@@ -1,11 +1,11 @@
-//! fjall: one insert per record, then `persist(SyncAll)`.
+//! fjall: one insert or removal per step, then `persist(SyncAll)`.
 
 use std::path::Path;
 
 use fjall::{Database, KeyspaceCreateOptions, PersistMode};
 
 use super::Target;
-use crate::common::{Mode, RECORDS, Verdict, drive, judge, key, payload, text};
+use crate::common::{Load, Mode, Step, Verdict, drive, judge_keys, key, text};
 
 pub const TARGET: Target = Target {
     id: "fjall",
@@ -17,26 +17,34 @@ pub const TARGET: Target = Target {
     run,
 };
 
-fn run(mode: &Mode) -> Verdict {
-    drive(mode, workload, check)
+fn run(mode: &Mode, load: Load) -> Verdict {
+    drive(
+        mode,
+        load,
+        |dir, ack| workload(load, dir, ack),
+        |dir, acked| check(load, dir, acked),
+    )
 }
 
-fn workload(dir: &Path, ack: &mut dyn FnMut(u64)) -> Result<(), String> {
+fn workload(load: Load, dir: &Path, ack: &mut dyn FnMut(u64)) -> Result<(), String> {
     let db = Database::builder(dir.join("db")).open().map_err(text)?;
     let records = db
         .keyspace("records", KeyspaceCreateOptions::default)
         .map_err(text)?;
-    for i in 0..RECORDS {
-        records.insert(key(i), payload(i)).map_err(text)?;
+    for n in 0..load.len() {
+        match load.step(n) {
+            Step::Put { key: k, value } => records.insert(key(k), value).map_err(text)?,
+            Step::Delete { key: k } => records.remove(key(k)).map_err(text)?,
+        }
         db.persist(PersistMode::SyncAll).map_err(text)?;
-        ack(i);
+        ack(n);
     }
     drop(records);
     drop(db);
     Ok(())
 }
 
-fn check(dir: &Path, acked: usize) -> Result<(), String> {
+fn check(load: Load, dir: &Path, acked: usize) -> Result<(), String> {
     let db = Database::builder(dir.join("db"))
         .open()
         .map_err(|e| format!("the database does not open: {e}"))?;
@@ -53,5 +61,5 @@ fn check(dir: &Path, acked: usize) -> Result<(), String> {
     }
     drop(records);
     drop(db);
-    judge(acked, &found)
+    judge_keys(load, acked, &found)
 }

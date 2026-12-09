@@ -422,4 +422,6 @@ jobs:
           cargo fmt --manifest-path survey/Cargo.toml -- --check
           cargo clippy --locked --manifest-path survey/Cargo.toml -- -D warnings
       - name: Every workload, no power cut
-        run: cargo run --locked --manifest-path survey/Cargo.toml -- dry
+        run: |
+          cargo run --locked --manifest-path survey/Cargo.toml -- dry
+          cargo run --locked --manifest-path survey/Cargo.toml -- dry --load churn

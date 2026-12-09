@@ -2,10 +2,14 @@
 //!
 //! ```text
 //! survey list
-//! survey dry [TARGET...]
-//! survey kernel --fs ext4|xfs --work DIR --mount DIR
+//! survey dry [--load plain|churn] [TARGET...]
+//! survey kernel --fs ext4|xfs --work DIR --mount DIR [--load plain|churn]
 //!               [--show-failures | --failures FILE] [TARGET...]
 //! ```
+//!
+//! `plain` is sixteen records written once each. `churn` is the larger
+//! workload: values written, written again and deleted, with the crate's
+//! housekeeping run half-way.
 //!
 //! `kernel` needs Linux, root or passwordless `sudo`, and the
 //! `dm-log-writes` module. Each target runs in a process of its own, one
@@ -25,7 +29,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-use common::{Mode, RECORDS, Verdict};
+use common::{Load, Mode, Verdict};
 use outage::kernel::{FileSystem, Kernel};
 use targets::{TARGETS, Target};
 
@@ -36,14 +40,16 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let outcome = match args.first().map(String::as_str) {
         Some("list") => list(),
-        Some("dry") => all(&Run::Dry, &args[1..]),
+        Some("dry") => dry(&args[1..]),
         Some("kernel") => kernel(&args[1..]),
         // One target, in this process. What `dry` and `kernel` start.
         Some("one") => one(&args[1..]),
-        _ => Err("usage: survey list | dry [TARGET...] | \
-             kernel --fs ext4|xfs --work DIR --mount DIR \
+        _ => Err(
+            "usage: survey list | dry [--load plain|churn] [TARGET...] | \
+             kernel --fs ext4|xfs --work DIR --mount DIR [--load plain|churn] \
              [--show-failures | --failures FILE] [TARGET...]"
-            .to_owned()),
+                .to_owned(),
+        ),
     };
     match outcome {
         Ok(code) => code,
@@ -80,9 +86,23 @@ fn list() -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn dry(args: &[String]) -> Result<ExitCode, String> {
+    let mut load = Load::Plain;
+    let mut names = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--load" => load = Load::parse(args.next().map_or("", String::as_str))?,
+            other => names.push(other.to_owned()),
+        }
+    }
+    all(&Run::Dry, load, &names)
+}
+
 fn kernel(args: &[String]) -> Result<ExitCode, String> {
     let (mut fs, mut work, mut mount, mut show_failures) = (None, None, None, false);
     let mut failures = None;
+    let mut load = Load::Plain;
     let mut names = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -92,6 +112,7 @@ fn kernel(args: &[String]) -> Result<ExitCode, String> {
             "--mount" => mount = args.next().cloned(),
             "--show-failures" => show_failures = true,
             "--failures" => failures = args.next().cloned(),
+            "--load" => load = Load::parse(args.next().map_or("", String::as_str))?,
             other => names.push(other.to_owned()),
         }
     }
@@ -102,12 +123,12 @@ fn kernel(args: &[String]) -> Result<ExitCode, String> {
         show_failures,
         failures,
     };
-    all(&run, &names)
+    all(&run, load, &names)
 }
 
 /// Runs the named targets (all of them when none is named), each in a
 /// process of its own, and prints the result.
-fn all(run: &Run, names: &[String]) -> Result<ExitCode, String> {
+fn all(run: &Run, load: Load, names: &[String]) -> Result<ExitCode, String> {
     let chosen: Vec<&Target> = if names.is_empty() {
         TARGETS.iter().collect()
     } else {
@@ -116,11 +137,17 @@ fn all(run: &Run, names: &[String]) -> Result<ExitCode, String> {
             .map(|name| find(name))
             .collect::<Result<_, _>>()?
     };
+    // A target whose plain workload is already known to fail is not given
+    // the larger one: there is nothing more for it to show.
+    let chosen: Vec<&Target> = chosen
+        .into_iter()
+        .filter(|t| load == Load::Plain || t.known.is_none())
+        .collect();
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let mut rows = Vec::new();
     for target in &chosen {
         let mut command = Command::new(&exe);
-        let _ = command.arg("one").arg(target.id);
+        let _ = command.arg("one").arg(target.id).arg(load.name());
         match run {
             Run::Dry => {
                 let _ = command.arg("dry");
@@ -176,7 +203,10 @@ fn all(run: &Run, names: &[String]) -> Result<ExitCode, String> {
         }
     }
     // The whole result: the table, then the report of each failure.
-    let mut result = format!("{what}, {RECORDS} records per workload\n");
+    let mut result = match load {
+        Load::Plain => format!("{what}, {} records per workload\n", load.len()),
+        Load::Churn => format!("{what}, the larger workload, {} steps\n", load.len()),
+    };
     result.push_str(
         "| Crate | Version | A record is durable after | Result | States checked |\n|---|---|---|---|---|\n",
     );
@@ -251,6 +281,8 @@ fn all(run: &Run, names: &[String]) -> Result<ExitCode, String> {
 /// report after it.
 fn one(args: &[String]) -> Result<ExitCode, String> {
     let target = find(args.first().ok_or("one: which target?")?)?;
+    let load = Load::parse(args.get(1).ok_or("one: which workload?")?)?;
+    let args = &args[1..];
     let mode = match args.get(1).map(String::as_str) {
         Some("dry") => {
             let dir = env::temp_dir().join(format!(
@@ -279,7 +311,7 @@ fn one(args: &[String]) -> Result<ExitCode, String> {
         }
         other => return Err(format!("one: unknown mode {other:?}")),
     };
-    let verdict = (target.run)(&mode);
+    let verdict = (target.run)(&mode, load);
     if let Mode::Dry(dir) = &mode {
         let _ = std::fs::remove_dir_all(dir);
     }

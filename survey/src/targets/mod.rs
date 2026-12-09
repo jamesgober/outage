@@ -1,10 +1,12 @@
-//! The crates surveyed. Each target is one workload and one check:
+//! The crates surveyed. Each target is a workload in two sizes and one
+//! check:
 //!
-//! - the workload writes `RECORDS` records, one at a time, makes each
-//!   durable the way that crate's documentation says a write is made
-//!   durable, and acknowledges it;
+//! - the workload does one step at a time (a record written; in the larger
+//!   size also a value written again or deleted), makes each durable the
+//!   way that crate's documentation says a write is made durable, and
+//!   acknowledges it;
 //! - the check reopens the store on a crash state, reads everything back,
-//!   and hands it to `common::judge`.
+//!   and hands it to the rule in `common`.
 
 mod emdb;
 mod fjall;
@@ -16,7 +18,7 @@ mod sled;
 mod sqlite;
 mod wal_db;
 
-use crate::common::{Mode, Verdict};
+use crate::common::{Load, Mode, Verdict};
 
 /// One row of the table.
 pub struct Target {
@@ -33,7 +35,7 @@ pub struct Target {
     pub known: Option<&'static str>,
     /// The call after which the workload acknowledges a record.
     pub durable_by: &'static str,
-    pub run: fn(&Mode) -> Verdict,
+    pub run: fn(&Mode, Load) -> Verdict,
 }
 
 pub const TARGETS: &[Target] = &[

@@ -12,7 +12,7 @@ use okaywal::{
 };
 
 use super::Target;
-use crate::common::{Mode, RECORDS, Verdict, drive, judge, payload, text};
+use crate::common::{Load, Mode, Verdict, drive, judge_log, text};
 
 pub const TARGET: Target = Target {
     id: "okaywal",
@@ -24,8 +24,13 @@ pub const TARGET: Target = Target {
     run,
 };
 
-fn run(mode: &Mode) -> Verdict {
-    drive(mode, workload, check)
+fn run(mode: &Mode, load: Load) -> Verdict {
+    drive(
+        mode,
+        load,
+        |dir, ack| workload(load, dir, ack),
+        |dir, acked| check(load, dir, acked),
+    )
 }
 
 /// Collects what recovery hands back: the chunks of every entry that was
@@ -70,28 +75,23 @@ fn open(dir: &Path, manager: Collect) -> io::Result<WriteAheadLog> {
         .open(manager)
 }
 
-fn workload(dir: &Path, ack: &mut dyn FnMut(u64)) -> Result<(), String> {
+fn workload(load: Load, dir: &Path, ack: &mut dyn FnMut(u64)) -> Result<(), String> {
     let wal = open(dir, Collect::default()).map_err(text)?;
-    for i in 0..RECORDS {
+    for n in 0..load.len() {
         let mut entry = wal.begin_entry().map_err(text)?;
-        let _ = entry.write_chunk(&payload(i)).map_err(text)?;
+        let _ = entry.write_chunk(&load.bytes(n)).map_err(text)?;
         let _ = entry.commit().map_err(text)?;
-        ack(i);
+        ack(n);
     }
     wal.shutdown().map_err(text)
 }
 
-fn check(dir: &Path, acked: usize) -> Result<(), String> {
+fn check(load: Load, dir: &Path, acked: usize) -> Result<(), String> {
     let manager = Collect::default();
     let chunks = Arc::clone(&manager.chunks);
     let wal = open(dir, manager).map_err(|e| format!("the log does not open: {e}"))?;
     wal.shutdown().map_err(text)?;
     let chunks = chunks.lock().map_err(|_| "poisoned".to_owned())?;
     // A log has no keys: the position is the record number.
-    let found: Vec<(u64, Vec<u8>)> = chunks
-        .iter()
-        .enumerate()
-        .map(|(n, chunk)| (n as u64, chunk.clone()))
-        .collect();
-    judge(acked, &found)
+    judge_log(load, acked, &chunks)
 }

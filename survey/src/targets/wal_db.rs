@@ -6,7 +6,7 @@ use std::path::Path;
 use wal_db::Wal;
 
 use super::Target;
-use crate::common::{Mode, RECORDS, Verdict, drive, judge, payload, text};
+use crate::common::{Load, Mode, Verdict, drive, judge_log, text};
 
 /// Small enough that sixteen records fill several segments.
 const SEGMENT: u64 = 16 * 1024;
@@ -21,20 +21,25 @@ pub const TARGET: Target = Target {
     run,
 };
 
-fn run(mode: &Mode) -> Verdict {
-    drive(mode, workload, check)
+fn run(mode: &Mode, load: Load) -> Verdict {
+    drive(
+        mode,
+        load,
+        |dir, ack| workload(load, dir, ack),
+        |dir, acked| check(load, dir, acked),
+    )
 }
 
-fn workload(dir: &Path, ack: &mut dyn FnMut(u64)) -> Result<(), String> {
+fn workload(load: Load, dir: &Path, ack: &mut dyn FnMut(u64)) -> Result<(), String> {
     let wal = Wal::open_segmented(dir.join("log"), SEGMENT).map_err(text)?;
-    for i in 0..RECORDS {
-        let _ = wal.append_and_sync(&payload(i)).map_err(text)?;
-        ack(i);
+    for n in 0..load.len() {
+        let _ = wal.append_and_sync(&load.bytes(n)).map_err(text)?;
+        ack(n);
     }
     Ok(())
 }
 
-fn check(dir: &Path, acked: usize) -> Result<(), String> {
+fn check(load: Load, dir: &Path, acked: usize) -> Result<(), String> {
     let wal = Wal::open_segmented(dir.join("log"), SEGMENT)
         .map_err(|e| format!("the log does not open: {e}"))?;
     let mut found = Vec::new();
@@ -42,9 +47,9 @@ fn check(dir: &Path, acked: usize) -> Result<(), String> {
         let data = record
             .map_err(|e| format!("a record does not read: {e}"))?
             .into_data();
-        found.push((found.len() as u64, data));
+        found.push(data);
     }
-    // A log has no keys: the position is the record number, and `judge`
+    // A log has no keys: the position is the record number, and the rule
     // compares each record's bytes with the ones written at that position.
-    judge(acked, &found)
+    judge_log(load, acked, &found)
 }

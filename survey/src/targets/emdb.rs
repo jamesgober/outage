@@ -1,11 +1,12 @@
-//! emdb: one insert per record, then `flush()`.
+//! emdb: one insert or removal per step, then `flush()`. The larger
+//! workload compacts the file half-way.
 
 use std::path::Path;
 
 use emdb::Emdb;
 
 use super::Target;
-use crate::common::{Mode, RECORDS, Verdict, drive, judge, key, payload, text};
+use crate::common::{Load, Mode, Step, Verdict, drive, judge_keys, key, text};
 
 pub const TARGET: Target = Target {
     id: "emdb",
@@ -17,25 +18,36 @@ pub const TARGET: Target = Target {
     run,
 };
 
-fn run(mode: &Mode) -> Verdict {
-    drive(mode, workload, check)
+fn run(mode: &Mode, load: Load) -> Verdict {
+    drive(
+        mode,
+        load,
+        |dir, ack| workload(load, dir, ack),
+        |dir, acked| check(load, dir, acked),
+    )
 }
 
-fn workload(dir: &Path, ack: &mut dyn FnMut(u64)) -> Result<(), String> {
+fn workload(load: Load, dir: &Path, ack: &mut dyn FnMut(u64)) -> Result<(), String> {
     let db = Emdb::builder()
         .path(dir.join("survey.emdb"))
         .build()
         .map_err(text)?;
-    for i in 0..RECORDS {
-        db.insert(key(i), payload(i)).map_err(text)?;
+    for n in 0..load.len() {
+        if load.housekeeping() == Some(n) {
+            db.compact().map_err(text)?;
+        }
+        match load.step(n) {
+            Step::Put { key: k, value } => db.insert(key(k), value).map_err(text)?,
+            Step::Delete { key: k } => drop(db.remove(key(k)).map_err(text)?),
+        }
         db.flush().map_err(text)?;
-        ack(i);
+        ack(n);
     }
     drop(db);
     Ok(())
 }
 
-fn check(dir: &Path, acked: usize) -> Result<(), String> {
+fn check(load: Load, dir: &Path, acked: usize) -> Result<(), String> {
     let db = Emdb::builder()
         .path(dir.join("survey.emdb"))
         .build()
@@ -51,5 +63,5 @@ fn check(dir: &Path, acked: usize) -> Result<(), String> {
     }
     found.sort();
     drop(db);
-    judge(acked, &found)
+    judge_keys(load, acked, &found)
 }
