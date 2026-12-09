@@ -61,6 +61,9 @@ no longer cost their whole size at every crash state.
   scope armed around `Outage::run` used to fire inside the check too, on
   whichever crash state reached the count. A check has no way to get a
   failure from a failpoint now; nothing here needed one.
+- **Breaking.** `Model::block` takes a `u64` and `Model::block_size`
+  returns one, like `Kernel::block` and `Replayer::block`. Migration: a
+  literal needs nothing; a `u32` variable needs `u64::from(..)`.
 - `Log::open` takes `impl AsRef<Path>` instead of `&Path`. A call with
   `&path` still compiles.
 - `kernel::Log`, `Entry`, `Replayer`, `Fault` and `outage::failpoint` are

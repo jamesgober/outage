@@ -344,7 +344,7 @@ fn test_torn_header_needs_a_tear_to_be_seen() {
     // the in-place store is safe under the model: the finding above is about
     // tearing, not about anything else the store does.
     let report = Outage::new()
-        .model(Model::strict().block(toys::PAGE as u32))
+        .model(Model::strict().block(toys::PAGE as u64))
         .budget(Budget::exhaustive())
         .run(
             page_workload(PageFlavor::InPlace),

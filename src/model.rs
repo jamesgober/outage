@@ -108,10 +108,11 @@ impl Model {
 
     /// Sets the block size: the unit that reaches the disk whole or not at
     /// all. A write that covers several blocks can be torn between any of
-    /// them. `1` tears at any byte; `0` is taken as `1`.
+    /// them. `1` tears at any byte; `0` is taken as `1`, and a size past
+    /// 4 GiB as one block for any write.
     #[must_use]
-    pub fn block(mut self, bytes: u32) -> Self {
-        self.block = bytes.max(1);
+    pub fn block(mut self, bytes: u64) -> Self {
+        self.block = u32::try_from(bytes.max(1)).unwrap_or(u32::MAX);
         self
     }
 
@@ -155,8 +156,8 @@ impl Model {
 
     /// The block size in bytes.
     #[must_use]
-    pub fn block_size(&self) -> u32 {
-        self.block
+    pub fn block_size(&self) -> u64 {
+        u64::from(self.block)
     }
 
     /// Whether a file that grew can show stale bytes.
