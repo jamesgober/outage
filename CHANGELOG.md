@@ -42,6 +42,21 @@ no longer cost their whole size at every crash state.
 
 ### Changed
 
+- **Breaking.** `kernel::subsets` is no longer public. It picked which
+  cached writes a crash state keeps; `Kernel::subsets` and
+  `Replayer::subsets` set its cap as before. Nothing replaces a direct call.
+- **Breaking.** `failpoint::Action::Panic` and the `failpoint!` macro are
+  removed. Nothing here used either. `outage::failpoint!("name")` was
+  `outage::failpoint::hit("name")?`; write that. A panic at a point is a
+  `panic!` behind `if hit("name").is_err()`.
+- **Breaking in behaviour.** Failpoints are quiet while the check runs. A
+  scope armed around `Outage::run` used to fire inside the check too, on
+  whichever crash state reached the count. A check has no way to get a
+  failure from a failpoint now; nothing here needed one.
+- `Log::open` takes `impl AsRef<Path>` instead of `&Path`. A call with
+  `&path` still compiles.
+- `kernel::Log`, `Entry`, `Replayer`, `Fault` and `outage::failpoint` are
+  now on the list of what is settled in [docs/API.md](docs/API.md).
 - **Breaking in behaviour.** A sync that a failpoint fails used to leave
   the file's writes pending, so the next sync that succeeded made them
   durable. Now they are dropped (see above). A test that armed

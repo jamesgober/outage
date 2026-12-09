@@ -1500,6 +1500,8 @@ where
     C: Fn(&Path, &[A]) -> Result<(), EC>,
     EC: fmt::Display,
 {
+    // Failpoints are for the workload: none fires while the check runs.
+    let _quiet = crate::failpoint::quiet();
     match catch_unwind(AssertUnwindSafe(|| check(dir, acked))) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(e.to_string()),

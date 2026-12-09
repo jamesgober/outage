@@ -63,7 +63,7 @@
 - **A device that fails** - `Fault::writes(n)` and `Fault::everything(n)` make the device refuse requests from the workload's nth acknowledgement on (`dm-flakey`, `dm-error`). A store that reports success after a failed sync is caught.
 
 ### **Failpoints**
-- **Named points** - `outage::failpoint::hit("name")?` in the code under test; a test arms it to return an error or panic on the nth hit.
+- **Named points** - `outage::failpoint::hit("name")?` in the code under test; a test arms it to return an error on the nth hit. Points fire in the workload and stay quiet in the check.
 - **No shared state between tests** - a point is armed for the arming thread unless the test asks for a process-wide scope.
 - **Disk errors the same way** - the simulated disk reaches `outage.fs.write`, `outage.fs.sync` and the others before every operation.
 
@@ -399,7 +399,7 @@ Whatever the kernel and the file system did. The states are the device after eve
 ### **Version Compatibility**
 - **Rust**: 1.85+ (2024 edition)
 - **Platforms**: the in-process backend has no platform-specific code beyond the standard positioned-I/O traits; the kernel backend is Linux only
-- **API Stability**: pre-1.0. The names reviewed in 0.3 are meant to stay; `kernel::Fault` is new, and the pieces under `outage::kernel` that the backend is built from may still change
+- **API Stability**: pre-1.0. Every public name is now on the list of what is meant to stay until 1.0, in the [API reference](docs/API.md#what-is-settled)
 
 ### **Development Setup**
 ```bash

@@ -20,7 +20,8 @@
 //! - the device after every logged entry (every write, flush, FUA write and
 //!   mark);
 //! - for each run of writes still in the device's cache before a flush, the
-//!   device with only some of them, applied in log order ([`subsets`]);
+//!   device with only some of them, applied in log order
+//!   ([`Kernel::subsets`]);
 //! - each write longer than a file system block cut short at a block
 //!   boundary ([`Kernel::tears`], [`Kernel::block`]).
 //!
@@ -65,7 +66,7 @@ use std::{
 };
 
 pub use log::{Entry, Log};
-pub use replay::{Replayer, subsets};
+pub use replay::Replayer;
 
 use crate::run::{Acks, Budget, Error, Report};
 

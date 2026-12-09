@@ -139,7 +139,7 @@ impl Log {
     ///
     /// The file cannot be read, or it is not a version 1 `dm-log-writes`
     /// log ([`io::ErrorKind::InvalidData`]).
-    pub fn open(path: &Path) -> io::Result<Self> {
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let mut file = File::open(path)?;
         let mut sup = [0u8; 28];
         file.read_exact(&mut sup)?;
@@ -350,7 +350,7 @@ mod tests {
             .mark("a7")
             .write(9, 1, 1, true);
         std::fs::write(dir.join("log"), b.bytes()).unwrap();
-        let log = Log::open(&dir.join("log")).unwrap();
+        let log = Log::open(dir.join("log")).unwrap();
         let e = log.entries();
         assert_eq!((log.sector_size(), e.len()), (512, 5));
         assert_eq!((e[0].offset(), e[0].len()), (3 * 512, 2 * 512));
@@ -413,7 +413,7 @@ mod tests {
             Log::open(&path).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
-        assert!(Log::open(&dir.join("missing")).is_err());
+        assert!(Log::open(dir.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

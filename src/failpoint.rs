@@ -25,6 +25,12 @@
 //! assert_eq!(scope.hits("publish.before_rename"), 3);
 //! ```
 //!
+//! Points fire in the workload, not in the check. A scope armed around
+//! [`Outage::run`](crate::Outage::run) or [`check`](crate::check) is quiet
+//! while the check closure runs, on the thread that runs it: the check
+//! reads a disk after a crash, and a failure injected there would be a
+//! second fault nobody asked for. Hits are not counted there either.
+//!
 //! A point armed with [`scope`] fires only on the thread that armed it, so
 //! tests running in parallel do not see each other's points. Code that
 //! reaches a point on another thread needs [`global_scope`], which every
@@ -38,7 +44,7 @@
 //! `#[cfg(outage)]` as the crate documentation shows.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     io,
     marker::PhantomData,
     sync::{
@@ -79,8 +85,6 @@ impl When {
 pub enum Action {
     /// [`hit`] returns an error of this kind. Its message names the point.
     Error(io::ErrorKind),
-    /// [`hit`] panics. The message names the point.
-    Panic,
 }
 
 #[derive(Debug)]
@@ -102,6 +106,24 @@ static GLOBAL_TURN: Mutex<()> = Mutex::new(());
 
 thread_local! {
     static LOCAL: RefCell<Vec<Point>> = const { RefCell::new(Vec::new()) };
+    /// Above zero while a check runs on this thread: no point fires.
+    static QUIET: Cell<u32> = const { Cell::new(0) };
+}
+
+/// While this lives, no point fires on the thread that made it and no hit
+/// is counted there.
+pub(crate) struct Quiet(PhantomData<*const ()>);
+
+/// Makes every point quiet on this thread until the guard is dropped.
+pub(crate) fn quiet() -> Quiet {
+    QUIET.with(|q| q.set(q.get() + 1));
+    Quiet(PhantomData)
+}
+
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        QUIET.with(|q| q.set(q.get().saturating_sub(1)));
+    }
 }
 
 fn global() -> MutexGuard<'static, Vec<Point>> {
@@ -129,11 +151,6 @@ fn count(points: &mut [Point], name: &str) -> Option<Action> {
 /// # Errors
 ///
 /// The armed [`Action::Error`] kind, with a message naming the point.
-///
-/// # Panics
-///
-/// When the point is armed with [`Action::Panic`] and fires. That is the
-/// purpose of the action: it stands for a crash of the process at this line.
 #[inline]
 pub fn hit(name: &str) -> io::Result<()> {
     if ARMED.load(Ordering::Relaxed) == 0 {
@@ -144,6 +161,9 @@ pub fn hit(name: &str) -> io::Result<()> {
 
 #[cold]
 fn hit_armed(name: &str) -> io::Result<()> {
+    if QUIET.with(Cell::get) > 0 {
+        return Ok(());
+    }
     let local = LOCAL.with(|l| count(&mut l.borrow_mut(), name));
     let fired = match local {
         Some(action) => Some(action),
@@ -152,7 +172,6 @@ fn hit_armed(name: &str) -> io::Result<()> {
     match fired {
         None => Ok(()),
         Some(Action::Error(kind)) => Err(io::Error::new(kind, format!("failpoint `{name}` fired"))),
-        Some(Action::Panic) => panic!("failpoint `{name}` fired"),
     }
 }
 
@@ -248,24 +267,6 @@ impl Drop for Scope {
     }
 }
 
-/// Reaches a failpoint and returns its error from the enclosing function.
-///
-/// `outage::failpoint!("name")` is `outage::failpoint::hit("name")?`.
-///
-/// ```
-/// fn step() -> std::io::Result<u32> {
-///     outage::failpoint!("step");
-///     Ok(1)
-/// }
-/// assert_eq!(step().unwrap(), 1);
-/// ```
-#[macro_export]
-macro_rules! failpoint {
-    ($name:expr) => {
-        $crate::failpoint::hit($name)?
-    };
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
@@ -329,29 +330,34 @@ mod tests {
     }
 
     #[test]
-    fn test_panic_action_panics_with_the_point_name() {
-        let name = "failpoint.tests.panic";
-        let mut s = scope();
-        let _ = s.arm(name, When::Always, Action::Panic);
-        let caught = std::panic::catch_unwind(|| hit(name)).unwrap_err();
-        let text = caught.downcast_ref::<String>().cloned().unwrap_or_default();
-        assert!(text.contains(name), "{text}");
-    }
-
-    #[test]
-    fn test_macro_returns_the_error() {
+    fn test_first_fires_on_the_first_hits_only() {
         fn step() -> std::io::Result<u32> {
-            crate::failpoint!("failpoint.tests.macro");
+            hit("failpoint.tests.first")?;
             Ok(1)
         }
         assert_eq!(step().unwrap(), 1);
         let mut s = scope();
         let _ = s.arm(
-            "failpoint.tests.macro",
+            "failpoint.tests.first",
             When::First(1),
             Action::Error(ErrorKind::Other),
         );
         assert!(step().is_err());
         assert_eq!(step().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_points_are_quiet_and_uncounted_while_a_check_runs() {
+        let name = "failpoint.tests.quiet";
+        let mut s = scope();
+        let _ = s.arm(name, When::Always, Action::Error(ErrorKind::Other));
+        assert!(hit(name).is_err());
+        {
+            let _quiet = super::quiet();
+            let _nested = super::quiet();
+            assert!(hit(name).is_ok());
+        }
+        assert!(hit(name).is_err());
+        assert_eq!(s.hits(name), 2);
     }
 }

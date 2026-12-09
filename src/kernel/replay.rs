@@ -27,17 +27,8 @@ pub(crate) const CHECKED: &str = "outage-checked";
 /// at most `cap` distinct subsets, each sorted. Every proper subset when
 /// they fit; otherwise each write alone and all but each one (as many as
 /// fit), then seeded random subsets.
-///
-/// ```
-/// // Three writes: the six subsets that are neither empty nor all three.
-/// assert_eq!(outage::kernel::subsets(3, 16, 0).len(), 6);
-/// // Too many to list: capped, each write alone first.
-/// let some = outage::kernel::subsets(10, 8, 0);
-/// assert_eq!(some.len(), 8);
-/// assert_eq!(some[0], vec![0]);
-/// ```
 #[must_use]
-pub fn subsets(k: usize, cap: usize, seed: u64) -> Vec<Vec<usize>> {
+pub(crate) fn subsets(k: usize, cap: usize, seed: u64) -> Vec<Vec<usize>> {
     let mut out: Vec<Vec<usize>> = Vec::new();
     if k < 2 || cap == 0 {
         return out;
@@ -436,7 +427,9 @@ impl Replayer {
     /// - after **every** entry from there on, the device as the log has it
     ///   up to and including that entry;
     /// - for each run of cached writes, the device with only some of them
-    ///   applied (in log order), as [`subsets`] chooses;
+    ///   applied (in log order): every proper subset when they fit the cap
+    ///   set with [`subsets`](Self::subsets), otherwise each write alone,
+    ///   all but each one, then seeded random subsets;
     /// - each write cut short ([`tears`](Self::tears)).
     ///
     /// `check_image` gets the path of the image file; mounting it is the
@@ -726,7 +719,7 @@ mod tests {
 
     fn log_of(dir: &Path, b: &Builder) -> Log {
         std::fs::write(dir.join("log"), b.bytes()).unwrap();
-        Log::open(&dir.join("log")).unwrap()
+        Log::open(dir.join("log")).unwrap()
     }
 
     /// The reference: store-io's `subsets` (tests/crash.rs),

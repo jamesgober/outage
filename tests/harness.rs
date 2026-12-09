@@ -702,3 +702,40 @@ fn test_an_error_says_outage_once() {
         "outage: the recorded run has no state Replay::new(4, 0).during_recovery(99, 0)"
     );
 }
+
+#[test]
+fn test_failpoints_armed_around_a_run_stay_out_of_the_check() {
+    use outage::failpoint::{self, Action, When};
+
+    let mut scope = failpoint::scope();
+    // The workload syncs twice. The check syncs too, on every state, and
+    // none of its syncs is failed or counted.
+    let _ = scope.arm(
+        "outage.fs.sync",
+        When::From(2),
+        Action::Error(io::ErrorKind::Other),
+    );
+    let checked = std::cell::Cell::new(0);
+    let result = outage::check(
+        |dir: &Path, acks: &mut Acks<u8>| {
+            let mut file = fs::File::create(dir.join("data"))?;
+            file.sync_all()?;
+            fs::File::open(dir)?.sync_all()?;
+            acks.push(0);
+            file.write_all(b"more")?;
+            // The second file sync of the run: this one fails.
+            assert!(file.sync_all().is_err());
+            Ok::<(), io::Error>(())
+        },
+        |dir: &Path, _: &[u8]| {
+            let mut scratch = fs::File::create(dir.join("scratch")).map_err(|e| e.to_string())?;
+            scratch.write_all(b"x").map_err(|e| e.to_string())?;
+            scratch.sync_all().map_err(|e| e.to_string())?;
+            checked.set(checked.get() + 1);
+            Ok::<(), String>(())
+        },
+    );
+    let report = result.unwrap();
+    assert!(checked.get() >= report.states_checked);
+    assert_eq!(scope.hits("outage.fs.sync"), 2);
+}

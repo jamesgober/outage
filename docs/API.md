@@ -43,7 +43,7 @@ Version 0.3.0. Pre-1.0. The names on this page were reviewed for this version an
   - [Functions](#functions)
   - [What differs from `std::fs`](#what-differs-from-stdfs)
 - [`outage::failpoint`](#outagefailpoint)
-  - [`hit` and `failpoint!`](#hit-and-failpoint)
+  - [`hit`](#hit)
   - [`scope` and `global_scope`](#scope-and-global_scope)
   - [`When` and `Action`](#when-and-action)
   - [Points the simulated disk reaches](#points-the-simulated-disk-reaches)
@@ -52,7 +52,6 @@ Version 0.3.0. Pre-1.0. The names on this page were reviewed for this version an
   - [`Fault`](#fault)
   - [`Log` and `Entry`](#log-and-entry)
   - [`Replayer`](#replayer)
-  - [`subsets`](#subsets)
 - [`VERSION`](#version)
 
 ---
@@ -66,7 +65,9 @@ The API was first written against toy stores. For 0.3 it was read again next to 
 - `Acks`, `Budget` and `Replay`, by those names;
 - `Report`, `Failure`, `RecoveryCrash`, `Image` and `Error`;
 - `Model` and `Names`;
-- `kernel::Kernel` and `kernel::FileSystem`;
+- `kernel::Kernel`, `kernel::FileSystem` and `kernel::Fault`;
+- `kernel::Log`, `kernel::Entry` and `kernel::Replayer`, the pieces the kernel backend is built from, for a log recorded some other way;
+- `outage::failpoint`: `hit`, `scope`, `global_scope`, `Scope`, `When` and `Action`;
 - `outage::fs`, which follows `std::fs` and has no names of its own to settle.
 
 The three names that were open:
@@ -77,11 +78,10 @@ The three names that were open:
 
 Settled does not mean closed. Methods can be added. `Report` can gain fields, and `Error`, `Names`, `FileSystem`, `When` and `Action` can gain variants: all of them are `#[non_exhaustive]`.
 
-Not settled:
+The last two lines of that list were open until 0.5. What settling them changed:
 
-- `kernel::Fault`, new in 0.4.
-- `kernel::Log`, `kernel::Entry`, `kernel::Replayer` and `kernel::subsets`. They are the pieces the kernel backend is built from. 0.4 changed what they do (every write is torn, FUA writes included) and they have not been read as an API of their own yet.
-- `outage::failpoint`. It has not changed since 0.1 and I have no plan to change it, but neither port used it, so it has had less use than the rest.
+- **The kernel pieces.** `kernel::subsets`, the function that picks which cached writes a state keeps, is no longer public: `Kernel::subsets` and `Replayer::subsets` set its cap, and nothing outside the crate had a reason to call it. `Log::open` takes any path type, like every other function here. The `Replayer` gives the states of one crash; a second crash and a failing device need the devices `Kernel` sets up, and stay there.
+- **Failpoints.** 0.5 gave them their first real job: failing a sync part-way through a workload, for the rule about what a failed sync leaves behind. Two things came out of that. Points are now quiet while the check runs: a scope armed around a run used to fire inside the check as well, on whichever crash state happened to reach the count. And the parts nothing used are gone: `Action::Panic` (a workload that panics is not a crash state here) and the `failpoint!` macro (it was `hit(name)?`).
 
 ---
 
@@ -397,15 +397,17 @@ This module's own types.
 
 Named points where a test makes the code under test fail. Independent of the simulated disk.
 
-### `hit` and `failpoint!`
+### `hit`
 
 ```rust
 pub fn hit(name: &str) -> io::Result<()>
 ```
 
-Reaches the point `name`. Returns `Ok(())` unless a test armed the point and its trigger matches this hit. With nothing armed anywhere in the process it is one atomic load. `outage::failpoint!("name")` is `hit("name")?`.
+Reaches the point `name`. Returns `Ok(())` unless a test armed the point and its trigger matches this hit. With nothing armed anywhere in the process it is one atomic load.
 
-**Errors**: the armed `Action::Error` kind, with a message naming the point. **Panics**: when armed with `Action::Panic` and the trigger matches.
+Points fire in the workload and not in the check. While the check closure runs, on the thread that runs it, every point is quiet and no hit is counted, so a scope can be armed around `Outage::run` and mean the workload.
+
+**Errors**: the armed `Action::Error` kind, with a message naming the point.
 
 ### `scope` and `global_scope`
 
@@ -437,7 +439,6 @@ assert!(scope.hits("publish.before_rename") >= 2);
 | `Action` | Effect |
 |---|---|
 | `Error(io::ErrorKind)` | `hit` returns that error |
-| `Panic` | `hit` panics, standing for a crash of the process at that line |
 
 Triggers count hits. There is no probability, so a run repeats exactly.
 
@@ -502,7 +503,7 @@ From the failure on, the workload may return an error and the run goes on: a sto
 
 ### `Log` and `Entry`
 
-`Log::open(path)` reads every entry header of a version 1 `dm-log-writes` log. `entries()` gives them in order; `sector_size()` the log's sector size; `apply(image, entry)` writes one entry to a device image (a discard as zeroes).
+`Log::open(path)` (any path type) reads every entry header of a version 1 `dm-log-writes` log. `entries()` gives them in order; `sector_size()` the log's sector size; `apply(image, entry)` writes one entry to a device image (a discard as zeroes).
 
 `Entry`: `offset()`, `len()`, `is_empty()`, `is_flush()`, `is_fua()`, `is_discard()`, `mark()`, `is_write()` (it carries bytes for the device: not a discard or a mark), and `is_cached_write()` (a write that is not FUA and not a flush, discard or mark: one the device may still have had in its cache).
 
@@ -519,24 +520,20 @@ Replays a log into crash states, with the mount step left to the caller.
 | `block(bytes)` | As on `Kernel`, except that the default (`0`) is the log's sector size: the replayer does not know what file system is on the device |
 | `run(&log, &acks, check_image)` | Calls `check_image(image_path, acked)` for each state |
 
+For each run of cached writes before a flush, the states that keep only some of them are every proper subset when those fit the cap; otherwise each write alone, all but each one, then seeded random subsets.
+
+The replayer gives the states of one crash. A second crash during recovery and a device that fails are `Kernel`'s: they need the devices it sets up.
+
 Acknowledgement `n` is the mark `a<n>` in the log. An image that passes is removed; the failing one is kept and named by `Failure::kept_at`.
 
 ```rust
 use outage::kernel::{Log, Replayer};
 
-let log = Log::open(std::path::Path::new("log.img"))?;
+let log = Log::open("log.img")?;
 let report = Replayer::new("work", 512 << 20)
     .subsets(64)
     .run(&log, &acks, |image, acked| mount_and_check(image, acked))?;
 ```
-
-### `subsets`
-
-```rust
-pub fn subsets(k: usize, cap: usize, seed: u64) -> Vec<Vec<usize>>
-```
-
-Which members of a run of `k` cached writes a crash before their flush could have kept, besides none and all: every proper subset when they fit `cap`, otherwise each alone, all but each one, then seeded random subsets.
 
 ---
 
