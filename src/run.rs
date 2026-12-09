@@ -827,6 +827,7 @@ impl RecoveryCrash {
 
     /// The second crash point: just after this operation of recovery
     /// (numbered from 0). On the kernel backend, just after this entry of
+    /// the log of what recovery wrote.
     ///
     /// # Examples
     ///
@@ -869,7 +870,6 @@ impl RecoveryCrash {
     /// // The second crash comes just after the cut.
     /// assert_eq!(second.point(), 1);
     /// ```
-    /// the log of what recovery wrote.
     #[must_use]
     pub fn point(&self) -> usize {
         self.point
@@ -925,6 +925,7 @@ impl RecoveryCrash {
     }
 
     /// What the second crash took of recovery's own pending operations, one
+    /// line each.
     ///
     /// # Examples
     ///
@@ -968,7 +969,6 @@ impl RecoveryCrash {
     /// assert_eq!(second.lost().len(), 1);
     /// assert!(second.lost()[0].contains("write data"));
     /// ```
-    /// line each.
     #[must_use]
     pub fn lost(&self) -> &[String] {
         &self.lost
@@ -1011,6 +1011,7 @@ impl Failure {
 
     /// The crash point: the crash happens just after this recorded
     /// operation (numbered from 0). It is the earliest crash point at which
+    /// an explored state fails.
     ///
     /// # Examples
     ///
@@ -1040,7 +1041,6 @@ impl Failure {
     /// // Operation 3 is the acknowledgement, and the crash comes just after it.
     /// assert_eq!(failure.point(), 3);
     /// ```
-    /// an explored state fails.
     #[must_use]
     pub fn point(&self) -> usize {
         self.point
@@ -1082,7 +1082,7 @@ impl Failure {
     /// What the crash took, one line each: writes lost or torn, lengths not
     /// updated, names not made durable. After reduction, restoring any one
     /// of them makes the check pass or changes how it fails.
-    ///
+    /// For a failure with a second crash this is what the first one took.
     ///
     /// # Examples
     ///
@@ -1112,7 +1112,6 @@ impl Failure {
     /// assert_eq!(failure.lost().len(), 1);
     /// assert!(failure.lost()[0].contains("write byte"));
     /// ```
-    /// For a failure with a second crash this is what the first one took.
     #[must_use]
     pub fn lost(&self) -> &[String] {
         &self.lost
