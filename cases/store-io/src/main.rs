@@ -114,7 +114,7 @@ impl Options {
         let (mut fs, mut work, mut mount, mut failures) = (None, None, None, None);
         // 64 subsets for each run of cached writes is the number of
         // store-io's own crash job.
-        let (mut subsets, mut block, mut second, mut step) = (64usize, 0u64, 4_000usize, 1usize);
+        let (mut subsets, mut block, mut second, mut step) = (64usize, 4096u64, 4_000usize, 1usize);
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -147,8 +147,8 @@ impl Options {
     }
 
     /// outage's defaults for the device (512 MiB) and its log (2 GiB) are
-    /// the sizes store-io's own crash job uses. Writes are torn at the
-    /// device's sector size unless `--block` says otherwise.
+    /// the sizes store-io's own crash job uses. Writes are torn between
+    /// 4096-byte blocks unless `--block` says otherwise.
     fn kernel(&self) -> Kernel {
         Kernel::new(&self.work, &self.mount)
             .file_system(self.fs)
