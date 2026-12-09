@@ -1,0 +1,15 @@
+# store-io's crash scenario on outage's kernel backend. Not part of the
+# outage crate: `cargo run --manifest-path cases/store-io/Cargo.toml -- dry`.
+[package]
+name = "store-io-case"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+outage = { path = "../.." }
+# The release this case is about, from crates.io. Cargo.lock pins the rest.
+store-io = "=0.6.1"
+
+[workspace]

@@ -191,6 +191,106 @@ jobs:
       - name: Run the case
         run: cargo run --manifest-path cases/wal-db/Cargo.toml
 
+  # The second worked example, cases/store-io: store-io 0.6.1 from
+  # crates.io, unchanged. First its workload and its check with no power
+  # cut, on each system store-io has a backend for.
+  case-store-io:
+    name: Case (store-io, no power cut, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cases/store-io
+      - name: Format and clippy
+        run: |
+          cargo fmt --manifest-path cases/store-io/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path cases/store-io/Cargo.toml -- -D warnings
+      - name: The workload and its check, no power cut
+        run: cargo run --locked --manifest-path cases/store-io/Cargo.toml -- dry
+
+  # Then every state a power cut could leave, on a real ext4 and a real XFS
+  # over dm-log-writes. store-io writes with direct I/O through io_uring,
+  # which only this backend sees.
+  case-store-io-kernel:
+    name: Case (store-io, dm-log-writes, ${{ matrix.fs }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ext4, xfs]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cases/store-io
+      - name: Build
+        run: cargo build --release --locked --manifest-path cases/store-io/Cargo.toml
+      # Without the module there is nothing to run, and the job says so and
+      # fails: it must never pass by skipping.
+      - name: The dm-log-writes module
+        run: bash .github/scripts/dm-log-writes.sh "${{ matrix.fs }}"
+      # The report of a state that fails goes to a file the next step
+      # encrypts, and the log says only that one failed: a durability bug in
+      # a published crate is fixed before it is printed here.
+      - name: Crash states on a real file system
+        run: |
+          set -uo pipefail
+          sudo mkdir -p /mnt/outage
+          cases/store-io/target/release/store-io-case kernel \
+            --fs "${{ matrix.fs }}" \
+            --work "$RUNNER_TEMP/store-io" \
+            --mount /mnt/outage \
+            --failures "$RUNNER_TEMP/failures.txt" | tee "$RUNNER_TEMP/result.txt"
+          status=${PIPESTATUS[0]}
+          {
+            echo "### store-io 0.6.1 on ${{ matrix.fs }}, kernel $(uname -r)"
+            echo
+            cat "$RUNNER_TEMP/result.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # A pass that checked nothing is not a pass.
+          if [ "$status" = 0 ]; then
+            grep -Eq '^[1-9][0-9]* crash states checked' "$RUNNER_TEMP/result.txt"
+            status=$?
+          fi
+          exit "$status"
+      - name: Seal the report of a failure
+        if: always()
+        run: |
+          set -eu
+          [ -s "$RUNNER_TEMP/failures.txt" ] || exit 0
+          cd "$RUNNER_TEMP"
+          openssl rand -hex 32 > report.key
+          openssl enc -aes-256-cbc -pbkdf2 -pass file:report.key -in failures.txt -out report.enc
+          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/survey/report-key.pem" \
+            -pkeyopt rsa_padding_mode:oaep -in report.key -out report.key.enc
+          rm -f failures.txt report.key
+      - name: Keep the sealed report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-report-store-io-${{ matrix.fs }}
+          path: |
+            ${{ runner.temp }}/report.enc
+            ${{ runner.temp }}/report.key.enc
+          if-no-files-found: ignore
+      - name: Nothing left mounted or mapped
+        if: always()
+        run: |
+          findmnt /mnt/outage && { echo "::error::/mnt/outage is still mounted"; exit 1; } || true
+          sudo dmsetup ls
+          sudo losetup -a
+
   package:
     name: Package
     runs-on: ubuntu-latest
