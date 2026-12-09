@@ -254,11 +254,12 @@ The reader and the replay do not need the device: `Log::open` and `Replayer::run
 
 ### A second crash on the kernel backend
 
-When a state passes, it is mounted once more through a `log-writes` target of its own, and the check runs there. What reaches the device during that mount and that check is logged: the file system's own journal replay, and whatever the store writes when it opens (a tail cut off, an index rebuilt, a journal folded in). Those entries are then cut the same three ways, after each entry, with subsets of each cached run, and torn, on top of the first state. The check runs on each result with the same acknowledgements.
+When a state passes, it is mounted once more through a `log-writes` target of its own, and the check runs there. The mount finishes first: the file system replays its journal, that is flushed, and it is in every state that follows. What reaches the device from then on is logged: whatever the store writes when it opens (a tail cut off, an index rebuilt, a journal folded in), and anything the file system writes on its own once it is mounted. Those entries are then cut the same three ways, after each entry, with subsets of each cached run, and torn, on top of the first state. The check runs on each result with the same acknowledgements.
 
 - **A check that only reads** writes nothing itself, and the mount is `noatime` so that reading does not write either. What is left is what the file system writes on its own after it has mounted a crashed device. In CI, XFS logged nothing there and a read-only check had no second crash; ext4 logged about four entries per state, so on ext4 even a read-only check has second-crash states, and they test the file system more than the store.
 - **Budget.** `Outage::recovery(Budget)`, as on the in-process backend: `per_point` bounds the subsets and the tears at one entry of recovery, `total` bounds these checks over the run, spread evenly over the workload's states. The default here is 16 and 2,000, since every state is a device image and a mount. A state whose share is nothing is checked the plain way.
 - **One level.** The recovery after the second crash is not cut again.
+- **Not the journal replay.** A power cut while the file system replays its own journal is not built: the replay is whole in every second-crash state.
 - **Off switch.** `Outage::without_recovery_crashes()`.
 
 A failure found this way reports both crashes, with the entries of both logs, and keeps the image the second crash left.

@@ -79,7 +79,7 @@ In the same run `dry` passed on Linux (io_uring), on macOS (one system call per 
 - The device as it stood after every logged write, flush, FUA write and mark, from the store's creation on, and for each run of writes still in the device's cache before a flush, up to 64 of the states that keep only some of them.
 - Torn writes: each write also cut short at up to three 4,096-byte boundaries.
 - The file system's own journal replay on every one of those states: each is mounted the way it would be after a power cut.
-- A second power cut, during the mount and the writable open of a state that passed: up to 4,000 such states in a run, spread evenly over the first crash states.
+- A second power cut, during the writable open of a state that passed: up to 4,000 such states in a run, spread evenly over the first crash states.
 - A device that fails after a push and does not come back, with `dm-flakey` and with `dm-error`: store-io has to stop, and what it acknowledged has to be there.
 
 ## What it does not cover
