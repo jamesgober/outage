@@ -102,7 +102,7 @@ outage goes into the crate under test behind a cfg, so that a normal build does 
 
 ```toml
 [target.'cfg(outage)'.dependencies]
-outage = "0.2"
+outage = "0.4"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)'] }

@@ -69,7 +69,8 @@ pub enum Mode {
     /// agree before any crash state is tried.
     Dry(PathBuf),
     /// The kernel backend: a real file system on a `dm-log-writes` device.
-    Kernel(Kernel),
+    /// With `second`, the recovery each crash state triggers is cut too.
+    Kernel { kernel: Kernel, second: bool },
 }
 
 /// What a run came to.
@@ -120,8 +121,13 @@ where
                 Err(other) => Verdict::Error(other.to_string()),
             }
         }
-        Mode::Kernel(kernel) => {
-            let result = Outage::new().kernel(kernel.clone()).run(
+        Mode::Kernel { kernel, second } => {
+            let outage = if *second {
+                Outage::new()
+            } else {
+                Outage::new().without_recovery_crashes()
+            };
+            let result = outage.kernel(kernel.clone()).run(
                 |dir: &Path, acks: &mut Acks<u64>| workload(dir, &mut |i| acks.push(i)),
                 |dir: &Path, acked: &[u64]| check(dir, acked.len()),
             );

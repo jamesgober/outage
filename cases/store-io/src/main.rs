@@ -21,7 +21,9 @@
 //! `faults` runs the workload once for every value it pushes, and makes the
 //! device fail right after that push: first every write and flush, then
 //! every request. The store has to stop, and what it acknowledged has to be
-//! on the device. `--step N` fails after every Nth push only.
+//! on the device. `--step N` fails after every Nth push only. Each run of
+//! the sweep takes up to 40 states from a second power cut, unless
+//! `--second` says otherwise.
 //!
 //! `kernel` and `faults` need Linux, root or passwordless `sudo`, and the
 //! `dm-log-writes` and `dm-flakey` modules. The folder's README says what
@@ -104,7 +106,8 @@ struct Options {
     mount: PathBuf,
     subsets: usize,
     block: u64,
-    second: usize,
+    /// `--second`, when given.
+    second: Option<usize>,
     step: usize,
     failures: Option<String>,
 }
@@ -114,7 +117,7 @@ impl Options {
         let (mut fs, mut work, mut mount, mut failures) = (None, None, None, None);
         // 64 subsets for each run of cached writes is the number of
         // store-io's own crash job.
-        let (mut subsets, mut block, mut second, mut step) = (64usize, 4096u64, 4_000usize, 1usize);
+        let (mut subsets, mut block, mut second, mut step) = (64usize, 4096u64, None, 1usize);
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -124,7 +127,7 @@ impl Options {
                 "--mount" => mount = Some(value()?.clone()),
                 "--subsets" => subsets = value()?.parse().map_err(text)?,
                 "--block" => block = value()?.parse().map_err(text)?,
-                "--second" => second = value()?.parse().map_err(text)?,
+                "--second" => second = Some(value()?.parse::<usize>().map_err(text)?),
                 "--step" => step = value()?.parse::<usize>().map_err(text)?.max(1),
                 "--failures" => failures = Some(value()?.clone()),
                 other => return Err(format!("unknown argument {other}\n{USAGE}")),
@@ -157,13 +160,12 @@ impl Options {
     }
 
     /// At most eight subsets or tears at one entry of what the check
-    /// writes, `--second` states in all.
-    fn outage(&self, kernel: Kernel) -> Outage {
+    /// writes, `--second` states in all (`second` when it was not given).
+    fn outage(&self, kernel: Kernel, second: usize) -> Outage {
         let outage = Outage::new().kernel(kernel);
-        if self.second == 0 {
-            outage.without_recovery_crashes()
-        } else {
-            outage.recovery(Budget::new(8, self.second))
+        match self.second.unwrap_or(second) {
+            0 => outage.without_recovery_crashes(),
+            states => outage.recovery(Budget::new(8, states)),
         }
     }
 
@@ -182,7 +184,7 @@ impl Options {
 
 /// The workload on a logged device, the check on every crash state.
 fn kernel(options: &Options) -> Result<(), String> {
-    match options.outage(options.kernel()).run(workload, check) {
+    match options.outage(options.kernel(), 4_000).run(workload, check) {
         Ok(report) => {
             println!("{report}");
             Ok(())
@@ -208,7 +210,8 @@ fn faults(options: &Options) -> Result<(), String> {
         let (mut runs, mut states, mut second) = (0usize, 0usize, 0usize);
         for after in (1..=pushes).step_by(options.step) {
             let kernel = options.kernel().fault(make(after));
-            match options.outage(kernel).run(workload, check) {
+            // A sweep is many runs: a small share of second power cuts each.
+            match options.outage(kernel, 40).run(workload, check) {
                 Ok(report) => {
                     runs += 1;
                     states += report.states_checked;

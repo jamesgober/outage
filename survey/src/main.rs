@@ -4,8 +4,14 @@
 //! survey list
 //! survey dry [TARGET...]
 //! survey kernel --fs ext4|xfs --work DIR --mount DIR
+//!               [--tears N] [--second-crash]
 //!               [--show-failures | --failures FILE] [TARGET...]
 //! ```
+//!
+//! Without `--tears` and `--second-crash` a run is the one docs/SURVEY.md
+//! tabulates: every write whole or absent, one power cut. `--tears N` also
+//! cuts each write short at up to N block boundaries, and `--second-crash`
+//! cuts the recovery each crash state triggers.
 //!
 //! `kernel` needs Linux, root or passwordless `sudo`, and the
 //! `dm-log-writes` module. Each target runs in a process of its own, one
@@ -41,7 +47,7 @@ fn main() -> ExitCode {
         // One target, in this process. What `dry` and `kernel` start.
         Some("one") => one(&args[1..]),
         _ => Err("usage: survey list | dry [TARGET...] | \
-             kernel --fs ext4|xfs --work DIR --mount DIR \
+             kernel --fs ext4|xfs --work DIR --mount DIR [--tears N] [--second-crash] \
              [--show-failures | --failures FILE] [TARGET...]"
             .to_owned()),
     };
@@ -65,6 +71,10 @@ enum Run {
         /// Where the whole result goes when a failure keeps it from being
         /// printed.
         failures: Option<String>,
+        /// Block boundaries each write is also cut at.
+        tears: usize,
+        /// Whether recovery is cut by a second power cut.
+        second: bool,
     },
 }
 
@@ -83,10 +93,18 @@ fn list() -> Result<ExitCode, String> {
 fn kernel(args: &[String]) -> Result<ExitCode, String> {
     let (mut fs, mut work, mut mount, mut show_failures) = (None, None, None, false);
     let mut failures = None;
+    let (mut tears, mut second) = (0, false);
     let mut names = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--tears" => {
+                tears = args
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .ok_or("--tears takes a number")?;
+            }
+            "--second-crash" => second = true,
             "--fs" => fs = args.next().cloned(),
             "--work" => work = args.next().cloned(),
             "--mount" => mount = args.next().cloned(),
@@ -101,6 +119,8 @@ fn kernel(args: &[String]) -> Result<ExitCode, String> {
         mount: mount.ok_or("--mount DIR is missing")?,
         show_failures,
         failures,
+        tears,
+        second,
     };
     all(&run, &names)
 }
@@ -126,9 +146,15 @@ fn all(run: &Run, names: &[String]) -> Result<ExitCode, String> {
                 let _ = command.arg("dry");
             }
             Run::Kernel {
-                fs, work, mount, ..
+                fs,
+                work,
+                mount,
+                tears,
+                second,
+                ..
             } => {
                 let _ = command.args(["kernel", fs, work, mount]);
+                let _ = command.arg(tears.to_string()).arg(second.to_string());
             }
         }
         eprintln!("running a target ({} of {})", rows.len() + 1, chosen.len());
@@ -165,7 +191,20 @@ fn all(run: &Run, names: &[String]) -> Result<ExitCode, String> {
     };
     let what = match run {
         Run::Dry => "no power cut, a plain directory".to_owned(),
-        Run::Kernel { fs, .. } => format!("{fs} on dm-log-writes"),
+        Run::Kernel {
+            fs, tears, second, ..
+        } => format!(
+            "{fs} on dm-log-writes, {}, {}",
+            match tears {
+                0 => "whole writes".to_owned(),
+                n => format!("writes torn at up to {n} block boundaries"),
+            },
+            if *second {
+                "a second power cut during recovery"
+            } else {
+                "one power cut"
+            }
+        ),
     };
 
     // A run that could not reach a verdict says nothing about the crate, so
@@ -189,10 +228,14 @@ fn all(run: &Run, names: &[String]) -> Result<ExitCode, String> {
                 entries,
             } => (
                 "passes".to_owned(),
-                format!(
-                    "{states} at {crash_points} crash points ({entries} log entries), \
-                     {second} after a second crash"
-                ),
+                if matches!(run, Run::Kernel { second: true, .. }) {
+                    format!(
+                        "{states} at {crash_points} crash points ({entries} log entries), \
+                         {second} after a second crash"
+                    )
+                } else {
+                    format!("{states} at {crash_points} crash points ({entries} log entries)")
+                },
             ),
             Verdict::Fail { message, .. } if stated(target) => (
                 format!("**fails**, as docs/SURVEY.md says: {message}"),
@@ -269,13 +312,17 @@ fn one(args: &[String]) -> Result<ExitCode, String> {
             };
             let work = PathBuf::from(args.get(3).ok_or("one: no work directory")?);
             let mount = args.get(4).ok_or("one: no mount point")?;
-            Mode::Kernel(
-                Kernel::new(work.join(target.id), mount)
+            let tears = args.get(5).and_then(|n| n.parse().ok()).unwrap_or(0);
+            let second = args.get(6).is_some_and(|s| s == "true");
+            Mode::Kernel {
+                kernel: Kernel::new(work.join(target.id), mount)
                     .file_system(fs)
                     .size(512 << 20)
                     .log_size(2 << 30)
-                    .subsets(16),
-            )
+                    .subsets(16)
+                    .tears(tears),
+                second,
+            }
         }
         other => return Err(format!("one: unknown mode {other:?}")),
     };

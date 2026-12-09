@@ -15,6 +15,15 @@ on:
         description: "Targets to run, separated by spaces (empty: all of them)"
         required: false
         default: ""
+      tears:
+        description: "Block boundaries each write is also cut at (0: whole writes, as in docs/SURVEY.md)"
+        required: false
+        default: "0"
+      second:
+        description: "Also cut the recovery of each crash state (a second power cut)"
+        type: boolean
+        required: false
+        default: false
   schedule:
     - cron: "17 5 * * 1"
 
@@ -78,6 +87,8 @@ jobs:
       - name: Crash states on a real file system
         env:
           TARGETS: ${{ inputs.targets }}
+          TEARS: ${{ inputs.tears || '0' }}
+          SECOND: ${{ inputs.second && '--second-crash' || '' }}
         run: |
           set -uo pipefail
           sudo mkdir -p /mnt/outage
@@ -87,6 +98,7 @@ jobs:
             --work "$RUNNER_TEMP/survey" \
             --mount /mnt/outage \
             --failures "$RUNNER_TEMP/failures.txt" \
+            --tears "$TEARS" $SECOND \
             $TARGETS | tee "$RUNNER_TEMP/result.md"
           status=${PIPESTATUS[0]}
           {

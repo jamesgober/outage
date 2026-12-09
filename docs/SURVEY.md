@@ -133,8 +133,8 @@ It does not mean the crate has no crash bug. A pass is not a proof, and the one 
 
 - **The workload is small and plain.** Sixteen records, one writer, no deletes, no updates, no compaction, no checkpoint, no large values, no second table. Most crash bugs that have been found in real stores needed more than this to show.
 - **One way of using each crate.** Each has other durability settings, other write paths and other platforms. None of those was run.
-- **No torn writes.** A write is applied whole or not at all; writes cut at a sector boundary were not tried in this survey, though the backend can.
-- **No second crash.** The kernel backend does not cut the recovery it triggers.
+- **Whole writes.** In the run tabulated here a write is applied whole or not at all. Since 0.4 the backend can also cut a write short at a block boundary, and the survey does it with `--tears`. A run with torn writes is not in this table.
+- **One power cut.** Since 0.4 the backend can also cut the recovery each state triggers, and the survey does it with `--second-crash`. A run with a second power cut is not in this table either.
 - **A loop device, not a drive.** A drive that acknowledges a flush and loses the data anyway is outside what this can see.
 - **Two file systems, one kernel.** ext4 and XFS, as GitHub's Ubuntu runner ships them.
 
@@ -144,6 +144,7 @@ On GitHub, from a fork or this repository: the **Survey** workflow ([survey.yml]
 
 ```bash
 gh workflow run survey.yml
+gh workflow run survey.yml -f tears=3 -f second=true
 ```
 
 On a Linux machine with root (or passwordless `sudo`) and the `dm-log-writes` module:
@@ -155,7 +156,7 @@ survey/target/release/outage-survey kernel --fs ext4 \
     --work /tmp/outage-survey --mount /mnt/outage --show-failures
 ```
 
-`--fs xfs` for XFS, a target's name at the end to run one (`outage-survey list` prints them), and `outage-survey dry` to run every workload once with no power cut, which needs no root and no kernel module. On Windows nine of the ten run that way; okaywal's workload stops with an access error there.
+That is the run in the table. `--tears 3` also cuts each write at up to three block boundaries, and `--second-crash` also cuts the recovery of each state. `--fs xfs` for XFS, a target's name at the end to run one (`outage-survey list` prints them), and `outage-survey dry` to run every workload once with no power cut, which needs no root and no kernel module. On Windows nine of the ten run that way; okaywal's workload stops with an access error there.
 
 The versions are pinned: [survey/Cargo.toml](../survey/Cargo.toml) names each crate with `=`, and [survey/Cargo.lock](../survey/Cargo.lock) holds everything under them.
 

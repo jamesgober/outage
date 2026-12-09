@@ -33,6 +33,11 @@ device that fails instead of losing power.
 - `Kernel::block(bytes)`: the unit a torn write is cut at, 4096 by default.
   `block(512)` tears inside a file system block.
 - `Replayer::block(bytes)` and `Entry::is_write()`.
+- `cases/store-io`: the `kernel` run tears writes and cuts the writable
+  open with a second power cut, and a new `faults` command runs the
+  workload on a device that fails after each value it pushes.
+- The survey takes `--tears N` and `--second-crash`. Without them it is the
+  run its page tabulates: whole writes, one power cut.
 
 ### Changed
 

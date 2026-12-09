@@ -6,7 +6,7 @@ diff -ruN a/Cargo.toml b/Cargo.toml
  version = "3"
  
 +[target."cfg(outage)".dependencies.outage]
-+version = "0.3"
++version = "0.4"
 +
  [target."cfg(loom)".dependencies.loom]
  version = "0.7"
