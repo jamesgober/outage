@@ -5,10 +5,12 @@
 //! "Fail-stop under device errors" CI jobs run in shell.
 
 use std::{
-    fs::File,
+    fs::OpenOptions,
     io,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     process::Command,
+    sync::OnceLock,
     time::Duration,
 };
 
@@ -20,10 +22,7 @@ use super::{
 /// Runs a command that needs root: directly as root, through `sudo`
 /// otherwise. Its standard output, trimmed.
 fn root(program: &str, args: &[&str]) -> io::Result<String> {
-    let direct = Command::new("id")
-        .arg("-u")
-        .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0");
+    let direct = ids().is_some_and(|(user, _)| user == 0);
     let mut command = if direct {
         Command::new(program)
     } else {
@@ -43,6 +42,101 @@ fn root(program: &str, args: &[&str]) -> io::Result<String> {
             args.join(" "),
             String::from_utf8_lossy(&out.stderr).trim()
         )))
+    }
+}
+
+/// The user and group this process runs as, asked of `id` once.
+fn ids() -> Option<(u32, u32)> {
+    static IDS: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+    *IDS.get_or_init(|| {
+        let ask = |flag: &str| -> Option<u32> {
+            let out = Command::new("id").arg(flag).output().ok()?;
+            String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+        };
+        Some((ask("-u")?, ask("-g")?))
+    })
+}
+
+/// The work directory, made if missing and checked: root is about to
+/// attach, format and mount files in it by name, so it has to be a
+/// directory nobody else can put a file or a link in.
+fn private_work(work: &Path) -> io::Result<PathBuf> {
+    let work = std::path::absolute(work)?;
+    if !work.exists() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&work)?;
+    }
+    let meta = std::fs::symlink_metadata(&work)?;
+    let refuse = |why: &str| {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "outage: the work directory {} {why}: the kernel backend runs root commands \
+                 on files in it, so it must be a directory of this user's that nobody else \
+                 can write to",
+                work.display()
+            ),
+        ))
+    };
+    if !meta.is_dir() {
+        return refuse("is not a directory");
+    }
+    if ids().is_none_or(|(user, _)| meta.uid() != user) {
+        return refuse("belongs to another user");
+    }
+    if meta.mode() & 0o022 != 0 {
+        return refuse("can be written to by its group or by others");
+    }
+    Ok(work)
+}
+
+/// A new, empty file of `len` bytes at `path`, replacing what was there.
+/// Never through a link: what was there is removed by name, and the file
+/// is made only if the name is free.
+fn fresh_image(path: &Path, len: u64) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .set_len(len)
+}
+
+/// Refuses a mount point something is mounted at already: a run that is
+/// still going, or one that was killed before it could unmount.
+fn free_mount_point(at: &Path) -> io::Result<()> {
+    let at = std::path::absolute(at)?;
+    let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    let taken = mounts
+        .lines()
+        .filter_map(|line| line.split(' ').nth(1))
+        .any(|point| Path::new(point) == at);
+    if taken {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "outage: something is mounted at {}: another run is using it, or one was \
+                 killed before it unmounted (`umount` it, then `dmsetup ls` and `losetup -a` \
+                 show what else it left)",
+                at.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Removes a file when it goes out of scope: a scratch image must not
+/// outlive the step that made it, whichever way the step ends.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -167,23 +261,54 @@ impl Mapped {
         format!("/dev/mapper/{}", self.top.as_deref().unwrap_or(&self.name))
     }
 
+    /// Unmounts and removes everything, in order. Every step is tried
+    /// whatever became of the one before it; the first error is returned.
+    /// A step that fails because something still holds the device is left
+    /// to finish on its own when that lets go, so that a run that went
+    /// wrong does not leave a mount and two loop devices behind for good.
     fn teardown(&mut self) -> io::Result<()> {
+        let mut first: Option<io::Error> = None;
         if self.mounted {
-            unmount(&self.mount)?;
+            if let Err(e) = unmount(&self.mount) {
+                let _ = first.get_or_insert(e);
+                // Still busy: detach it, to be unmounted when its last
+                // user is gone.
+                let _ = text(&self.mount).and_then(|at| root("umount", &["-l", at]));
+            }
             self.mounted = false;
         }
         if let Some(top) = self.top.take() {
-            let _ = root("dmsetup", &["remove", &top])?;
+            if let Err(e) = remove(&top) {
+                let _ = first.get_or_insert(e);
+            }
         }
         if self.mapped {
             // Removing the target writes what it still holds to the log.
-            let _ = root("dmsetup", &["remove", &self.name])?;
+            if let Err(e) = remove(&self.name) {
+                let _ = first.get_or_insert(e);
+            }
             self.mapped = false;
         }
         while let Some(device) = self.loops.pop() {
-            let _ = root("losetup", &["-d", &device])?;
+            // Detaching a loop device that is still open is deferred by
+            // the kernel itself.
+            if let Err(e) = root("losetup", &["-d", &device]) {
+                let _ = first.get_or_insert(e);
+            }
         }
-        Ok(())
+        first.map_or(Ok(()), Err)
+    }
+}
+
+/// Removes a device-mapper device, waiting a little while it is busy. One
+/// that stays busy is set to go when it is closed, and the error returned.
+fn remove(name: &str) -> io::Result<()> {
+    match root("dmsetup", &["remove", "--retry", name]) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let _ = root("dmsetup", &["remove", "--deferred", name]);
+            Err(e)
+        }
     }
 }
 
@@ -192,9 +317,7 @@ impl Drop for Mapped {
         // Reached with something still set up only when a step failed or the
         // workload panicked: release what can be released. The first error
         // is the one already being reported.
-        if self.teardown().is_err() {
-            self.loops.clear();
-        }
+        let _ = self.teardown();
     }
 }
 
@@ -207,11 +330,12 @@ pub(crate) struct Device {
 
 impl Device {
     pub(crate) fn create(kernel: &Kernel) -> io::Result<Self> {
-        std::fs::create_dir_all(&kernel.work)?;
-        let data_image = kernel.work.join("outage-data.img");
-        let log_image = kernel.work.join("outage-log.img");
-        File::create(&data_image)?.set_len(kernel.size)?;
-        File::create(&log_image)?.set_len(kernel.log_size)?;
+        let work = private_work(&kernel.work)?;
+        free_mount_point(&kernel.mount)?;
+        let data_image = work.join("outage-data.img");
+        let log_image = work.join("outage-log.img");
+        fresh_image(&data_image, kernel.size)?;
+        fresh_image(&log_image, kernel.log_size)?;
         let _ = root("modprobe", &["dm-log-writes"]).map_err(|e| {
             io::Error::other(format!(
                 "{e} (the kernel backend needs the dm-log-writes module; on Ubuntu it is in \
@@ -251,12 +375,9 @@ impl Device {
         let _ = root("mkdir", &["-p", &at])?;
         let _ = root("mount", &[&device, &at])?;
         mapped.mounted = true;
-        let owner = format!(
-            "{}:{}",
-            String::from_utf8_lossy(&Command::new("id").arg("-u").output()?.stdout).trim(),
-            String::from_utf8_lossy(&Command::new("id").arg("-g").output()?.stdout).trim()
-        );
-        let _ = root("chown", &[&owner, &at])?;
+        let (user, group) =
+            ids().ok_or_else(|| io::Error::other("outage: `id` did not say who this is"))?;
+        let _ = root("chown", &[&format!("{user}:{group}"), &at])?;
         Ok(Self { mapped, log_image })
     }
 
@@ -290,10 +411,14 @@ pub(crate) fn logged_check(
     image: &Path,
     check: impl FnOnce() -> Result<(), String>,
 ) -> io::Result<Result<PathBuf, String>> {
-    let copy = kernel.work.join("outage-recovery.img");
-    let log_image = kernel.work.join("outage-recovery-log.img");
+    let work = std::path::absolute(&kernel.work)?;
+    let copy = work.join("outage-recovery.img");
+    let log_image = work.join("outage-recovery-log.img");
+    // The copy is scratch: it goes however this ends. The log stays for
+    // the caller to read when the check passed.
+    let _scratch = Scratch(copy.clone());
     copy_image(image, &copy)?;
-    File::create(&log_image)?.set_len(kernel.log_size)?;
+    fresh_image(&log_image, kernel.log_size)?;
     let name = format!("{}-r", kernel.name);
     let mut mapped = Mapped::new(&name, &copy, &log_image, &kernel.mount)?;
     let at = text(&kernel.mount)?;
@@ -304,7 +429,6 @@ pub(crate) fn logged_check(
     };
     if let Err(e) = root("mount", &["-o", options, &mapped.device(), at]) {
         mapped.teardown()?;
-        std::fs::remove_file(&copy)?;
         return Ok(Err(format!("the file system does not mount: {e}")));
     }
     mapped.mounted = true;
@@ -316,6 +440,106 @@ pub(crate) fn logged_check(
         mark(&name, CHECKED)?;
     }
     mapped.teardown()?;
-    std::fs::remove_file(&copy)?;
     Ok(checked.map(|()| log_image))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("outage-device-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_private_work_makes_a_missing_directory_closed_to_others() {
+        let dir = scratch("made");
+        let work = private_work(&dir.join("a").join("work")).unwrap();
+        let mode = std::fs::metadata(&work).unwrap().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_private_work_takes_a_directory_only_its_owner_can_write_to() {
+        let dir = scratch("owned");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(private_work(&dir).unwrap(), dir);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_private_work_refuses_a_directory_others_can_write_to() {
+        let dir = scratch("open");
+        for mode in [0o777, 0o775, 0o757] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            let refused = private_work(&dir).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{mode:o}");
+            assert!(refused.to_string().contains("written to by"), "{refused}");
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_private_work_refuses_what_is_not_a_directory() {
+        let dir = scratch("file");
+        std::fs::write(dir.join("work"), b"").unwrap();
+        let refused = private_work(&dir.join("work")).unwrap_err();
+        assert!(
+            refused.to_string().contains("is not a directory"),
+            "{refused}"
+        );
+        // A link to a directory is not taken for the directory either.
+        std::os::unix::fs::symlink(&dir, dir.join("link")).unwrap();
+        let refused = private_work(&dir.join("link")).unwrap_err();
+        assert!(
+            refused.to_string().contains("is not a directory"),
+            "{refused}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_fresh_image_replaces_a_link_and_leaves_what_it_pointed_at() {
+        let dir = scratch("link");
+        let target = dir.join("someone-elses-file");
+        std::fs::write(&target, b"keep me").unwrap();
+        let image = dir.join("outage-data.img");
+        std::os::unix::fs::symlink(&target, &image).unwrap();
+        fresh_image(&image, 4096).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep me");
+        let meta = std::fs::symlink_metadata(&image).unwrap();
+        assert!(meta.is_file() && meta.len() == 4096);
+        // And again over its own file from the run before.
+        fresh_image(&image, 8192).unwrap();
+        assert_eq!(std::fs::metadata(&image).unwrap().len(), 8192);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_a_mount_point_in_use_is_refused() {
+        let taken = free_mount_point(Path::new("/proc")).unwrap_err();
+        assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+        let dir = scratch("mount");
+        free_mount_point(&dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_scratch_is_removed_when_it_goes_out_of_scope() {
+        let dir = scratch("scratch");
+        let path = dir.join("outage-recovery.img");
+        {
+            let _scratch = Scratch(path.clone());
+            std::fs::write(&path, b"x").unwrap();
+        }
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

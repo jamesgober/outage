@@ -120,6 +120,18 @@ no longer cost their whole size at every crash state.
 - `fs::Metadata::is_file` and `fs::FileType::is_file` on a real path say
   what `std` says. They were `!is_dir`, so a device or a link that was not
   followed read as a file.
+- The kernel backend checks its work directory before root touches it: it
+  makes it with mode 0700, and refuses one that belongs to another user or
+  that others can write to. Image files are made new by name and never
+  through a link. In a directory someone else could write to, root could
+  be led to format or mount a file of their choosing.
+- The kernel backend's cleanup tries every step. It used to stop at the
+  first that failed, so a mount that was still busy left the device-mapper
+  devices and two loop devices behind. A device that stays busy is now set
+  to go when it is closed, and a run that finds its mount point taken says
+  so instead of mounting over it.
+- The copy of a state that recovery is cut on is removed however the step
+  ends.
 - The line a failure prints to check it again says to add the run's model
   and budgets. With a model or a budget of its own the line alone named
   another state.

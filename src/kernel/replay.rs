@@ -46,6 +46,10 @@ pub(crate) fn subsets(k: usize, cap: usize, seed: u64) -> Vec<Vec<usize>> {
         }
     };
     for i in 0..k {
+        if out.len() >= cap {
+            // Each further "all but one" would be built and thrown away.
+            break;
+        }
         add(vec![i], &mut out);
         add((0..k).filter(|j| *j != i).collect(), &mut out);
     }

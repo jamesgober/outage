@@ -346,6 +346,8 @@ pub(crate) struct OpenHow {
 struct State {
     live: Tree,
     events: Vec<Event>,
+    /// The acknowledgements among `events`.
+    acks: usize,
     next: Ino,
 }
 
@@ -386,6 +388,7 @@ impl Disk {
             state: Mutex::new(State {
                 live,
                 events: Vec::new(),
+                acks: 0,
                 next,
             }),
             alive: AtomicBool::new(true),
@@ -404,12 +407,14 @@ impl Disk {
     /// The recorded operations so far, leaving the record empty.
     pub(crate) fn take_events(&self) -> Vec<Event> {
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.acks = 0;
         std::mem::take(&mut s.events)
     }
 
     pub(crate) fn ack(&self) -> io::Result<()> {
         let mut s = self.state()?;
-        let n = s.events.iter().filter(|e| matches!(e.op, Op::Ack)).count();
+        let n = s.acks;
+        s.acks += 1;
         s.events.push(Event {
             op: Op::Ack,
             what: format!("ack #{n}"),

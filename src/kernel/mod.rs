@@ -238,6 +238,20 @@ impl Kernel {
     /// created if missing. Both the workload and the check are given
     /// `mount_point`.
     ///
+    /// Root attaches, formats and mounts files in `work` by name, so `work`
+    /// has to be a directory of the calling user's that nobody else can
+    /// write to. It is made with mode 0700 if it is missing; one that
+    /// belongs to someone else, or that its group or others can write to,
+    /// is refused. One run at a time uses a work directory and a mount
+    /// point: a run that finds something mounted at `mount_point` stops
+    /// with an error. The process name is in the device's name
+    /// (`outage-<pid>`), so two runs in one process must not overlap; run
+    /// kernel tests with `--test-threads=1`.
+    ///
+    /// A run that fails leaves the failing state's image in `work`
+    /// ([`Failure::kept_at`](crate::Failure::kept_at)). Everything else
+    /// there is scratch, written over by the next run.
+    ///
     /// # Examples
     ///
     /// ```
@@ -492,6 +506,13 @@ where
 {
     use crate::run::Marker;
 
+    // Root commands are given these paths: absolute, so that none can be
+    // read as an option.
+    let kernel = &Kernel {
+        work: std::path::absolute(&kernel.work)?,
+        mount: std::path::absolute(&kernel.mount)?,
+        ..kernel.clone()
+    };
     let device = device::Device::create(kernel)?;
     let marks = Marks {
         name: kernel.name.clone(),
