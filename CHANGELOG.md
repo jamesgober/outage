@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
+The kernel backend catches up with the in-process one and goes past it in
+one place: a second crash during recovery, torn writes on by default, and a
+device that fails instead of losing power.
+
+### Added
+
+- **A second crash on the kernel backend.** Each state that passes is
+  mounted again through a `log-writes` target of its own; what the mount and
+  the check write there (the file system's journal replay and the store's
+  recovery) is logged and cut like the workload's writes. `Outage::recovery`
+  and `Outage::without_recovery_crashes` now apply to both backends. The
+  default budget on the kernel backend is `Budget::new(16, 2_000)`.
+  `Failure::during_recovery` reports the second crash, and
+  `Failure::kept_at` is then the image that crash left.
+- **A device that fails.** `Kernel::fault(Fault::writes(n))` refuses every
+  write and flush from the workload's acknowledgement `n` on (`dm-flakey`);
+  `Fault::everything(n)` refuses every request (`dm-error`);
+  `.until(m)` brings the device back. From the failure on the workload may
+  return an error, and the states from there to the end are checked against
+  what had been acknowledged. A store that reports success after a failed
+  sync is caught this way. A fault the workload never reaches is an error.
+- `Kernel::block(bytes)`: the unit a torn write is cut at, 4096 by default.
+  `block(512)` tears inside a file system block.
+- `Replayer::block(bytes)` and `Entry::is_write()`.
+
+### Changed
+
+- **Breaking (behaviour):** `Kernel::tears` and `Replayer::tears` default to
+  3 instead of 0, and FUA writes and writes that carry a flush are torn as
+  well as cached ones. A run now checks more states and can fail where 0.3
+  passed. Migration: `.tears(0)` gives the states of 0.3.
+- **Breaking (behaviour):** the kernel backend cuts recovery by default, so
+  a check that writes runs more often, and one that takes traces of its own
+  interrupted run for damage now fails there as it already did in process.
+  Migration: `.without_recovery_crashes()` gives the run of 0.3.
+- ext4 is made with `lazy_itable_init=0,lazy_journal_init=0`, so that no
+  kernel thread writes to the device behind the workload.
+- The kernel backend needs `sync` among the commands it may run as root,
+  and the `dm-flakey` module when `Fault::writes` is used.
+
+### Notes
+
+- A tear inside a block (`block(512)`) cuts the file system's own blocks
+  too. A file system that then does not mount is reported as a failing
+  state; the crash-model document says how to read that.
+- There is still no real-file-system backend for macOS or Windows. The
+  in-process backend and `dry_run` are what runs there.
+
 ## [0.3.0] - 2026-12-09
 
 The API was read again next to two real uses, `cases/wal-db` and the new

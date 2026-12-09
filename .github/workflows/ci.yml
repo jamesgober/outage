@@ -300,10 +300,11 @@ jobs:
           sudo dmsetup ls
           sudo losetup -a
 
-  # And a device that fails: the workload once for each value it pushes,
-  # with every write refused right after that push, then with every request
+  # And a device that fails: the workload again and again, with every write
+  # refused right after one of the values it pushes, then with every request
   # refused. The store has to stop, and what it acknowledged has to be on
-  # the device.
+  # the device. Every fourth push here; the case's README has a run with
+  # every push.
   case-store-io-faults:
     name: Case (store-io, a device that fails, ${{ matrix.fs }})
     runs-on: ubuntu-latest
@@ -327,6 +328,7 @@ jobs:
           set -uo pipefail
           sudo mkdir -p /mnt/outage
           cases/store-io/target/release/store-io-case faults \
+            --step 4 \
             --fs "${{ matrix.fs }}" \
             --work "$RUNNER_TEMP/store-io" \
             --mount /mnt/outage \

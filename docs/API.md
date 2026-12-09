@@ -49,6 +49,7 @@ Version 0.3.0. Pre-1.0. The names on this page were reviewed for this version an
   - [Points the simulated disk reaches](#points-the-simulated-disk-reaches)
 - [`outage::kernel`](#outagekernel)
   - [`Kernel` and `FileSystem`](#kernel-and-filesystem)
+  - [`Fault`](#fault)
   - [`Log` and `Entry`](#log-and-entry)
   - [`Replayer`](#replayer)
   - [`subsets`](#subsets)
@@ -71,14 +72,15 @@ The API was first written against toy stores. For 0.3 it was read again next to 
 The three names that were open:
 
 - **`Acks`** stays. It is in the signature of every workload, so it is short; the text around it says "acknowledgement" in full. An attempt (a change that a crash may leave done or not done) goes through the same `push` as an acknowledgement. Both ports needed attempts, and in both only the check knew what an attempt allowed, so a second method would have added a name and no meaning.
-- **`Budget`** stays, one type for both levels: `budget(..)` for the workload's crash states and `recovery(..)` for a second crash. It does not apply to the kernel backend, whose states are counted another way (`Kernel::subsets`, `Kernel::tears`).
+- **`Budget`** stays, one type for both levels: `budget(..)` for the workload's crash states and `recovery(..)` for a second crash. On the kernel backend `recovery(..)` applies and `budget(..)` does not: the workload's states there are counted another way (`Kernel::subsets`, `Kernel::tears`).
 - **`Replay`** stays, with its fields now behind methods like every other type here.
 
 Settled does not mean closed. Methods can be added. `Report` can gain fields, and `Error`, `Names`, `FileSystem`, `When` and `Action` can gain variants: all of them are `#[non_exhaustive]`.
 
 Not settled:
 
-- `kernel::Log`, `kernel::Entry`, `kernel::Replayer` and `kernel::subsets`. They are the pieces the kernel backend is built from, and device errors and torn writes are still to come there.
+- `kernel::Fault`, new in 0.4.
+- `kernel::Log`, `kernel::Entry`, `kernel::Replayer` and `kernel::subsets`. They are the pieces the kernel backend is built from. 0.4 changed what they do (every write is torn, FUA writes included) and they have not been read as an API of their own yet.
 - `outage::failpoint`. It has not changed since 0.1 and I have no plan to change it, but neither port used it, so it has had less use than the rest.
 
 ---
@@ -155,7 +157,7 @@ A configured crash test. `Outage::new()` is the in-process backend with the defa
 
 | Method | Effect |
 |---|---|
-| `new()` | In-process backend, `Model::strict()`, `Budget::default()`, crashes during recovery within `Budget::new(16, 20_000)`, seed 0 |
+| `new()` | In-process backend, `Model::strict()`, `Budget::default()`, crashes during recovery within `Budget::new(16, 20_000)` (`Budget::new(16, 2_000)` on the kernel backend), seed 0 |
 | `model(Model)` | The crash rules of the in-process backend |
 | `budget(Budget)` | How many states are checked |
 | `recovery(Budget)` | How many states of a second crash, during recovery, are checked |
@@ -175,7 +177,7 @@ let result = Outage::new()
     .run(workload, check);
 ```
 
-With `kernel`, `model`, `budget` and `recovery` do not apply; the kernel backend has its own settings on `Kernel`.
+With `kernel`, `model` and `budget` do not apply; the kernel backend has its own settings on `Kernel`. `recovery`, `without_recovery_crashes` and `seed` apply to both. `replay` is for the in-process backend.
 
 **Crashes during recovery.** When the check passes on a crash state, the operations it did there were recorded. outage cuts them like the workload's: after each of recovery's writes, length changes and name changes it builds the states a second crash could leave, and runs the check on each with the same acknowledgements. For `recovery(budget)`, `per_point` bounds the states at one crash point inside recovery and `total` bounds these checks over the run, spread evenly over the workload's crash states. One level: the recovery after the second crash is not cut again. A check that only reads has nothing to cut.
 
@@ -186,6 +188,8 @@ let result = Outage::new()
     .recovery(Budget::exhaustive())
     .run(workload, check);
 ```
+
+On the kernel backend the same thing is done with a second log: each state that passes is mounted through a `log-writes` target of its own, what the mount and the check write there is logged, and those entries are cut like the workload's. `per_point` bounds the subsets and tears at one entry and `total` the checks over the run. The details are in [CRASH-MODEL.md](./CRASH-MODEL.md#a-second-crash-on-the-kernel-backend).
 
 A check that leaves something behind and later takes it for damage (a lock file it refuses to open twice, say) fails after a second crash. The report names the second crash, so it is easy to tell from a real loss. Make the check tolerate its own interrupted run, or call `without_recovery_crashes()`.
 
@@ -281,7 +285,7 @@ What a run that found no failure covered. Fields:
 | `during_recovery()` | The second crash, when the failure needs one: a [`RecoveryCrash`](#recoverycrash) |
 | `replay()` | The state as first found, for `Outage::replay`; `None` on the kernel backend |
 | `image()` | The failing disk (in-process backend); after a second crash, the disk that one left |
-| `kept_at()` | Where the failing device image was kept (kernel backend) |
+| `kept_at()` | Where the failing device image was kept (kernel backend); after a second crash, the image that one left |
 
 `Display` prints the whole report, including the recorded operations up to the crash with what became of each. With a second crash it prints both crashes and recovery's operations as well.
 
@@ -291,8 +295,8 @@ The second crash of a failure that needs two. The first crash left a state the c
 
 | Method | Returns |
 |---|---|
-| `point()` | The second crash point: just after this operation of recovery (from 0) |
-| `operations()` | How many operations recovery did on the first state when nothing cut it |
+| `point()` | The second crash point: just after this operation of recovery (from 0). On the kernel backend, this entry of recovery's log |
+| `operations()` | How many operations recovery did on the first state when nothing cut it (kernel backend: entries logged) |
 | `lost()` | One line per loss among recovery's own pending operations |
 
 ```rust
@@ -442,10 +446,12 @@ The Linux backend, and a reader and replayer for `dm-log-writes` logs that build
 | `size(bytes)` | The device's size | 512 MiB |
 | `log_size(bytes)` | The log's size; it must hold every byte written to the device | 2 GiB |
 | `subsets(cap)` | The most subsets per run of cached writes; `0` for prefix states only | 16 |
-| `tears(per_write)` | Cut each cached write short at up to this many sector boundaries | 0 |
+| `tears(per_write)` | Cut each write short at up to this many block boundaries inside it: the first, the middle, the last. `0` tears nothing | 3 |
+| `block(bytes)` | The unit a tear respects. `512` (or `0`) tears inside a file system block | 4096 |
+| `fault(Fault)` | The device fails part-way through the workload | none |
 | `mount_point()` | Where the file system is mounted | |
 
-Needs root (it runs `losetup`, `dmsetup`, `mkfs`, `mount`, `umount`, `modprobe` directly as root or through `sudo -n`), the `dm-log-writes` module, and for XFS a device of at least 300 MiB.
+Needs root (it runs `losetup`, `dmsetup`, `mkfs`, `mount`, `umount`, `sync`, `modprobe` directly as root or through `sudo -n`), the `dm-log-writes` module, `dm-flakey` for `Fault::writes`, and for XFS a device of at least 300 MiB.
 
 ```rust
 use outage::{Outage, kernel::{FileSystem, Kernel}};
@@ -458,11 +464,33 @@ let result = Outage::new().kernel(kernel).run(workload, check);
 
 Off Linux, `run` returns `Error::Unsupported` and runs nothing. [`dry_run`](#dry_run) runs the same workload and check there with no crash.
 
+### `Fault`
+
+A device that stops working while the workload runs.
+
+| Item | Meaning |
+|---|---|
+| `Fault::writes(pushes)` | Once the workload has pushed `pushes` acknowledgements, every write and flush fails; reads work |
+| `Fault::everything(pushes)` | Once it has pushed `pushes`, every request fails |
+| `.until(pushes)` | The device works again once this many have been pushed (taken as at least one more than the start) |
+
+```rust
+use outage::{Outage, kernel::{Fault, Kernel}};
+
+// The device refuses every write from the fourth acknowledgement on.
+let kernel = Kernel::new("/tmp/outage-work", "/mnt/outage").fault(Fault::writes(4));
+let result = Outage::new().kernel(kernel).run(workload, check);
+```
+
+From the failure on, the workload may return an error and the run goes on: a store that stops is right. Only the states from the failure to the end are checked, each against what had been acknowledged by then. The report of a failure says that the device failed and when.
+
+**Errors**: `Error::Io` when the workload ends before it has pushed `pushes` acknowledgements (the fault never happened, so nothing was tested); `Error::Workload` when the workload returns an error before the fault.
+
 ### `Log` and `Entry`
 
 `Log::open(path)` reads every entry header of a version 1 `dm-log-writes` log. `entries()` gives them in order; `sector_size()` the log's sector size; `apply(image, entry)` writes one entry to a device image (a discard as zeroes).
 
-`Entry`: `offset()`, `len()`, `is_empty()`, `is_flush()`, `is_fua()`, `is_discard()`, `mark()`, and `is_cached_write()` (a write that is not FUA and not a flush, discard or mark: one the device may still have had in its cache).
+`Entry`: `offset()`, `len()`, `is_empty()`, `is_flush()`, `is_fua()`, `is_discard()`, `mark()`, `is_write()` (it carries bytes for the device: not a discard or a mark), and `is_cached_write()` (a write that is not FUA and not a flush, discard or mark: one the device may still have had in its cache).
 
 **Errors**: `ErrorKind::InvalidData` for a file that is not such a log, or one whose entries run past its end.
 
@@ -474,6 +502,7 @@ Replays a log into crash states, with the mount step left to the caller.
 |---|---|
 | `Replayer::new(work, size)` | Images of `size` bytes built in `work` |
 | `subsets(cap)`, `tears(per_write)`, `seed(seed)` | As on `Kernel` |
+| `block(bytes)` | As on `Kernel`, except that the default (`0`) is the log's sector size: the replayer does not know what file system is on the device |
 | `run(&log, &acks, check_image)` | Calls `check_image(image_path, acked)` for each state |
 
 Acknowledgement `n` is the mark `a<n>` in the log. An image that passes is removed; the failing one is kept and named by `Failure::kept_at`.
