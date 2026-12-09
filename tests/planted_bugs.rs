@@ -472,7 +472,7 @@ fn test_one_directory_sync_for_two_changes_is_caught_under_the_unordered_rule() 
     let again = failed(
         Outage::new()
             .model(Model::unordered())
-            .replay(*failure.replay().unwrap())
+            .replay(failure.replay().unwrap())
             .run(shelf_workload(ShelfFlavor::OneDirSync), shelf_check),
     );
     assert_eq!(again.message(), failure.message());
@@ -565,7 +565,7 @@ fn test_a_file_cut_and_written_again_is_caught_with_stale_bytes() {
     let again = failed(
         Outage::new()
             .model(Model::strict().stale(true))
-            .replay(*failure.replay().unwrap())
+            .replay(failure.replay().unwrap())
             .run(spool_workload(SpoolFlavor::CutsAndRewrites), spool_check),
     );
     assert_eq!(again.message(), failure.message());
