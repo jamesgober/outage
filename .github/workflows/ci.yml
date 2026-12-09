@@ -94,6 +94,20 @@ jobs:
           mkdir -p fuzz/corpus/log
           cargo fuzz run log fuzz/corpus/log fuzz/seeds/log -- -max_len=32768 -max_total_time=120
 
+  # Seeded rounds over the stores with a planted bug: the careful ones pass,
+  # a run twice is the same run, a failure replays. A minute on every push;
+  # the long runs are done by hand.
+  soak:
+    name: Soak (planted bugs, 1 minute)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Soak
+        run: cargo run --release --example soak -- --seconds 60 --seed "$GITHUB_RUN_NUMBER"
+
   # A target no runner tests natively: static Linux.
   musl:
     name: Check (x86_64-unknown-linux-musl)

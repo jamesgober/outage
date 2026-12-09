@@ -42,6 +42,11 @@ no longer cost their whole size at every crash state.
 - A fuzz target for the `dm-log-writes` log reader and the replay over it
   (`fuzz/`, `cargo +nightly fuzz run log fuzz/seeds/log`). CI runs it for
   two minutes on every push.
+- `examples/soak.rs`: seeded rounds over the planted-bug stores, each with
+  a workload size, a model and a budget drawn from the seed. It stops at
+  the first round where a careful store fails, a run is not repeatable, a
+  failure does not replay, or a run that checked every state missed the
+  bug. `cargo run --release --example soak -- --seconds 600`.
 
 ### Changed
 
