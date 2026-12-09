@@ -542,4 +542,78 @@ mod tests {
         made.write_at(0, &want);
         assert_eq!(digest(&both), digest(&made));
     }
+
+    /// Random writes and length changes over several groups, held against
+    /// a plain buffer. A copy taken on the way keeps what it had, and the
+    /// digest is that of the same bytes written in one piece.
+    #[test]
+    #[cfg_attr(miri, ignore = "megabytes of plain copying")]
+    fn test_bytes_over_several_groups_behave_like_one_buffer() {
+        let mut rng = crate::rng::Rng::new(0x000B_17E5);
+        let span = (3 * GROUP * CHUNK) as u64;
+        for round in 0..6u64 {
+            let (mut bytes, mut plain) = (Bytes::default(), Vec::new());
+            let mut kept: Option<(Bytes, Vec<u8>)> = None;
+            for step in 0..40u64 {
+                match rng.below(10) {
+                    0 | 1 => {
+                        // Often on a boundary of a chunk or of a group.
+                        let len = match rng.below(4) {
+                            0 => rng.below(span / CHUNK as u64) * CHUNK as u64,
+                            1 => rng.below(4) * (GROUP * CHUNK) as u64,
+                            _ => rng.below(span),
+                        };
+                        bytes.set_len(len);
+                        plain.resize(len as usize, 0);
+                    }
+                    2 => kept = Some((bytes.clone(), plain.clone())),
+                    _ => {
+                        let offset = match rng.below(3) {
+                            0 => {
+                                (rng.below(3) * (GROUP * CHUNK) as u64).saturating_sub(rng.below(9))
+                            }
+                            _ => rng.below(span),
+                        };
+                        let len = (rng.below(3 * CHUNK as u64) + 1) as usize;
+                        let data = vec![(rng.below(255) + 1) as u8; len];
+                        bytes.write_at(offset, &data);
+                        let end = offset as usize + len;
+                        if plain.len() < end {
+                            plain.resize(end, 0);
+                        }
+                        plain[offset as usize..end].copy_from_slice(&data);
+                    }
+                }
+                assert_eq!(
+                    bytes.len(),
+                    plain.len() as u64,
+                    "round {round}, step {step}"
+                );
+                assert_eq!(
+                    bytes.count(),
+                    plain.len().div_ceil(CHUNK),
+                    "round {round}, step {step}"
+                );
+                let offset = rng.below(plain.len() as u64 + 1);
+                let mut buf = vec![9u8; CHUNK + 17];
+                let n = bytes.read_at(offset, &mut buf);
+                let want = &plain[offset as usize..];
+                assert_eq!(
+                    &buf[..n],
+                    &want[..want.len().min(buf.len())],
+                    "round {round}, step {step}, offset {offset}"
+                );
+            }
+            assert_eq!(bytes.to_vec(), plain, "round {round}");
+            assert_eq!(
+                digest(&bytes),
+                digest(&Bytes::from(plain.as_slice())),
+                "round {round}"
+            );
+            if let Some((copy, was)) = kept {
+                assert_eq!(copy.to_vec(), was, "round {round}");
+                assert_eq!(digest(&copy), digest(&Bytes::from(was.as_slice())));
+            }
+        }
+    }
 }
