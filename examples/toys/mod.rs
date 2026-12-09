@@ -34,6 +34,10 @@ pub enum LogFlavor {
     NoDirSync,
     /// Bug: calls sync and ignores its error.
     IgnoresSyncError,
+    /// Bug: when a sync fails, syncs again and believes the second answer.
+    /// A system that has dropped the unwritten blocks after the first
+    /// failure has nothing left to write, and says so with `Ok`.
+    RetriesSync,
 }
 
 /// A log of numbers. A record is 16 bytes: the value, then the value XOR a
@@ -70,6 +74,7 @@ impl Log {
                 drop(self.file.sync_data());
                 Ok(())
             }
+            LogFlavor::RetriesSync => self.file.sync_data().or_else(|_| self.file.sync_data()),
             LogFlavor::Careful | LogFlavor::NoDirSync => self.file.sync_data(),
         }
     }

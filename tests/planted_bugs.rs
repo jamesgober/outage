@@ -149,6 +149,71 @@ fn test_ignored_sync_error_is_caught_with_a_failpoint() {
     assert!(scope.hits("outage.fs.sync") >= 4);
 }
 
+/// The fourth sync of the run fails once: the create's sync and two appends
+/// succeed, the third append's sync fails, and the same sync tried again
+/// succeeds.
+fn one_failed_sync() -> failpoint::Scope {
+    let mut scope = failpoint::scope();
+    let _ = scope.arm(
+        "outage.fs.sync",
+        failpoint::When::Nth(4),
+        failpoint::Action::Error(std::io::ErrorKind::Other),
+    );
+    scope
+}
+
+#[test]
+fn test_a_sync_tried_again_after_it_failed_is_caught() {
+    let scope = one_failed_sync();
+    let failure = failed(outage::check(
+        log_workload(LogFlavor::RetriesSync),
+        log_check,
+    ));
+    assert_eq!(scope.hits("outage.fs.sync"), 5 + 3);
+    assert!(
+        failure
+            .message()
+            .contains("value 3 was acknowledged and is gone: found [1, 2]"),
+        "{failure}"
+    );
+    // The loss is what the failed sync dropped, and the report says so.
+    assert_eq!(failure.lost().len(), 1, "{failure}");
+    assert!(failure.lost()[0].contains("which FAILED"), "{failure}");
+    assert!(
+        failure.lost()[0].contains("not all of what it was to write reached the disk"),
+        "{failure}"
+    );
+    assert!(
+        failure.to_string().contains("dropped by the failed sync"),
+        "{failure}"
+    );
+}
+
+#[test]
+fn test_a_sync_tried_again_passes_where_a_failed_sync_keeps_the_writes() {
+    let _scope = one_failed_sync();
+    let report = Outage::new()
+        .model(Model::strict().failed_sync_drops(false))
+        .budget(Budget::exhaustive())
+        .run(log_workload(LogFlavor::RetriesSync), log_check)
+        .unwrap();
+    assert_eq!(report.acknowledgements, 6);
+    assert!(report.exhaustive);
+}
+
+#[test]
+fn test_the_careful_log_stops_at_a_failed_sync_under_either_rule() {
+    for drops in [true, false] {
+        let _scope = one_failed_sync();
+        let report = Outage::new()
+            .model(Model::strict().failed_sync_drops(drops))
+            .budget(Budget::exhaustive())
+            .run(log_workload(LogFlavor::Careful), log_check)
+            .unwrap();
+        assert_eq!(report.acknowledgements, 2);
+    }
+}
+
 // ----- the cell -----------------------------------------------------------------------
 
 fn cell_workload(flavor: CellFlavor) -> impl FnOnce(&Path, &mut Acks<u64>) -> std::io::Result<()> {

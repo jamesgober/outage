@@ -1,7 +1,10 @@
 //! The crash model of the simulated disk: what is pending at a crash point,
 //! which choices a power cut has, and the disk each choice leaves.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use crate::{
     bytes::Bytes,
@@ -60,6 +63,7 @@ pub struct Model {
     block: u32,
     names: Names,
     stale: bool,
+    drops: bool,
 }
 
 impl Default for Model {
@@ -76,6 +80,7 @@ impl Model {
             block: 512,
             names: Names::Strict,
             stale: false,
+            drops: true,
         }
     }
 
@@ -86,6 +91,7 @@ impl Model {
             block: 512,
             names: Names::Ordered,
             stale: false,
+            drops: true,
         }
     }
 
@@ -96,6 +102,7 @@ impl Model {
             block: 512,
             names: Names::Unordered,
             stale: false,
+            drops: true,
         }
     }
 
@@ -129,6 +136,23 @@ impl Model {
         self
     }
 
+    /// Sets what a failed sync does to the writes it was meant to make
+    /// durable (default: it drops them).
+    ///
+    /// A sync fails here when a test arms the failpoint `outage.fs.sync`.
+    /// With `true`, the file's unsynced blocks are from then on blocks
+    /// nobody is going to write: they may have reached the disk or not, and
+    /// a later sync that succeeds does not make them durable unless the
+    /// program wrote them again. This is what Linux does (it marks the
+    /// pages clean), and it is the reason a store must not sync again and
+    /// carry on. With `false` the writes stay as they were, waiting for the
+    /// next sync, as on a system that keeps the pages dirty.
+    #[must_use]
+    pub fn failed_sync_drops(mut self, on: bool) -> Self {
+        self.drops = on;
+        self
+    }
+
     /// The block size in bytes.
     #[must_use]
     pub fn block_size(&self) -> u32 {
@@ -139,6 +163,12 @@ impl Model {
     #[must_use]
     pub fn stale_bytes(&self) -> bool {
         self.stale
+    }
+
+    /// Whether a failed sync drops the writes it was meant to make durable.
+    #[must_use]
+    pub fn drops_on_failed_sync(&self) -> bool {
+        self.drops
     }
 
     /// The rule for names.
@@ -224,6 +254,13 @@ pub(crate) struct Pending {
     /// still on the device where it may grow again. Kept only when the
     /// model shows stale bytes.
     ghosts: BTreeMap<Ino, Bytes>,
+    /// Per file, how many of its pending operations, from the first, are
+    /// what a failed sync dropped: one write per block as the block stood
+    /// then (and the length, if it had changed). No later sync settles
+    /// them; a block written again is settled with that write.
+    pub(crate) dropped: BTreeMap<Ino, usize>,
+    /// The events whose writes a failed sync dropped.
+    pub(crate) dropped_events: BTreeSet<usize>,
 }
 
 impl Pending {
@@ -233,6 +270,8 @@ impl Pending {
             files: BTreeMap::new(),
             names: Vec::new(),
             ghosts: BTreeMap::new(),
+            dropped: BTreeMap::new(),
+            dropped_events: BTreeSet::new(),
         }
     }
 
@@ -246,7 +285,9 @@ impl Pending {
                 .push((index, op.clone())),
             Op::Name(op) => self.names.push((index, op.clone())),
             Op::SyncFile { file } => {
-                if let Some(ops) = self.files.remove(file) {
+                if self.dropped.contains_key(file) {
+                    self.settle_what_was_written_again(*file, model);
+                } else if let Some(ops) = self.files.remove(file) {
                     for (_, op) in &ops {
                         if model.stale {
                             self.remember(*file, op);
@@ -258,11 +299,137 @@ impl Pending {
                     self.settle_names(None);
                 }
             }
+            Op::SyncFailed { file } => {
+                if model.drops {
+                    self.drop_writes(index, *file, u64::from(model.block));
+                }
+            }
             Op::SyncDir { dir } => match model.names {
                 Names::Strict | Names::Unordered => self.settle_names(Some(*dir)),
                 Names::Ordered => self.settle_names(None),
             },
             Op::Ack => {}
+        }
+    }
+
+    /// A sync of `file` failed: its pending operations become one write
+    /// per touched block, holding the block as it stands now, which no
+    /// later sync settles.
+    fn drop_writes(&mut self, index: usize, file: Ino, block: u64) {
+        let Some(ops) = self.files.remove(&file) else {
+            return;
+        };
+        let already = self.dropped.remove(&file).unwrap_or(0);
+        let base = self.durable.file(file).cloned().unwrap_or_default();
+        let mut full = base.clone();
+        let mut touched = BTreeSet::new();
+        for (j, (event, op)) in ops.iter().enumerate() {
+            if let FileOp::Write { offset, data } = op {
+                if !data.is_empty() {
+                    touched.extend(offset / block..=(offset + data.len() as u64 - 1) / block);
+                }
+            }
+            apply(&mut full, op);
+            if j >= already {
+                let _ = self.dropped_events.insert(*event);
+            }
+        }
+        let mut list = Vec::new();
+        if full.len() != base.len() {
+            list.push((index, FileOp::SetLen { len: full.len() }));
+        }
+        for b in touched {
+            let start = b * block;
+            if start >= full.len() {
+                continue;
+            }
+            let mut data = vec![0u8; (full.len() - start).min(block) as usize];
+            let _ = full.read_at(start, &mut data);
+            list.push((
+                index,
+                FileOp::Write {
+                    offset: start,
+                    data: Arc::from(data),
+                },
+            ));
+        }
+        if !list.is_empty() {
+            let _ = self.dropped.insert(file, list.len());
+            let _ = self.files.insert(file, list);
+        }
+    }
+
+    /// A sync of a file some of whose blocks an earlier failed sync
+    /// dropped. What was written since becomes durable, with the whole of
+    /// each block it touches and the file's length; a dropped block nobody
+    /// wrote again stays as it was, on the disk or not.
+    fn settle_what_was_written_again(&mut self, file: Ino, model: &Model) {
+        let block = u64::from(model.block);
+        let Some(ops) = self.files.remove(&file) else {
+            let _ = self.dropped.remove(&file);
+            return;
+        };
+        let dropped = self.dropped.remove(&file).unwrap_or(0).min(ops.len());
+        if dropped == ops.len() {
+            // Nothing was written since: this sync had nothing to write.
+            let _ = self.dropped.insert(file, dropped);
+            let _ = self.files.insert(file, ops);
+            return;
+        }
+        let base = self.durable.file(file).cloned().unwrap_or_default();
+        let mut full = base.clone();
+        let mut again = BTreeSet::new();
+        for (j, (_, op)) in ops.iter().enumerate() {
+            if j >= dropped {
+                match op {
+                    FileOp::Write { offset, data } if !data.is_empty() => {
+                        again.extend(offset / block..=(offset + data.len() as u64 - 1) / block);
+                    }
+                    FileOp::SetLen { len } if *len < full.len() => {
+                        again.extend(len / block..=(full.len() - 1) / block);
+                        if model.stale {
+                            self.remember(file, op);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            apply(&mut full, op);
+        }
+        let mut durable = base;
+        durable.set_len(full.len());
+        for b in &again {
+            let start = b * block;
+            if start >= full.len() {
+                continue;
+            }
+            let mut data = vec![0u8; (full.len() - start).min(block) as usize];
+            let _ = full.read_at(start, &mut data);
+            durable.write_at(start, &data);
+        }
+        self.durable.set_file(file, durable);
+        let rest: Vec<(usize, FileOp)> = ops
+            .into_iter()
+            .take(dropped)
+            .filter_map(|(event, op)| match op {
+                FileOp::Write { offset, data }
+                    if !again.contains(&(offset / block)) && offset < full.len() =>
+                {
+                    let keep = (full.len() - offset).min(data.len() as u64) as usize;
+                    Some((
+                        event,
+                        FileOp::Write {
+                            offset,
+                            data: Arc::from(&data[..keep]),
+                        },
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        if !rest.is_empty() {
+            let _ = self.dropped.insert(file, rest.len());
+            let _ = self.files.insert(file, rest);
         }
     }
 
@@ -484,6 +651,14 @@ impl Pending {
     }
 }
 
+/// Applies `op` to a file's bytes.
+fn apply(bytes: &mut Bytes, op: &FileOp) {
+    match op {
+        FileOp::Write { offset, data } => bytes.write_at(*offset, data),
+        FileOp::SetLen { len } => bytes.set_len(*len),
+    }
+}
+
 /// A byte that belongs to no file: the same for the same place every time,
 /// so a state can be built again.
 fn noise(file: Ino, offset: u64) -> u8 {
@@ -518,8 +693,6 @@ fn apply_to_block(content: &mut [u8], start: u64, op: &FileOp) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use crate::disk::ROOT;
 
@@ -945,6 +1118,145 @@ mod tests {
         assert_eq!(zeroes, b"ab\0\0\0\0\0\0");
         let stale = content(&p.image(&m, &slots, &digits(&slots, true, 1, 1)), "f").unwrap();
         assert_eq!(stale, b"abcdefgh");
+    }
+
+    fn failed(file: Ino) -> Event {
+        ev(Op::SyncFailed { file })
+    }
+
+    fn sync(file: Ino) -> Event {
+        ev(Op::SyncFile { file })
+    }
+
+    /// Every disk a crash can leave, as the bytes of "f".
+    fn states(p: &Pending, m: &Model) -> Vec<Vec<u8>> {
+        let slots = p.slots(m);
+        let mut digits = vec![0u32; slots.len()];
+        let mut out = Vec::new();
+        loop {
+            let bytes = content(&p.image(m, &slots, &digits), "f").unwrap_or_default();
+            if !out.contains(&bytes) {
+                out.push(bytes);
+            }
+            let mut at = 0;
+            loop {
+                if at == slots.len() {
+                    out.sort();
+                    return out;
+                }
+                if digits[at] + 1 < slots[at].radix() {
+                    digits[at] += 1;
+                    break;
+                }
+                digits[at] = 0;
+                at += 1;
+            }
+        }
+    }
+
+    /// "f" holds "aaaabbbb" durably, with 4-byte blocks.
+    fn two_blocks(m: &Model) -> Pending {
+        run(
+            m,
+            &[
+                link("f", 2),
+                write(2, 0, b"aaaabbbb"),
+                sync(2),
+                ev(Op::SyncDir { dir: ROOT }),
+            ],
+        )
+    }
+
+    #[test]
+    fn test_a_failed_sync_drops_the_writes_and_a_second_sync_does_not_bring_them_back() {
+        let m = Model::strict().block(4);
+        assert!(m.drops_on_failed_sync());
+        let mut p = two_blocks(&m);
+        p.advance(4, &write(2, 0, b"AAAA"), &m);
+        p.advance(5, &failed(2), &m);
+        // The block may have reached the disk or not, as before.
+        assert_eq!(states(&p, &m), [b"AAAAbbbb".to_vec(), b"aaaabbbb".to_vec()]);
+        assert_eq!(p.dropped.get(&2), Some(&1));
+        assert!(p.dropped_events.contains(&4));
+        // The same sync again, which succeeds: nothing was written since,
+        // so nothing changes.
+        p.advance(6, &sync(2), &m);
+        assert_eq!(states(&p, &m), [b"AAAAbbbb".to_vec(), b"aaaabbbb".to_vec()]);
+        // Where a failed sync keeps the writes, the second sync settles them.
+        let keeps = Model::strict().block(4).failed_sync_drops(false);
+        let mut p = two_blocks(&keeps);
+        p.advance(4, &write(2, 0, b"AAAA"), &keeps);
+        p.advance(5, &failed(2), &keeps);
+        assert!(p.dropped.is_empty());
+        p.advance(6, &sync(2), &keeps);
+        assert_eq!(states(&p, &keeps), [b"AAAAbbbb".to_vec()]);
+    }
+
+    #[test]
+    fn test_a_dropped_block_written_again_is_settled_and_the_others_are_not() {
+        let m = Model::strict().block(4);
+        let mut p = two_blocks(&m);
+        p.advance(4, &write(2, 0, b"AAAABBBB"), &m);
+        p.advance(5, &failed(2), &m);
+        assert_eq!(p.dropped.get(&2), Some(&2));
+        assert_eq!(states(&p, &m).len(), 4);
+        // One byte of the first block is written again and synced: the
+        // block goes to the disk whole, with what the failed sync dropped.
+        p.advance(6, &write(2, 1, b"x"), &m);
+        p.advance(7, &sync(2), &m);
+        assert_eq!(states(&p, &m), [b"AxAABBBB".to_vec(), b"AxAAbbbb".to_vec()]);
+        assert_eq!(p.dropped.get(&2), Some(&1));
+        // The other block written again: nothing is left pending.
+        p.advance(8, &write(2, 4, b"BBBB"), &m);
+        p.advance(9, &sync(2), &m);
+        assert_eq!(states(&p, &m), [b"AxAABBBB".to_vec()]);
+        assert!(p.dropped.is_empty() && p.files.is_empty());
+    }
+
+    #[test]
+    fn test_a_dropped_append_can_leave_the_length_without_the_bytes() {
+        let m = Model::strict().block(4);
+        let mut p = two_blocks(&m);
+        p.advance(4, &write(2, 8, b"cccc"), &m);
+        p.advance(5, &failed(2), &m);
+        p.advance(6, &sync(2), &m);
+        // The old file, the new length with nothing in it, or all of it.
+        assert_eq!(
+            states(&p, &m),
+            [
+                b"aaaabbbb".to_vec(),
+                b"aaaabbbb\0\0\0\0".to_vec(),
+                b"aaaabbbbcccc".to_vec()
+            ]
+        );
+        // A later append that is synced makes the length durable. The
+        // dropped block is still on the disk or not.
+        p.advance(7, &write(2, 12, b"dddd"), &m);
+        p.advance(8, &sync(2), &m);
+        assert_eq!(
+            states(&p, &m),
+            [
+                b"aaaabbbb\0\0\0\0dddd".to_vec(),
+                b"aaaabbbbccccdddd".to_vec()
+            ]
+        );
+        // A second failure takes what was pending then, and keeps the first.
+        p.advance(9, &write(2, 16, b"eeee"), &m);
+        p.advance(10, &failed(2), &m);
+        assert_eq!(p.dropped.get(&2), Some(&3), "the length and two blocks");
+        assert!(p.dropped_events.contains(&9) && p.dropped_events.contains(&4));
+        // A cut that is synced takes the dropped blocks past it along.
+        p.advance(
+            11,
+            &ev(Op::File {
+                file: 2,
+                op: FileOp::SetLen { len: 6 },
+            }),
+            &m,
+        );
+        p.advance(12, &sync(2), &m);
+        assert_eq!(states(&p, &m), [b"aaaabb".to_vec()]);
+        assert!(p.dropped.is_empty() && p.files.is_empty());
     }
 
     #[test]

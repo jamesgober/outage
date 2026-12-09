@@ -1456,6 +1456,10 @@ fn describe(
         let fate = fates.get(&index).map(String::as_str);
         let status = match (&event.op, fate) {
             (Op::Ack | Op::SyncFile { .. } | Op::SyncDir { .. }, _) => "",
+            (Op::SyncFailed { .. }, None) => "",
+            (Op::SyncFailed { .. }, Some("kept")) => "what it dropped had reached the disk",
+            (Op::SyncFailed { .. }, Some(_)) => "what it dropped is LOST",
+            (_, None) if pending.dropped_events.contains(&index) => "dropped by the failed sync",
             (_, None) => "durable",
             (_, Some("kept")) => "pending, reached the disk",
             (_, Some(f)) if f.starts_with("torn") => "pending, TORN",
@@ -1609,6 +1613,9 @@ fn fates(pending: &Pending, slots: &[Slot], digits: &[u32]) -> BTreeMap<usize, S
             }
         };
         let chosen_len = len_digit.and_then(|d| lens.get(d as usize).copied());
+        // What a failed sync dropped is one line, whatever number of blocks.
+        let dropped = pending.dropped.get(file).copied().unwrap_or(0);
+        let mut dropped_fate: Option<(usize, bool)> = None;
         for (j, (event, _)) in ops.iter().enumerate() {
             let (all, kept) = touched.get(&(j as u32)).copied().unwrap_or((0, 0));
             // Stale bytes show only where the file grew, which the length
@@ -1630,7 +1637,20 @@ fn fates(pending: &Pending, slots: &[Slot], digits: &[u32]) -> BTreeMap<usize, S
             } else {
                 "kept".to_owned()
             };
-            let _ = out.insert(*event, fate);
+            if j < dropped {
+                let lost = dropped_fate.is_some_and(|(_, lost)| lost) || fate != "kept";
+                dropped_fate = Some((*event, lost));
+            } else {
+                let _ = out.insert(*event, fate);
+            }
+        }
+        if let Some((event, lost)) = dropped_fate {
+            let fate = if lost {
+                "the sync failed, and not all of what it was to write reached the disk"
+            } else {
+                "kept"
+            };
+            let _ = out.insert(event, fate.to_owned());
         }
     }
     out

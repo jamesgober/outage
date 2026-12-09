@@ -87,6 +87,10 @@ pub(crate) enum Op {
     SyncDir {
         dir: Ino,
     },
+    /// A sync of the file that returned an error (a failpoint).
+    SyncFailed {
+        file: Ino,
+    },
     /// The test pushed an acknowledgement.
     Ack,
 }
@@ -510,7 +514,15 @@ impl Disk {
                 what: format!("sync directory {name}"),
             });
         } else {
-            crate::failpoint::hit("outage.fs.sync")?;
+            if let Err(e) = crate::failpoint::hit("outage.fs.sync") {
+                // The one failed operation that is recorded: what a failed
+                // sync leaves behind is part of the model.
+                s.events.push(Event {
+                    op: Op::SyncFailed { file: ino },
+                    what: format!("sync {name}, which FAILED"),
+                });
+                return Err(e);
+            }
             s.events.push(Event {
                 op: Op::SyncFile { file: ino },
                 what: format!("sync {name}"),
