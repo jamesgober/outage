@@ -46,6 +46,10 @@
 - **Torn writes** - a write that covers several blocks can reach the disk in part, at any block boundary.
 - **Reordering** - a later write can survive where an earlier one did not, when they are different blocks.
 - **Lost names** - a created, renamed or removed name is durable only when its directory is synced (or, under the weaker rule, at the next sync of anything).
+- **Names in any order** - under the unordered rule a directory keeps any of its pending name changes, a later one without an earlier one. For file systems that order nothing.
+- **A file that ends inside a write** - a write that grows a file over several blocks can leave it longer than before and shorter than the write made it.
+- **Old bytes in a grown file** - with `Model::stale(true)`, where a file grew and the bytes were lost, the place can read as what was there before instead of zeroes.
+- **A sync that fails** - the blocks it was to write are dropped, as Linux does, and a later sync that succeeds does not settle them.
 - **Every crash point** - between any two recorded operations, from the first acknowledgement on.
 - **A second crash, during recovery** - when the check writes to the disk (a store's recovery usually does), those writes are cut as well and the check runs again on what a second power cut leaves.
 
