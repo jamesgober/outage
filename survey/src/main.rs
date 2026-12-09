@@ -301,13 +301,16 @@ fn one(args: &[String]) -> Result<ExitCode, String> {
             };
             let work = PathBuf::from(args.get(3).ok_or("one: no work directory")?);
             let mount = args.get(4).ok_or("one: no mount point")?;
-            Mode::Kernel(
-                Kernel::new(work.join(target.id), mount)
-                    .file_system(fs)
-                    .size(512 << 20)
-                    .log_size(2 << 30)
-                    .subsets(16),
-            )
+            let kernel = Kernel::new(work.join(target.id), mount)
+                .file_system(fs)
+                .size(512 << 20)
+                .log_size(2 << 30);
+            Mode::Kernel(match load {
+                Load::Plain => kernel.subsets(16),
+                // Six times the steps and larger values: fewer states at
+                // each flush and one tear a write, so that a run ends.
+                Load::Churn => kernel.subsets(4).tears(1),
+            })
         }
         other => return Err(format!("one: unknown mode {other:?}")),
     };

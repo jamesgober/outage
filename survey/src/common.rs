@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use outage::{Acks, Error, Outage, kernel::Kernel};
+use outage::{Acks, Budget, Error, Outage, kernel::Kernel};
 
 /// Records each workload writes, one at a time.
 pub const RECORDS: u64 = 16;
@@ -347,7 +347,11 @@ where
             }
         }
         Mode::Kernel(kernel) => {
-            let result = Outage::new().kernel(kernel.clone()).run(
+            let outage = match load {
+                Load::Plain => Outage::new(),
+                Load::Churn => Outage::new().recovery(Budget::new(8, 1_000)),
+            };
+            let result = outage.kernel(kernel.clone()).run(
                 |dir: &Path, acks: &mut Acks<u64>| workload(dir, &mut |i| acks.push(i)),
                 |dir: &Path, acked: &[u64]| check(dir, acked.len()),
             );
