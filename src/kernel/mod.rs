@@ -21,8 +21,8 @@
 //!   mark);
 //! - for each run of writes still in the device's cache before a flush, the
 //!   device with only some of them, applied in log order ([`subsets`]);
-//! - each write cut short at a block boundary ([`Kernel::tears`],
-//!   [`Kernel::block`]).
+//! - each write longer than a file system block cut short at a block
+//!   boundary ([`Kernel::tears`], [`Kernel::block`]).
 //!
 //! # A second crash, during recovery
 //!
@@ -199,7 +199,7 @@ impl Kernel {
             log_size: 2 << 30,
             subsets: 16,
             tears: 3,
-            block: 0,
+            block: 4096,
             fault: None,
             name: format!("outage-{}", std::process::id()),
         }
@@ -247,9 +247,14 @@ impl Kernel {
     }
 
     /// Sets the unit a torn write is cut at, in bytes: the part of a write
-    /// the device takes whole or not at all. The default (`0`) is the
-    /// device's sector size, 512 bytes. Set 4096 for a store that is meant
-    /// for drives with 4096-byte sectors only.
+    /// the device takes whole or not at all. The default is 4096, the
+    /// block size of both file systems here, so a write of one block is
+    /// never torn and a longer one is cut between blocks.
+    ///
+    /// `512` (or `0`, the device's sector size) tears inside a block. That
+    /// is the test for a store that says it survives a torn sector, and it
+    /// tears the file system's own blocks as well: a file system that does
+    /// not mount afterwards is reported as a failing state like any other.
     #[must_use]
     pub fn block(mut self, bytes: u64) -> Self {
         self.block = bytes;
@@ -448,7 +453,7 @@ mod tests {
         assert_eq!(k.fault.map(|f| (f.after, f.until)), Some((9, Some(10))));
         assert_eq!(Fault::writes(5).until(7).until, Some(7));
         let plain = Kernel::new("w", "m");
-        assert_eq!((plain.tears, plain.block, plain.fault), (3, 0, None));
+        assert_eq!((plain.tears, plain.block, plain.fault), (3, 4096, None));
         assert_eq!(k.mount_point(), Path::new("m"));
         assert!(k.name.starts_with("outage-"));
     }

@@ -149,9 +149,9 @@ jobs:
           OUTAGE_KERNEL_FS="${{ matrix.fs }}" \
             cargo test --test kernel -- --ignored --test-threads=1 --nocapture \
             2>&1 | tee "$RUNNER_TEMP/kernel.log"
-          # All eleven ran: a filter or a rename must not turn this into a
+          # All twelve ran: a filter or a rename must not turn this into a
           # run of nothing.
-          grep -q "test result: ok. 11 passed; 0 failed" "$RUNNER_TEMP/kernel.log"
+          grep -q "test result: ok. 12 passed; 0 failed" "$RUNNER_TEMP/kernel.log"
       - name: Nothing left mounted or mapped
         if: always()
         run: |

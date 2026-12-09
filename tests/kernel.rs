@@ -168,7 +168,7 @@ fn page_check(flavor: PageFlavor) -> impl Fn(&Path, &[u64]) -> Result<(), String
 #[ignore = "needs root and dm-log-writes"]
 fn test_kernel_page_kept_in_two_slots_passes_with_torn_writes() {
     let report = Outage::new()
-        .kernel(kernel("page-careful"))
+        .kernel(kernel("page-careful").block(512))
         .run(
             page_workload(PageFlavor::Careful),
             page_check(PageFlavor::Careful),
@@ -179,16 +179,18 @@ fn test_kernel_page_kept_in_two_slots_passes_with_torn_writes() {
 }
 
 /// The page is 1024 bytes. The file system writes it inside one 4096-byte
-/// block, and the device takes that write 512 bytes at a time.
+/// block, and here the device takes that write 512 bytes at a time.
 #[test]
 #[ignore = "needs root and dm-log-writes"]
 fn test_kernel_page_overwritten_in_place_is_caught_by_a_torn_write() {
     let failure = failed(
         "page overwritten in place",
-        Outage::new().kernel(kernel("page-in-place")).run(
-            page_workload(PageFlavor::InPlace),
-            page_check(PageFlavor::InPlace),
-        ),
+        Outage::new()
+            .kernel(kernel("page-in-place").block(512))
+            .run(
+                page_workload(PageFlavor::InPlace),
+                page_check(PageFlavor::InPlace),
+            ),
     );
     assert!(
         failure.message().contains("parts of two versions"),
@@ -201,14 +203,14 @@ fn test_kernel_page_overwritten_in_place_is_caught_by_a_torn_write() {
     assert!(failure.kept_at().is_some_and(Path::exists));
 }
 
-/// On a device that takes 4096 bytes whole there is nothing to tear in a
-/// page that lies inside one block, and the same store passes: the finding
-/// above is about the tear and nothing else.
+/// On a device that takes 4096 bytes whole, which is the default, there is
+/// nothing to tear in a page that lies inside one block, and the same store
+/// passes: the finding above is about the tear and nothing else.
 #[test]
 #[ignore = "needs root and dm-log-writes"]
 fn test_kernel_page_overwritten_in_place_passes_when_the_device_block_is_4096() {
     let report = Outage::new()
-        .kernel(kernel("page-in-place-4096").block(4096))
+        .kernel(kernel("page-in-place-4096"))
         .run(
             page_workload(PageFlavor::InPlace),
             page_check(PageFlavor::InPlace),
@@ -274,6 +276,64 @@ fn test_kernel_a_fault_the_workload_never_reaches_is_an_error() {
     match result {
         Err(Error::Io(e)) => assert!(e.to_string().contains("pushed 8"), "{e}"),
         other => panic!("expected an error about the fault, got {other:?}"),
+    }
+}
+
+/// Not an assertion about the kernel: prints what this one does when a sync
+/// fails, the device comes back, and the program syncs again. Linux marks
+/// the pages of a failed writeback clean, so the second sync can succeed
+/// with nothing on the device; a store that believes it has lost data.
+#[test]
+#[ignore = "needs root, dm-log-writes and dm-flakey"]
+fn test_kernel_a_sync_tried_again_after_the_device_is_back_is_reported_either_way() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let workload = |dir: &Path, acks: &mut Acks<u8>| -> std::io::Result<()> {
+        // One block, durable, then overwritten in place: no length changes,
+        // so the file system's journal has no part in the second write.
+        let mut file = std::fs::File::create(dir.join("cell"))?;
+        file.write_all(&[1u8; 4096])?;
+        file.sync_all()?;
+        std::fs::File::open(dir)?.sync_all()?;
+        acks.push(1);
+        // The device fails here.
+        let _ = file.seek(SeekFrom::Start(0))?;
+        file.write_all(&[2u8; 4096])?;
+        eprintln!("the sync on the failed device: {:?}", file.sync_data());
+        // Nothing new is acknowledged; the device works again from here.
+        acks.push(1);
+        let again = file.sync_data();
+        eprintln!("the same sync again, the device back: {again:?}");
+        if again.is_ok() {
+            acks.push(2);
+        }
+        Ok(())
+    };
+    let check = |dir: &Path, acked: &[u8]| -> Result<(), String> {
+        let last = acked.last().copied().unwrap_or(1);
+        let bytes = std::fs::read(dir.join("cell")).map_err(|e| e.to_string())?;
+        let found = bytes.first().copied().unwrap_or(0);
+        if bytes.len() != 4096 || bytes.iter().any(|b| *b != found) {
+            return Err("the block holds parts of two values".to_owned());
+        }
+        // The value in flight may be there before it is acknowledged.
+        if found == last || (last == 1 && found == 2) {
+            Ok(())
+        } else {
+            Err(format!(
+                "value {last} was acknowledged and the block holds {found}"
+            ))
+        }
+    };
+    let result = Outage::new()
+        .kernel(kernel("fault-retry").fault(Fault::writes(1).until(2)))
+        .run(workload, check);
+    match result {
+        Ok(report) => eprintln!("a sync tried again, this kernel: passed, {report}"),
+        Err(Error::Failed(failure)) => {
+            eprintln!("a sync tried again, this kernel: failed\n{failure}")
+        }
+        Err(other) => panic!("the run did not reach a verdict: {other}"),
     }
 }
 
