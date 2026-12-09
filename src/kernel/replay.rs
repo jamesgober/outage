@@ -831,6 +831,7 @@ impl<A> Explore<'_, A> {
             operations: entries.len(),
             acknowledgements: self.acks.len(),
             crash_points: 0,
+            crash_points_skipped: 0,
             states_checked: 0,
             duplicates_skipped: 0,
             exhaustive: false,

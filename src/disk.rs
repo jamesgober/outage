@@ -72,6 +72,15 @@ impl NameOp {
             NameOp::Rename { to_dir, .. } => *to_dir,
         }
     }
+
+    /// The file or directory this change names. A removal names none: it
+    /// takes whatever holds the name.
+    pub(crate) fn node(&self) -> Option<Ino> {
+        match self {
+            NameOp::Link { node, .. } | NameOp::Rename { node, .. } => Some(*node),
+            NameOp::Unlink { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -216,6 +225,42 @@ impl Tree {
                 }
                 if let Some(d) = self.dir_mut(*to_dir) {
                     let _ = d.insert(to.clone(), *node);
+                }
+            }
+        }
+    }
+
+    /// Applies what is left of a name change once a later change has moved
+    /// the same node on: the node exists, and it has left the name this
+    /// change took it from. The name this change gave it is not written,
+    /// because the later change took it away again, and writing it would
+    /// put it over whatever durably holds that name.
+    pub(crate) fn apply_name_passed(&mut self, op: &NameOp) {
+        match op {
+            NameOp::Link { node, is_dir, .. } => {
+                let _ = self.nodes.entry(*node).or_insert_with(|| {
+                    if *is_dir {
+                        Node::Dir(BTreeMap::new())
+                    } else {
+                        Node::File(Bytes::default())
+                    }
+                });
+            }
+            NameOp::Unlink { .. } => {}
+            NameOp::Rename {
+                from_dir,
+                from,
+                node,
+                ..
+            } => {
+                let _ = self
+                    .nodes
+                    .entry(*node)
+                    .or_insert_with(|| Node::File(Bytes::default()));
+                if let Some(d) = self.dir_mut(*from_dir) {
+                    if d.get(from) == Some(node) {
+                        let _ = d.remove(from);
+                    }
                 }
             }
         }

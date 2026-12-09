@@ -8,7 +8,7 @@ use std::{
     path::Path,
 };
 
-use outage::{Acks, Budget, Error, Model, Outage, Replay, fs};
+use outage::{Acks, Budget, Error, Model, Names, Outage, Replay, fs};
 
 /// Appends `n` 600-byte records, never syncing the file: a workload with
 /// many pending blocks.
@@ -738,4 +738,338 @@ fn test_failpoints_armed_around_a_run_stay_out_of_the_check() {
     let report = result.unwrap();
     assert!(checked.get() >= report.states_checked);
     assert_eq!(scope.hits("outage.fs.sync"), 2);
+}
+
+// ----- names that move between two directories ---------------------------------------------
+
+fn every_name_rule() -> [Model; 3] {
+    [Model::strict(), Model::ordered(), Model::unordered()]
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[test]
+fn test_a_file_published_into_another_directory_leaves_no_name_behind() {
+    for model in every_name_rule() {
+        let rule = model.names();
+        let report = Outage::new().model(model).budget(Budget::exhaustive()).run(
+            |dir: &Path, acks: &mut Acks<()>| {
+                fs::create_dir(dir.join("tmp"))?;
+                fs::create_dir(dir.join("data"))?;
+                fs::File::open(dir)?.sync_all()?;
+                let mut file = fs::File::create(dir.join("tmp").join("x"))?;
+                file.write_all(b"payload")?;
+                file.sync_all()?;
+                fs::rename(dir.join("tmp").join("x"), dir.join("data").join("x"))?;
+                fs::File::open(dir.join("data"))?.sync_all()?;
+                fs::File::open(dir.join("tmp"))?.sync_all()?;
+                acks.push(());
+                std::io::Result::Ok(())
+            },
+            |dir: &Path, _: &[()]| {
+                let found = fs::read(dir.join("data").join("x")).map_err(|e| e.to_string())?;
+                let left = names_in(&dir.join("tmp"));
+                if found == b"payload" && left.is_empty() {
+                    Ok(())
+                } else {
+                    Err(format!("data/x holds {found:?} and tmp holds {left:?}"))
+                }
+            },
+        );
+        assert!(report.is_ok(), "{rule:?}: {report:?}");
+    }
+}
+
+#[test]
+fn test_a_published_file_is_in_one_directory_at_every_crash_point() {
+    for model in every_name_rule() {
+        let rule = model.names();
+        let report = Outage::new().model(model).budget(Budget::exhaustive()).run(
+            |dir: &Path, acks: &mut Acks<()>| {
+                fs::create_dir(dir.join("tmp"))?;
+                fs::create_dir(dir.join("data"))?;
+                fs::File::open(dir)?.sync_all()?;
+                acks.push(());
+                let mut file = fs::File::create(dir.join("tmp").join("x"))?;
+                file.write_all(b"payload")?;
+                file.sync_all()?;
+                fs::rename(dir.join("tmp").join("x"), dir.join("data").join("x"))?;
+                fs::File::open(dir.join("data"))?.sync_all()?;
+                fs::File::open(dir.join("tmp"))?.sync_all()
+            },
+            |dir: &Path, _: &[()]| {
+                let places = (names_in(&dir.join("tmp")), names_in(&dir.join("data")));
+                if places.0.len() + places.1.len() <= 1 {
+                    Ok(())
+                } else {
+                    Err(format!("the file has two names: {places:?}"))
+                }
+            },
+        );
+        assert!(report.is_ok(), "{rule:?}: {report:?}");
+    }
+}
+
+#[test]
+fn test_a_directory_renamed_into_place_is_a_directory_with_what_was_synced_in_it() {
+    for model in every_name_rule() {
+        let rule = model.names();
+        let report = Outage::new().model(model).budget(Budget::exhaustive()).run(
+            |dir: &Path, acks: &mut Acks<()>| {
+                fs::create_dir(dir.join("stage"))?;
+                fs::create_dir(dir.join("live"))?;
+                fs::File::open(dir)?.sync_all()?;
+                let segment = dir.join("stage").join("seg");
+                fs::create_dir(&segment)?;
+                let mut file = fs::File::create(segment.join("f"))?;
+                file.write_all(b"payload")?;
+                file.sync_all()?;
+                fs::File::open(&segment)?.sync_all()?;
+                fs::rename(&segment, dir.join("live").join("seg"))?;
+                fs::File::open(dir.join("live"))?.sync_all()?;
+                acks.push(());
+                std::io::Result::Ok(())
+            },
+            |dir: &Path, _: &[()]| {
+                let segment = dir.join("live").join("seg");
+                let meta = fs::metadata(&segment).map_err(|e| e.to_string())?;
+                if !meta.is_dir() {
+                    return Err(format!("live/seg is a file of {} bytes", meta.len()));
+                }
+                match fs::read(segment.join("f")) {
+                    Ok(found) if found == b"payload" => Ok(()),
+                    other => Err(format!("live/seg/f: {other:?}")),
+                }
+            },
+        );
+        assert!(report.is_ok(), "{rule:?}: {report:?}");
+    }
+}
+
+#[test]
+fn test_a_file_moved_away_and_back_is_where_it_ended() {
+    for model in every_name_rule() {
+        let rule = model.names();
+        let report = Outage::new().model(model).budget(Budget::exhaustive()).run(
+            |dir: &Path, acks: &mut Acks<u8>| {
+                fs::create_dir(dir.join("a"))?;
+                fs::create_dir(dir.join("b"))?;
+                fs::write(dir.join("a").join("x"), b"1")?;
+                fs::File::open(dir.join("a").join("x"))?.sync_all()?;
+                fs::File::open(dir.join("a"))?.sync_all()?;
+                fs::File::open(dir)?.sync_all()?;
+                acks.push(1);
+                fs::rename(dir.join("a").join("x"), dir.join("b").join("x"))?;
+                fs::rename(dir.join("b").join("x"), dir.join("a").join("x"))?;
+                fs::File::open(dir.join("a"))?.sync_all()?;
+                fs::File::open(dir.join("b"))?.sync_all()?;
+                acks.push(2);
+                std::io::Result::Ok(())
+            },
+            |dir: &Path, acked: &[u8]| {
+                let places = (names_in(&dir.join("a")), names_in(&dir.join("b")));
+                let one = places.0.len() + places.1.len() == 1;
+                let home = places.1.is_empty();
+                if one && (home || acked.len() < 2) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "after {} acknowledgements: {places:?}",
+                        acked.len()
+                    ))
+                }
+            },
+        );
+        assert!(report.is_ok(), "{rule:?}: {report:?}");
+    }
+}
+
+#[test]
+fn test_a_file_that_passes_through_a_name_does_not_take_it_from_its_holder() {
+    // `old` leaves d/name for a directory that is never synced; a new file
+    // takes d/name and is published from there. Once the new file's
+    // publish is durable `old` has one name: making the new file's history
+    // durable does not write d/name over it. Before that, under the rules
+    // that let d keep the create without the rename, the name can be
+    // reused while `old` has not arrived anywhere, and `old` is lost.
+    for model in every_name_rule() {
+        let rule = model.names();
+        let report = Outage::new().model(model).budget(Budget::exhaustive()).run(
+            |dir: &Path, acks: &mut Acks<()>| {
+                for sub in ["d", "e", "data"] {
+                    fs::create_dir(dir.join(sub))?;
+                }
+                fs::write(dir.join("d").join("name"), b"old")?;
+                fs::File::open(dir.join("d").join("name"))?.sync_all()?;
+                fs::File::open(dir.join("d"))?.sync_all()?;
+                fs::File::open(dir)?.sync_all()?;
+                acks.push(());
+                fs::rename(dir.join("d").join("name"), dir.join("e").join("z"))?;
+                let mut new = fs::File::create(dir.join("d").join("name"))?;
+                new.write_all(b"new")?;
+                new.sync_all()?;
+                fs::rename(dir.join("d").join("name"), dir.join("data").join("x"))?;
+                fs::File::open(dir.join("data"))?.sync_all()?;
+                acks.push(());
+                std::io::Result::Ok(())
+            },
+            |dir: &Path, acked: &[()]| {
+                let held = [dir.join("d").join("name"), dir.join("e").join("z")]
+                    .iter()
+                    .filter(|path| fs::read(path).is_ok_and(|bytes| bytes == b"old"))
+                    .count();
+                if held != 1 && (acked.len() == 2 || rule == Names::Ordered) {
+                    return Err(format!("the old file has {held} names"));
+                }
+                let new = fs::read(dir.join("data").join("x")).ok();
+                if acked.len() == 2 && new.as_deref() != Some(b"new") {
+                    return Err(format!("data/x was acknowledged and holds {new:?}"));
+                }
+                Ok(())
+            },
+        );
+        assert!(report.is_ok(), "{rule:?}: {report:?}");
+    }
+}
+
+#[test]
+fn test_a_publish_whose_directory_is_not_synced_is_still_caught() {
+    for model in [Model::strict(), Model::unordered()] {
+        let rule = model.names();
+        let result = Outage::new().model(model).budget(Budget::exhaustive()).run(
+            |dir: &Path, acks: &mut Acks<()>| {
+                fs::create_dir(dir.join("tmp"))?;
+                fs::create_dir(dir.join("data"))?;
+                fs::File::open(dir)?.sync_all()?;
+                let mut file = fs::File::create(dir.join("tmp").join("x"))?;
+                file.write_all(b"payload")?;
+                file.sync_all()?;
+                fs::rename(dir.join("tmp").join("x"), dir.join("data").join("x"))?;
+                // The bug: tmp is synced, data is not.
+                fs::File::open(dir.join("tmp"))?.sync_all()?;
+                acks.push(());
+                std::io::Result::Ok(())
+            },
+            |dir: &Path, _: &[()]| match fs::read(dir.join("data").join("x")) {
+                Ok(found) if found == b"payload" => Ok(()),
+                other => Err(format!("data/x: {other:?}")),
+            },
+        );
+        assert!(
+            matches!(result, Err(Error::Failed(_))),
+            "{rule:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn test_a_fresh_directory_renamed_into_place_is_a_directory() {
+    for model in every_name_rule() {
+        let rule = model.names();
+        let report = Outage::new().model(model).budget(Budget::exhaustive()).run(
+            |dir: &Path, acks: &mut Acks<()>| {
+                fs::create_dir(dir.join("stage"))?;
+                fs::create_dir(dir.join("live"))?;
+                fs::File::open(dir)?.sync_all()?;
+                fs::create_dir(dir.join("stage").join("seg"))?;
+                fs::rename(dir.join("stage").join("seg"), dir.join("live").join("seg"))?;
+                fs::File::open(dir.join("live"))?.sync_all()?;
+                acks.push(());
+                std::io::Result::Ok(())
+            },
+            |dir: &Path, _: &[()]| match fs::metadata(dir.join("live").join("seg")) {
+                Ok(meta) if meta.is_dir() => Ok(()),
+                Ok(meta) => Err(format!("live/seg is a file of {} bytes", meta.len())),
+                Err(e) => Err(e.to_string()),
+            },
+        );
+        assert!(report.is_ok(), "{rule:?}: {report:?}");
+    }
+}
+
+// ----- a total smaller than the run --------------------------------------------------------
+
+#[test]
+fn test_a_total_too_small_for_the_run_still_reaches_its_last_crash_points() {
+    // 60 writes nobody syncs, then an acknowledgement of all of them: the
+    // crash point that shows it is the last one, and a total spent from the
+    // front would be gone long before it.
+    let result = Outage::new().budget(Budget::new(64, 500)).run(
+        |dir: &Path, acks: &mut Acks<u8>| {
+            let mut file = fs::File::create(dir.join("f"))?;
+            fs::File::open(dir)?.sync_all()?;
+            file.write_all(b"head")?;
+            file.sync_all()?;
+            acks.push(0);
+            for _ in 0..60 {
+                file.write_all(&[7u8; 512])?;
+            }
+            acks.push(1);
+            std::io::Result::Ok(())
+        },
+        |dir: &Path, acked: &[u8]| {
+            let len = fs::metadata(dir.join("f"))
+                .map_err(|e| e.to_string())?
+                .len();
+            if acked.len() == 2 && len != 4 + 60 * 512 {
+                return Err(format!(
+                    "60 blocks were acknowledged and the file is {len} bytes"
+                ));
+            }
+            Ok(())
+        },
+    );
+    match result {
+        Err(Error::Failed(failure)) => assert_eq!(failure.point(), 65, "{failure}"),
+        other => panic!("the missing sync was not found: {other:?}"),
+    }
+}
+
+#[test]
+fn test_a_total_smaller_than_the_crash_points_is_spread_and_counted() {
+    let report = Outage::new()
+        .budget(Budget::new(4, 10))
+        .without_recovery_crashes()
+        .run(
+            |dir: &Path, acks: &mut Acks<u8>| {
+                let mut file = fs::File::create(dir.join("f"))?;
+                fs::File::open(dir)?.sync_all()?;
+                acks.push(0);
+                for i in 0..40u8 {
+                    file.write_all(&[i; 600])?;
+                }
+                std::io::Result::Ok(())
+            },
+            always_ok_u8,
+        )
+        .unwrap();
+    assert_eq!(report.states_checked, 10, "{report}");
+    assert_eq!(
+        report.crash_points + report.crash_points_skipped,
+        41,
+        "{report}"
+    );
+    assert!(
+        report.crash_points_skipped >= 31 && !report.exhaustive,
+        "{report}"
+    );
+    assert!(
+        report.to_string().contains("crash points not reached"),
+        "{report}"
+    );
+}
+
+fn always_ok_u8(_: &Path, _: &[u8]) -> Result<(), String> {
+    Ok(())
 }

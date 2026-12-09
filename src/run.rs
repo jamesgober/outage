@@ -449,6 +449,10 @@ pub struct Report {
     pub acknowledgements: usize,
     /// Crash points walked (those from the first acknowledgement on).
     pub crash_points: usize,
+    /// Crash points no state was checked at, because the budget's total
+    /// left none for them. Zero unless the total is smaller than the number
+    /// of crash points.
+    pub crash_points_skipped: usize,
     /// Crash states the check ran on.
     pub states_checked: usize,
     /// Generated states skipped because the same disk had already been
@@ -488,6 +492,13 @@ impl fmt::Display for Report {
             },
             self.seed
         )?;
+        if self.crash_points_skipped > 0 {
+            write!(
+                f,
+                "; {} crash points not reached",
+                self.crash_points_skipped
+            )?;
+        }
         if self.recovery_states_checked > 0 {
             write!(
                 f,
@@ -1951,11 +1962,13 @@ impl Outage {
         let mut pending = Pending::new(Tree::empty());
         let mut passed = 0usize;
         let mut seen: HashSet<(usize, u128)> = HashSet::new();
+        let planned = planned(&events, &self.model, self.budget);
+        let mut quotas = Quotas::new(&planned, self.seed);
         let mut cuts = match (self.replay, self.recovery_in_process()) {
             (None, Some(budget)) => Some(Cuts {
                 budget,
                 left: budget.total,
-                states_left: states_ahead(&events, &self.model, self.budget),
+                states_left: quotas.states.min(self.budget.total as u128) as usize,
                 rng: Rng::new(self.seed ^ 0x5EC0_4D5C_4A54_C0DE),
                 seen: HashSet::new(),
             }),
@@ -1965,6 +1978,7 @@ impl Outage {
             operations: events.len(),
             acknowledgements: acks.len(),
             crash_points: 0,
+            crash_points_skipped: 0,
             states_checked: 0,
             duplicates_skipped: 0,
             exhaustive: true,
@@ -1978,10 +1992,25 @@ impl Outage {
             if matches!(event.op, Op::Ack) {
                 passed += 1;
             }
-            if passed == 0 || self.replay.is_some_and(|r| r.point != point) {
+            if passed == 0 {
+                continue;
+            }
+            let quota = quotas.next(
+                planned.get(point).copied().unwrap_or(0),
+                self.budget.total.saturating_sub(report.states_checked),
+            );
+            if self.replay.is_some_and(|r| r.point != point) {
+                continue;
+            }
+            if quota == 0 && self.replay.is_none() {
+                // The total is smaller than the crash points there are.
+                report.crash_points_skipped += 1;
+                report.exhaustive = false;
+                report.recovery_exhaustive = false;
                 continue;
             }
             report.crash_points += 1;
+            let mut here = 0usize;
             let slots = pending.slots(&self.model);
             let plan = explore::plan(
                 &pending,
@@ -2010,11 +2039,14 @@ impl Outage {
                     report.duplicates_skipped += 1;
                     continue;
                 }
-                if report.states_checked >= self.budget.total {
+                if here >= quota {
+                    // This crash point's share of the total is spent; the
+                    // rest goes to the points after it.
                     report.exhaustive = false;
                     report.recovery_exhaustive = false;
-                    return Ok(report);
+                    break;
                 }
+                here += 1;
                 report.states_checked += 1;
                 let base = cuts.is_some().then(|| tree.clone());
                 let (outcome, recovery) = run(tree);
@@ -2438,24 +2470,68 @@ fn second_seed(seed: u64, point: usize, state: usize, q: usize) -> u64 {
     b ^ (q as u64).wrapping_mul(0x1656_67B1_9E37_79F9)
 }
 
-/// An upper bound of the crash states the record gives within `budget`.
-fn states_ahead(events: &[Event], model: &Model, budget: Budget) -> usize {
+/// For each recorded operation, an upper bound of the crash states planned
+/// just after it within `budget.per_point`: zero before the first
+/// acknowledgement.
+fn planned(events: &[Event], model: &Model, budget: Budget) -> Vec<usize> {
     let mut pending = Pending::new(Tree::empty());
     let mut acknowledged = false;
-    let mut states = 0usize;
+    let mut planned = Vec::with_capacity(events.len());
     for (point, event) in events.iter().enumerate() {
         pending.advance(point, event, model);
         acknowledged |= matches!(event.op, Op::Ack);
-        if !acknowledged {
-            continue;
-        }
-        let here = explore::count(&pending.slots(model)).min(budget.per_point as u128);
-        states = states.saturating_add(usize::try_from(here).unwrap_or(usize::MAX));
-        if states >= budget.total {
-            return budget.total;
+        planned.push(if acknowledged {
+            let here = explore::count(&pending.slots(model)).min(budget.per_point as u128);
+            usize::try_from(here).unwrap_or(usize::MAX)
+        } else {
+            0
+        });
+    }
+    planned
+}
+
+/// Hands the budget's total out over the crash points, so that a total
+/// smaller than the states there are is spent along the whole record and
+/// not on its first crash points alone.
+struct Quotas {
+    /// Crash points not handed a quota yet.
+    points: usize,
+    /// The states planned at those points.
+    states: u128,
+    rng: Rng,
+}
+
+impl Quotas {
+    fn new(planned: &[usize], seed: u64) -> Self {
+        Self {
+            points: planned.iter().filter(|n| **n > 0).count(),
+            states: planned.iter().map(|n| *n as u128).sum(),
+            rng: Rng::new(seed ^ 0x51A7_E5F0_0D5E_ED01),
         }
     }
-    states
+
+    /// How many states the next crash point may check, of the `left` the
+    /// total still allows: all of its `planned` ones when the total covers
+    /// what is ahead; otherwise its share by size, and at least one while
+    /// there is one for every point ahead. When there is not, the seed
+    /// picks the points that get one.
+    fn next(&mut self, planned: usize, left: usize) -> usize {
+        if planned == 0 {
+            return 0;
+        }
+        let (points, states) = (self.points.max(1), self.states.max(1));
+        self.points = self.points.saturating_sub(1);
+        self.states = self.states.saturating_sub(planned as u128);
+        if left as u128 >= states {
+            return planned;
+        }
+        if left < points {
+            return usize::from(self.rng.below(points as u64) < left as u64);
+        }
+        let share = (planned as u128).saturating_mul(left as u128) / states;
+        let spare = left - (points - 1);
+        usize::try_from(share).unwrap_or(usize::MAX).clamp(1, spare)
+    }
 }
 
 /// What a crash just after operation `point` took, one line each, and the

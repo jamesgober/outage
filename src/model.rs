@@ -465,6 +465,18 @@ impl Slot {
     }
 }
 
+/// What a crash, or a sync, does with one pending name change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// It stays pending.
+    No,
+    /// It is kept as it was recorded.
+    Itself,
+    /// A later change of the same node is kept: the node exists and has
+    /// left where this change took it from.
+    Passed,
+}
+
 /// The disk as a crash would find it part-way through the record: what is
 /// durable, and what is still pending.
 #[derive(Debug, Clone)]
@@ -676,17 +688,49 @@ impl Pending {
         let _ = self.ghosts.insert(file, ghost);
     }
 
-    /// Makes durable the pending name changes owned by `dir`, or all of them.
+    /// Makes durable the pending name changes owned by `dir`, or all of
+    /// them, and with each the earlier changes of the node it names.
     fn settle_names(&mut self, dir: Option<Ino>) {
+        let picked: Vec<bool> = self
+            .names
+            .iter()
+            .map(|(_, op)| dir.is_none_or(|d| op.owner() == d))
+            .collect();
+        let kept = self.with_earlier(&picked);
         let mut rest = Vec::new();
-        for (index, op) in std::mem::take(&mut self.names) {
-            if dir.is_none_or(|d| op.owner() == d) {
-                self.durable.apply_name(&op);
-            } else {
-                rest.push((index, op));
+        for ((index, op), kept) in std::mem::take(&mut self.names).into_iter().zip(kept) {
+            match kept {
+                Kept::Itself => self.durable.apply_name(&op),
+                Kept::Passed => self.durable.apply_name_passed(&op),
+                Kept::No => rest.push((index, op)),
             }
         }
         self.names = rest;
+    }
+
+    /// What becomes of each pending name change when the `picked` ones are
+    /// kept. The names of one node are kept in order: a change that is kept
+    /// takes with it every earlier pending change of the node it names,
+    /// since a file system that writes where a file is now has written that
+    /// the file exists and that it left where it was. Without this a rename
+    /// into a synced directory would be durable before the create it moved,
+    /// and that create would put the old name back when its own directory
+    /// was synced.
+    fn with_earlier(&self, picked: &[bool]) -> Vec<Kept> {
+        let mut moved_on: BTreeSet<Ino> = BTreeSet::new();
+        let mut kept = vec![Kept::No; self.names.len()];
+        for (i, (_, op)) in self.names.iter().enumerate().rev() {
+            let node = op.node();
+            if picked.get(i).copied().unwrap_or(false) {
+                kept[i] = Kept::Itself;
+                if let Some(node) = node {
+                    let _ = moved_on.insert(node);
+                }
+            } else if node.is_some_and(|n| moved_on.contains(&n)) {
+                kept[i] = Kept::Passed;
+            }
+        }
+        kept
     }
 
     /// The choices a crash has right now.
@@ -779,16 +823,21 @@ impl Pending {
         let mut tree = self.durable.clone();
 
         // Names first, in the order they happened.
-        let mut kept: Vec<u32> = Vec::new();
+        let mut picked = vec![false; self.names.len()];
         for (slot, digit) in slots.iter().zip(digits) {
             if let Slot::Names { ops } = slot {
-                kept.extend(ops.iter().take(*digit as usize));
+                for i in ops.iter().take(*digit as usize) {
+                    if let Some(p) = picked.get_mut(*i as usize) {
+                        *p = true;
+                    }
+                }
             }
         }
-        kept.sort_unstable();
-        for i in kept {
-            if let Some((_, op)) = self.names.get(i as usize) {
-                tree.apply_name(op);
+        for ((_, op), kept) in self.names.iter().zip(self.with_earlier(&picked)) {
+            match kept {
+                Kept::Itself => tree.apply_name(op),
+                Kept::Passed => tree.apply_name_passed(op),
+                Kept::No => {}
             }
         }
 
