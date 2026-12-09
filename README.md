@@ -296,7 +296,7 @@ Every recorded operation takes effect at once for the running code and stays pen
 | | Rule |
 |---|---|
 | **Blocks** | A file is a sequence of blocks (512 bytes by default). Each block independently keeps the first few of the pending operations that touch it: none, all, or any prefix. A block never has a later write without the earlier writes to that same block. |
-| **Length** | A file's length is what it was after some prefix of its pending operations, chosen apart from its blocks. Bytes inside the length that no surviving write covers read as zero. |
+| **Length** | A file's length is what it was after some prefix of its pending operations, chosen apart from its blocks, or a length part-way through one write that grew it, at a block boundary. Bytes inside the length that no surviving write covers read as zero. |
 | **Stale bytes** (`Model::stale(true)`) | Where a file grew and the bytes written there were lost, the place can also read as what was on the device before: the file's own bytes from before it was cut shorter, or noise. Old records that come back whole are what a store that reuses a file has to survive. |
 | **File sync** | `sync_all` and `sync_data` make that file's bytes and length durable, and nothing else. The two are not told apart. |
 | **A sync that fails** | A failpoint can fail a sync. The blocks it was to write are then dropped: on the disk or not, and no later sync settles them unless they are written again. Linux does this. A store that syncs again and carries on is caught. `Model::failed_sync_drops(false)` keeps them pending instead. |
@@ -351,10 +351,15 @@ Whatever the kernel and the file system did. The states are the device after eve
 - **[Documentation Index](docs/README.md)** - where everything is
 - **[Crash Model](docs/CRASH-MODEL.md)** - the rules of each backend, with what each leaves out
 - **[API Reference](docs/API.md)** - every public item, with examples
+- **[Architecture](docs/ARCHITECTURE.md)** - the modules and what happens during one run
+- **[Performance](docs/PERFORMANCE.md)** - states a second, measured, with the command to measure them again
+- **[Platform Notes](docs/PLATFORM-NOTES.md)** - what runs on Linux, macOS and Windows, and what the kernel backend needs
+- **[Security](docs/SECURITY.md)** - what the kernel backend runs as root, and what a run leaves behind
+- **[What 1.0 Would Freeze](docs/STABILITY-1.0.md)** - the names and behaviour a 1.0 would hold to, and what is still open
 
 ### **External Resources**
 - **[API Documentation](https://docs.rs/outage)** - rustdoc
-- **[Examples Directory](examples/)** - `quick_start` and `planted_bugs`
+- **[Examples Directory](examples/)** - `quick_start`, `planted_bugs` and `soak`
 
 ### **Getting Started Guides**
 - **[Quick start](examples/quick_start.rs)** - the example above as a program

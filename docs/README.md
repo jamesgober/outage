@@ -23,6 +23,10 @@
 | [API reference](./API.md) | Every public item with its behaviour, errors and examples |
 | [Changelog](../CHANGELOG.md) | What changed in each version |
 | [Survey](./SURVEY.md) | The kernel backend against nine published storage crates on ext4 and XFS, whole writes and one power cut: versions, workloads, states checked, results, and what a pass does not mean |
+| [Architecture](./ARCHITECTURE.md) | The modules, what happens during one run on each backend, what is held in memory, and the design choices |
+| [Performance](./PERFORMANCE.md) | States a second against the size of the store, the length of the workload and the bytes not yet synced, with the command that measures them |
+| [Platform notes](./PLATFORM-NOTES.md) | What runs on Linux, macOS and Windows, what the kernel backend needs, and what CI runs |
+| [Security](./SECURITY.md) | What is trusted, what the kernel backend runs as root, the work directory, and what a run leaves behind |
 | [What 1.0 would freeze](./STABILITY-1.0.md) | The names and the behaviour a 1.0 would hold to, what it would leave free, and the calls still open during the beta |
 | [A real finding](../cases/wal-db/README.md) | wal-db 1.4.0 and 1.4.1 from crates.io: what outage found, what the fix changed, and what was never shown |
 | [A crate with its own I/O](../cases/store-io/README.md) | store-io 0.6.1 from crates.io on the kernel backend, with torn writes, a second crash and a failing device: why the in-process backend cannot reach it, what the run covers and what it leaves out |

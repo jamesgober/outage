@@ -41,7 +41,13 @@ whole API before it is frozen.
   and the crate's own housekeeping run half-way where it has a call for
   it.
 - `benches/states.rs`: crash states checked per second against the size of
-  the store. `cargo bench --bench states` runs it.
+  the store, the length of the workload and the bytes not yet synced.
+  `cargo bench --bench states` runs it.
+- Four more pages under `docs/`: `PERFORMANCE.md` (the measured tables and
+  what to do with a slow test), `ARCHITECTURE.md` (the modules and what
+  happens during one run), `PLATFORM-NOTES.md` (what runs where and what
+  the kernel backend needs) and `SECURITY.md` (what the kernel backend runs
+  as root, the work directory, what a run leaves behind).
 - A fuzz target for the `dm-log-writes` log reader and the replay over it
   (`fuzz/`, `cargo +nightly fuzz run log fuzz/seeds/log`). CI runs it for
   two minutes on every push.
@@ -104,9 +110,12 @@ whole API before it is frozen.
   operation that left nothing behind.
 - File contents on the simulated disk are kept in 64 KiB pieces that crash
   states share. A state costs what it changes, not the size of its files.
-  On my machine a store of 64 MiB went from 6 states a second to 497 with a
-  check that reads the whole file, and to 5,433 with a check that reads the
-  tail of it. `benches/states.rs` prints the table.
+  On my machine a store of 64 MiB went from 6 states a second to 422 with a
+  check that reads the whole file, and to 5,735 with a check that reads the
+  tail of it. `docs/PERFORMANCE.md` has the tables.
+- A state's files are built in runs of neighbouring blocks that kept the
+  same operations, not block by block. With 8 MiB pending at a crash point
+  a state took 6.4 ms and takes 4.5.
 - `Failure::during_recovery()` is `Failure::recovery_crash()`, and
   `Replay::recovery()` is `Replay::recovery_crash()`. `during_recovery`
   is now only the builder on `Replay`, and `recovery` only the setting on

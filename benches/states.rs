@@ -26,7 +26,7 @@
 //!
 //! The numbers are wall-clock time on the machine that runs it, one run
 //! each. Memory: the simulated disk and the record of the workload each hold
-//! the store's bytes once, so a size needs about three times itself.
+//! the store's bytes once, so a size needs about twice itself.
 
 #![allow(clippy::print_stdout, missing_docs)]
 
