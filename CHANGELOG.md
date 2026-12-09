@@ -166,7 +166,7 @@ no longer cost their whole size at every crash state.
   most 65,536 states.
 - On a simulated disk `OpenOptions` refuses `append` with `truncate`, as
   `std` does.
-- On Windows the `\?\` form of a path under a simulated disk is served by
+- On Windows the `\\?\` form of a path under a simulated disk is served by
   the disk. It used to go to the real file system and fail.
 - A failpoint reached from a destructor while its thread is ending no
   longer panics, and a global point counts a hit that the thread's own
