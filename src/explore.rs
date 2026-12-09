@@ -35,7 +35,7 @@ pub(crate) fn plan(pending: &Pending, slots: &[Slot], cap: usize, seed: u64) -> 
     let mut out = Picked::new(cap);
     let full: Vec<u32> = slots.iter().map(Slot::full).collect();
     let none = vec![0u32; slots.len()];
-    let mix = |names: bool, lens: bool, blocks: bool| -> Vec<u32> {
+    let mix = |names: bool, lens: bool, blocks: bool, stale: bool| -> Vec<u32> {
         slots
             .iter()
             .map(|s| {
@@ -43,6 +43,7 @@ pub(crate) fn plan(pending: &Pending, slots: &[Slot], cap: usize, seed: u64) -> 
                     Slot::Names { .. } => names,
                     Slot::Len { .. } => lens,
                     Slot::Block { .. } => blocks,
+                    Slot::Stale { .. } => stale,
                 };
                 if keep { s.full() } else { 0 }
             })
@@ -50,9 +51,10 @@ pub(crate) fn plan(pending: &Pending, slots: &[Slot], cap: usize, seed: u64) -> 
     };
     out.push(none.clone());
     out.push(full.clone());
-    out.push(mix(false, true, true)); // data without names
-    out.push(mix(true, false, false)); // names without data
-    out.push(mix(true, true, false)); // names and lengths, no bytes
+    out.push(mix(false, true, true, false)); // data without names
+    out.push(mix(true, false, false, false)); // names without data
+    out.push(mix(true, true, false, false)); // names and lengths, no bytes
+    out.push(mix(true, true, false, true)); // and stale bytes in their place
 
     // Where each pending file operation sits: its blocks, and its file's
     // length slot.
@@ -71,7 +73,7 @@ pub(crate) fn plan(pending: &Pending, slots: &[Slot], cap: usize, seed: u64) -> 
             Slot::Len { file, .. } => {
                 let _ = len_of.insert(*file, s);
             }
-            Slot::Names { .. } => {}
+            Slot::Names { .. } | Slot::Stale { .. } => {}
         }
     }
     // Every pending operation, newest first: a crash point differs from the
@@ -102,7 +104,7 @@ pub(crate) fn plan(pending: &Pending, slots: &[Slot], cap: usize, seed: u64) -> 
                 let mut lost = full.clone();
                 lost[*s] = *pos;
                 out.push(lost);
-                let mut alone = mix(false, true, true);
+                let mut alone = mix(false, true, true, false);
                 alone[*s] = *pos + 1;
                 out.push(alone);
             }
@@ -113,7 +115,7 @@ pub(crate) fn plan(pending: &Pending, slots: &[Slot], cap: usize, seed: u64) -> 
                 for (s, pos) in touched {
                     lost[*s] = *pos;
                 }
-                let mut alone = mix(true, false, false);
+                let mut alone = mix(true, false, false, false);
                 for (s, pos) in touched {
                     alone[*s] = *pos + 1;
                 }

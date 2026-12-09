@@ -1,4 +1,4 @@
-//! Four small stores, each with a careful version and versions that carry
+//! Six small stores, each with a careful version and versions that carry
 //! one well-known durability bug. The tests in `tests/planted_bugs.rs` show
 //! that outage passes the careful ones and catches every bug; the example
 //! `planted_bugs` prints the reports.
@@ -339,4 +339,143 @@ pub fn fold_open(dir: &Path, flavor: FoldFlavor) -> io::Result<Vec<u64>> {
         out.push(value);
     }
     Ok(out)
+}
+
+// ----- a value in a file per generation -------------------------------------------------
+
+/// How a [`shelf_put`] orders its two name changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShelfFlavor {
+    /// The new generation's name is synced before the old one is removed.
+    Careful,
+    /// Bug: one directory sync for both. Fine while the directory keeps its
+    /// changes in order; where it does not, a crash can keep the removal
+    /// and lose the new name.
+    OneDirSync,
+}
+
+/// Stores `value` as generation `generation` in a file of its own and
+/// removes the generation before it.
+pub fn shelf_put(dir: &Path, generation: u64, value: u64, flavor: ShelfFlavor) -> io::Result<()> {
+    let mut record = [0u8; 16];
+    record[..8].copy_from_slice(&value.to_le_bytes());
+    record[8..].copy_from_slice(&(value ^ SALT).to_le_bytes());
+    let mut file = fs::File::create(dir.join(format!("gen-{generation}")))?;
+    file.write_all(&record)?;
+    file.sync_all()?;
+    if flavor == ShelfFlavor::Careful {
+        sync_dir(dir)?;
+    }
+    if let Some(before) = generation.checked_sub(1) {
+        fs::remove_file(dir.join(format!("gen-{before}")))?;
+    }
+    sync_dir(dir)
+}
+
+/// The value of the newest generation that is whole, if there is one.
+pub fn shelf_get(dir: &Path) -> io::Result<Option<u64>> {
+    let mut newest: Option<(u64, u64)> = None;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(generation) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("gen-"))
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let bytes = fs::read(entry.path())?;
+        if bytes.len() != 16 {
+            continue;
+        }
+        let value = u64::from_le_bytes(bytes[..8].try_into().unwrap_or_default());
+        let check = u64::from_le_bytes(bytes[8..].try_into().unwrap_or_default());
+        if value ^ SALT == check && newest.is_none_or(|(g, _)| generation > g) {
+            newest = Some((generation, value));
+        }
+    }
+    Ok(newest.map(|(_, value)| value))
+}
+
+// ----- a log that is emptied and used again ----------------------------------------------
+
+/// How a [`Spool`] starts over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpoolFlavor {
+    /// A new file takes the old one's name: write, sync, rename, sync the
+    /// directory. Nothing of the old records is under the new file.
+    Careful,
+    /// Bug: the file is cut to nothing and written again. Its records are
+    /// checked one by one and carry nothing that says which round they are
+    /// from, so where the file system shows what was there before, an old
+    /// record reads as a new one.
+    CutsAndRewrites,
+}
+
+/// A log of numbers that can be emptied. Records as in [`Log`].
+pub struct Spool {
+    dir: PathBuf,
+    file: fs::File,
+    flavor: SpoolFlavor,
+}
+
+impl Spool {
+    pub fn create(dir: &Path, flavor: SpoolFlavor) -> io::Result<Self> {
+        let file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(dir.join("spool"))?;
+        file.sync_all()?;
+        sync_dir(dir)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            file,
+            flavor,
+        })
+    }
+
+    pub fn append(&mut self, value: u64) -> io::Result<()> {
+        let mut record = [0u8; 16];
+        record[..8].copy_from_slice(&value.to_le_bytes());
+        record[8..].copy_from_slice(&(value ^ SALT).to_le_bytes());
+        self.file.write_all(&record)?;
+        self.file.sync_data()
+    }
+
+    /// Empties the log. When this returns `Ok` the store claims the log is
+    /// empty after a power cut.
+    pub fn reset(&mut self) -> io::Result<()> {
+        match self.flavor {
+            SpoolFlavor::Careful => {
+                let fresh = self.dir.join("spool.new");
+                fs::File::create(&fresh)?.sync_all()?;
+                fs::rename(&fresh, self.dir.join("spool"))?;
+                sync_dir(&self.dir)?;
+                self.file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(self.dir.join("spool"))?;
+                Ok(())
+            }
+            SpoolFlavor::CutsAndRewrites => {
+                self.file.set_len(0)?;
+                self.file.sync_all()
+            }
+        }
+    }
+
+    /// The values of the valid records, up to the first that is not valid.
+    pub fn recover(dir: &Path) -> io::Result<Vec<u64>> {
+        let bytes = fs::read(dir.join("spool"))?;
+        let mut out = Vec::new();
+        for record in bytes.chunks_exact(16) {
+            let value = u64::from_le_bytes(record[..8].try_into().unwrap_or_default());
+            let check = u64::from_le_bytes(record[8..].try_into().unwrap_or_default());
+            if value ^ SALT != check {
+                break;
+            }
+            out.push(value);
+        }
+        Ok(out)
+    }
 }

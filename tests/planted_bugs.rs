@@ -9,7 +9,7 @@ mod toys;
 use std::path::Path;
 
 use outage::{Acks, Budget, Error, Failure, Model, Outage, Report, failpoint};
-use toys::{CellFlavor, FoldFlavor, Log, LogFlavor, PageFlavor};
+use toys::{CellFlavor, FoldFlavor, Log, LogFlavor, PageFlavor, ShelfFlavor, Spool, SpoolFlavor};
 
 fn failed(result: Result<Report, Error>) -> Box<Failure> {
     match result {
@@ -398,4 +398,175 @@ fn test_truncate_before_sync_is_caught_by_a_crash_during_recovery() {
         .run(fold_workload(), fold_check(FoldFlavor::TruncatesBeforeSync))
         .unwrap();
     assert_eq!(first_only.states_checked, 1);
+}
+
+// ----- the shelf: two name changes, one directory sync -----------------------------------
+
+fn shelf_workload(
+    flavor: ShelfFlavor,
+) -> impl FnOnce(&Path, &mut Acks<u64>) -> std::io::Result<()> {
+    move |dir, acks| {
+        for generation in 0..4u64 {
+            toys::shelf_put(dir, generation, 100 + generation, flavor)?;
+            acks.push(100 + generation);
+        }
+        Ok(())
+    }
+}
+
+/// The value read is the last acknowledged one, or the one being put.
+fn shelf_check(dir: &Path, acked: &[u64]) -> Result<(), String> {
+    let last = acked.last().copied().unwrap_or(0);
+    match toys::shelf_get(dir).map_err(|e| format!("the shelf does not open: {e}"))? {
+        Some(value) if value == last || value == last + 1 => Ok(()),
+        Some(value) => Err(format!("the shelf holds {value}; {last} was acknowledged")),
+        None => Err(format!(
+            "value {last} was acknowledged and no generation is left"
+        )),
+    }
+}
+
+#[test]
+fn test_careful_shelf_passes_every_state_under_every_name_rule() {
+    for model in [Model::strict(), Model::ordered(), Model::unordered()] {
+        let report = Outage::new()
+            .model(model.clone())
+            .budget(Budget::exhaustive())
+            .run(shelf_workload(ShelfFlavor::Careful), shelf_check)
+            .unwrap();
+        assert!(report.exhaustive, "{model:?}: {report}");
+    }
+}
+
+#[test]
+fn test_one_directory_sync_for_two_changes_passes_while_names_keep_their_order() {
+    for model in [Model::strict(), Model::ordered()] {
+        let report = Outage::new()
+            .model(model)
+            .budget(Budget::exhaustive())
+            .run(shelf_workload(ShelfFlavor::OneDirSync), shelf_check)
+            .unwrap();
+        assert!(report.exhaustive);
+    }
+}
+
+#[test]
+fn test_one_directory_sync_for_two_changes_is_caught_under_the_unordered_rule() {
+    let failure = failed(
+        Outage::new()
+            .model(Model::unordered())
+            .run(shelf_workload(ShelfFlavor::OneDirSync), shelf_check),
+    );
+    assert!(
+        failure
+            .message()
+            .contains("value 100 was acknowledged and no generation is left"),
+        "{failure}"
+    );
+    // Reduced to the one loss that matters: the new name, with the removal
+    // of the old one kept.
+    assert_eq!(failure.lost().len(), 1, "{failure}");
+    assert!(failure.lost()[0].contains("create gen-1"), "{failure}");
+    assert!(failure.to_string().contains("in any order"), "{failure}");
+    // The state can be built again from the report.
+    let again = failed(
+        Outage::new()
+            .model(Model::unordered())
+            .replay(failure.replay().unwrap().clone())
+            .run(shelf_workload(ShelfFlavor::OneDirSync), shelf_check),
+    );
+    assert_eq!(again.message(), failure.message());
+}
+
+// ----- the spool: a file cut and written again --------------------------------------------
+
+/// Each acknowledgement is the list of contents the spool may have from
+/// then on: one when nothing is in flight, two around an append or a reset.
+fn spool_workload(
+    flavor: SpoolFlavor,
+) -> impl FnOnce(&Path, &mut Acks<Vec<Vec<u64>>>) -> std::io::Result<()> {
+    move |dir, acks| {
+        let mut spool = Spool::create(dir, flavor)?;
+        let mut held: Vec<u64> = Vec::new();
+        for round in 0..2u64 {
+            for value in 1..=3u64 {
+                let mut next = held.clone();
+                next.push(10 * round + value);
+                acks.push(vec![held.clone(), next.clone()]);
+                spool.append(10 * round + value)?;
+                held = next;
+                acks.push(vec![held.clone()]);
+            }
+            if round == 0 {
+                acks.push(vec![held.clone(), Vec::new()]);
+                spool.reset()?;
+                held.clear();
+                acks.push(vec![held.clone()]);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn spool_check(dir: &Path, acked: &[Vec<Vec<u64>>]) -> Result<(), String> {
+    let found = Spool::recover(dir).map_err(|e| format!("the spool does not open: {e}"))?;
+    match acked.last() {
+        Some(allowed) if !allowed.contains(&found) => Err(format!(
+            "the spool holds {found:?}; it may hold {allowed:?}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+#[test]
+fn test_careful_spool_passes_every_state_with_stale_bytes() {
+    let report = Outage::new()
+        .model(Model::strict().stale(true))
+        .budget(Budget::exhaustive())
+        .run(spool_workload(SpoolFlavor::Careful), spool_check)
+        .unwrap();
+    assert!(report.exhaustive, "{report}");
+}
+
+#[test]
+fn test_a_file_cut_and_written_again_passes_while_lost_bytes_read_as_zeroes() {
+    let report = Outage::new()
+        .budget(Budget::exhaustive())
+        .run(spool_workload(SpoolFlavor::CutsAndRewrites), spool_check)
+        .unwrap();
+    assert!(report.exhaustive, "{report}");
+}
+
+#[test]
+fn test_a_file_cut_and_written_again_is_caught_with_stale_bytes() {
+    let failure = failed(
+        Outage::new()
+            .model(Model::strict().stale(true))
+            .run(spool_workload(SpoolFlavor::CutsAndRewrites), spool_check),
+    );
+    // The first record of the first round, read as the first of the second.
+    assert!(
+        failure
+            .message()
+            .contains("the spool holds [1]; it may hold [[], [11]]"),
+        "{failure}"
+    );
+    assert!(
+        failure.to_string().contains("can show stale bytes"),
+        "{failure}"
+    );
+    assert!(
+        failure
+            .lost()
+            .iter()
+            .any(|l| l.contains("stale bytes are there instead")),
+        "{failure}"
+    );
+    let again = failed(
+        Outage::new()
+            .model(Model::strict().stale(true))
+            .replay(failure.replay().unwrap().clone())
+            .run(spool_workload(SpoolFlavor::CutsAndRewrites), spool_check),
+    );
+    assert_eq!(again.message(), failure.message());
 }

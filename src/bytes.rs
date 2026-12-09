@@ -177,6 +177,23 @@ impl Bytes {
         }
     }
 
+    /// These bytes with `top` laid over them from offset 0: `top` where it
+    /// has bytes, these past its end.
+    pub(crate) fn under(&self, top: &Bytes) -> Bytes {
+        if top.len >= self.len {
+            return top.clone();
+        }
+        let mut out = self.clone();
+        let whole = (top.len / CHUNK as u64) as usize;
+        for (mine, theirs) in out.chunks.iter_mut().zip(&top.chunks).take(whole) {
+            *mine = Arc::clone(theirs);
+        }
+        if let Some(last) = top.chunks.get(whole) {
+            out.write_at((whole * CHUNK) as u64, &last.bytes);
+        }
+        out
+    }
+
     /// Every byte, in one buffer.
     pub(crate) fn to_vec(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(usize::try_from(self.len).unwrap_or(0));
@@ -326,6 +343,17 @@ mod tests {
         let mut c = a.clone();
         c.write_at(5, &[1, 1, 1]);
         assert!(Arc::ptr_eq(&a.chunks[0], &c.chunks[0]));
+        // Laid under another: the other's bytes, then these.
+        let mut long = Bytes::default();
+        long.write_at(0, &vec![3u8; 2 * CHUNK + 10]);
+        let mut short = Bytes::default();
+        short.write_at(0, &vec![4u8; CHUNK + 5]);
+        let both = long.under(&short);
+        let mut want = vec![4u8; CHUNK + 5];
+        want.extend_from_slice(&vec![3u8; CHUNK + 5]);
+        assert_eq!(both.to_vec(), want);
+        assert!(Arc::ptr_eq(&both.chunks[0], &short.chunks[0]));
+        assert_eq!(short.under(&long).to_vec(), long.to_vec());
         // A large empty file costs one chunk.
         let mut sparse = Bytes::default();
         sparse.set_len(1 << 30);

@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    disk::{self, Disk, Event, Mount, Op, Tree},
+    disk::{self, Disk, Event, FileOp, Mount, Op, Tree},
     explore,
     model::{Model, Names, Pending, Slot},
     rng::Rng,
@@ -1307,6 +1307,10 @@ impl Outage {
         let names = match self.model.names() {
             Names::Strict => "a name is durable when its directory is synced",
             Names::Ordered => "names are durable in order at any sync",
+            Names::Unordered => {
+                "a name is durable when its directory is synced, and pending names reach the \
+                 disk in any order"
+            }
         };
         Failure {
             message,
@@ -1322,7 +1326,15 @@ impl Outage {
             trace,
             replay: Some(replay),
             seed: self.seed,
-            rules: format!("{}-byte blocks; {names}", self.model.block_size()),
+            rules: format!(
+                "{}-byte blocks; {names}{}",
+                self.model.block_size(),
+                if self.model.stale_bytes() {
+                    "; a file that grew can show stale bytes"
+                } else {
+                    ""
+                }
+            ),
             image: Some(Image { tree }),
             kept_at: None,
             recovery,
@@ -1496,13 +1508,13 @@ fn reduce(
 ) -> (Vec<u32>, String) {
     let mut checks = 0usize;
     let mut attempt = |digits: &mut Vec<u32>, message: &mut String, which: &[usize]| {
-        if checks >= 256 || which.iter().all(|s| digits[*s] == slots[*s].full()) {
+        if checks >= 256 || which.iter().all(|s| digits[*s] == slots[*s].plain()) {
             return;
         }
         checks += 1;
         let mut trial = digits.clone();
         for s in which {
-            trial[*s] = slots[*s].full();
+            trial[*s] = slots[*s].plain();
         }
         if let Some(m) = fails(&trial) {
             *digits = trial;
@@ -1548,8 +1560,10 @@ fn fates(pending: &Pending, slots: &[Slot], digits: &[u32]) -> BTreeMap<usize, S
         let mut len_digit = None;
         let mut len_after: &[u32] = &[];
         let mut lens: &[u64] = &[];
+        let mut stale = false;
         for (slot, digit) in slots.iter().zip(digits) {
             match slot {
+                Slot::Stale { file: f } if f == file => stale = *digit == 1,
                 Slot::Block {
                     file: f, ops: list, ..
                 } if f == file => {
@@ -1585,10 +1599,17 @@ fn fates(pending: &Pending, slots: &[Slot], digits: &[u32]) -> BTreeMap<usize, S
         let chosen_len = len_digit.and_then(|d| lens.get(d as usize).copied());
         for (j, (event, _)) in ops.iter().enumerate() {
             let (all, kept) = touched.get(&(j as u32)).copied().unwrap_or((0, 0));
+            // Stale bytes show only where the file grew, which the length
+            // it kept decides; the line says what the state allows.
+            let instead = if stale && matches!(ops.get(j), Some((_, FileOp::Write { .. }))) {
+                "; where the file grew, stale bytes are there instead"
+            } else {
+                ""
+            };
             let fate = if kept < all && kept == 0 {
-                "its bytes did not reach the disk".to_owned()
+                format!("its bytes did not reach the disk{instead}")
             } else if kept < all {
-                format!("torn: {kept} of its {all} blocks reached the disk")
+                format!("torn: {kept} of its {all} blocks reached the disk{instead}")
             } else if !covered.contains(&j) {
                 match chosen_len {
                     Some(len) => format!("the file's length stayed {len}"),
