@@ -234,7 +234,7 @@ The failing device sits above the logged one, so a write it refuses never reache
 
 A fault set to begin after more acknowledgements than the workload pushes is an error, not a pass.
 
-What the kernel does between the failing write and the error the program sees is the kernel's: outage reports what happened on the kernel it ran on. Linux drops the dirty pages of a failed writeback, so a sync tried again after the device is back can succeed with nothing written; whether a given kernel and file system do that is something a test with `.until` shows and this document does not promise.
+What the kernel does between the failing write and the error the program sees is the kernel's: outage reports what happened on the kernel it ran on. Linux marks the pages of a failed writeback clean, so a sync tried again after the device is back can succeed with nothing written. One of the tests here does exactly that with `.until`: on ext4 and on XFS, on the kernel CI ran (7.0), `fsync` returned an error with the device failing, the same `fsync` returned `Ok` with the device back, and the block still held the old value. That is one kernel. The test reports what it sees and does not fail either way.
 
 ### What the kernel backend does not cover
 
