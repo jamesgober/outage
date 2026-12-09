@@ -17,7 +17,7 @@
 
 <br>
 
-Version 0.3.0. Pre-1.0. The names on this page were reviewed for this version and are meant to stay: see [What is settled](#what-is-settled).
+Version 0.4.0. Pre-1.0. The names on this page were reviewed for 0.3 and are meant to stay: see [What is settled](#what-is-settled).
 
 ## Table of Contents
 
