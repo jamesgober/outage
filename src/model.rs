@@ -3,7 +3,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::disk::{Event, FileOp, Ino, NameOp, Op, Tree};
+use crate::{
+    bytes::Bytes,
+    disk::{Event, FileOp, Ino, NameOp, Op, Tree},
+};
 
 /// When a created, renamed or removed name becomes durable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,7 +206,7 @@ impl Pending {
         let block = u64::from(model.block);
         let mut slots = Vec::new();
         for (file, ops) in &self.files {
-            let start = self.durable.file(*file).map_or(0, |f| f.len() as u64);
+            let start = self.durable.file(*file).map_or(0, Bytes::len);
             let mut len = start;
             let mut lens = vec![start];
             let mut after = Vec::with_capacity(ops.len());
@@ -294,12 +297,9 @@ impl Pending {
 
         // Then each file with pending operations: its length and its blocks.
         for (file, ops) in &self.files {
-            let base: Vec<u8> = self
-                .durable
-                .file(*file)
-                .map(|f| f.to_vec())
-                .unwrap_or_default();
-            let mut len = base.len() as u64;
+            // A copy that shares every chunk no pending block changes.
+            let base = self.durable.file(*file).cloned().unwrap_or_default();
+            let mut len = base.len();
             let mut bytes = base.clone();
             for (slot, digit) in slots.iter().zip(digits) {
                 match slot {
@@ -311,28 +311,20 @@ impl Pending {
                         block: b,
                         ops: touching,
                     } if f == file && *digit > 0 => {
-                        let start = usize::try_from(*b)
-                            .unwrap_or(usize::MAX)
-                            .saturating_mul(block);
-                        let end = start.saturating_add(block);
+                        let start = b.saturating_mul(block as u64);
                         let mut content = vec![0u8; block];
-                        if let Some(old) = base.get(start..end.min(base.len())) {
-                            content[..old.len()].copy_from_slice(old);
-                        }
+                        let _ = base.read_at(start, &mut content);
                         for j in touching.iter().take(*digit as usize) {
                             if let Some((_, op)) = ops.get(*j as usize) {
-                                apply_to_block(&mut content, start as u64, op);
+                                apply_to_block(&mut content, start, op);
                             }
                         }
-                        if bytes.len() < end {
-                            bytes.resize(end, 0);
-                        }
-                        bytes[start..end].copy_from_slice(&content);
+                        bytes.write_at(start, &content);
                     }
                     _ => {}
                 }
             }
-            bytes.resize(usize::try_from(len).unwrap_or(usize::MAX), 0);
+            bytes.set_len(len);
             if tree.file(*file).is_some() || !tree.nodes.contains_key(file) {
                 tree.set_file(*file, bytes);
             }

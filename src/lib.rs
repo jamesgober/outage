@@ -159,6 +159,7 @@
 #![deny(clippy::unreachable)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, unused_results))]
 
+mod bytes;
 mod disk;
 mod explore;
 pub mod failpoint;

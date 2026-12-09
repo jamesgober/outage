@@ -321,7 +321,7 @@ impl Image {
         self.tree
             .walk()
             .into_iter()
-            .map(|(path, bytes)| (path, bytes.map(<[u8]>::to_vec)))
+            .map(|(path, bytes)| (path, bytes.map(crate::bytes::Bytes::to_vec)))
             .collect()
     }
 
@@ -354,7 +354,12 @@ impl Image {
                 .fold(dir.to_path_buf(), |p, part| p.join(part));
             match bytes {
                 None => std::fs::create_dir_all(&to)?,
-                Some(b) => std::fs::write(&to, b)?,
+                Some(b) => {
+                    let mut file = std::fs::File::create(&to)?;
+                    for piece in b.pieces() {
+                        io::Write::write_all(&mut file, piece)?;
+                    }
+                }
             }
         }
         Ok(())

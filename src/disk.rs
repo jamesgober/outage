@@ -11,6 +11,8 @@ use std::{
     },
 };
 
+use crate::bytes::Bytes;
+
 /// A file or directory, whatever its name is at the moment.
 pub(crate) type Ino = u64;
 
@@ -19,7 +21,7 @@ pub(crate) const ROOT: Ino = 1;
 
 #[derive(Clone, Debug)]
 pub(crate) enum Node {
-    File(Arc<Vec<u8>>),
+    File(Bytes),
     Dir(BTreeMap<String, Ino>),
 }
 
@@ -124,7 +126,7 @@ impl Tree {
         }
     }
 
-    pub(crate) fn file(&self, ino: Ino) -> Option<&Arc<Vec<u8>>> {
+    pub(crate) fn file(&self, ino: Ino) -> Option<&Bytes> {
         match self.nodes.get(&ino) {
             Some(Node::File(f)) => Some(f),
             _ => None,
@@ -133,19 +135,19 @@ impl Tree {
 
     /// The file's bytes for writing; the file is made (empty) if the tree
     /// does not have it yet. `None` if `ino` is a directory.
-    pub(crate) fn file_mut(&mut self, ino: Ino) -> Option<&mut Vec<u8>> {
+    pub(crate) fn file_mut(&mut self, ino: Ino) -> Option<&mut Bytes> {
         let node = self
             .nodes
             .entry(ino)
-            .or_insert_with(|| Node::File(Arc::new(Vec::new())));
+            .or_insert_with(|| Node::File(Bytes::default()));
         match node {
-            Node::File(f) => Some(Arc::make_mut(f)),
+            Node::File(f) => Some(f),
             Node::Dir(_) => None,
         }
     }
 
-    pub(crate) fn set_file(&mut self, ino: Ino, bytes: Vec<u8>) {
-        let _ = self.nodes.insert(ino, Node::File(Arc::new(bytes)));
+    pub(crate) fn set_file(&mut self, ino: Ino, bytes: Bytes) {
+        let _ = self.nodes.insert(ino, Node::File(bytes));
     }
 
     pub(crate) fn lookup(&self, parts: &[String]) -> Option<Ino> {
@@ -161,19 +163,8 @@ impl Tree {
             return;
         };
         match op {
-            FileOp::Write { offset, data } => {
-                let start = usize::try_from(*offset).unwrap_or(usize::MAX);
-                let end = start.saturating_add(data.len());
-                if bytes.len() < end {
-                    bytes.resize(end, 0);
-                }
-                if let Some(dst) = bytes.get_mut(start..end) {
-                    dst.copy_from_slice(data);
-                }
-            }
-            FileOp::SetLen { len } => {
-                bytes.resize(usize::try_from(*len).unwrap_or(usize::MAX), 0);
-            }
+            FileOp::Write { offset, data } => bytes.write_at(*offset, data),
+            FileOp::SetLen { len } => bytes.set_len(*len),
         }
     }
 
@@ -191,7 +182,7 @@ impl Tree {
                     if *is_dir {
                         Node::Dir(BTreeMap::new())
                     } else {
-                        Node::File(Arc::new(Vec::new()))
+                        Node::File(Bytes::default())
                     }
                 });
                 if let Some(d) = self.dir_mut(*dir) {
@@ -213,7 +204,7 @@ impl Tree {
                 let _ = self
                     .nodes
                     .entry(*node)
-                    .or_insert_with(|| Node::File(Arc::new(Vec::new())));
+                    .or_insert_with(|| Node::File(Bytes::default()));
                 if let Some(d) = self.dir_mut(*from_dir) {
                     if d.get(from) == Some(node) {
                         let _ = d.remove(from);
@@ -228,7 +219,7 @@ impl Tree {
 
     /// Every reachable path with its bytes (`None` for a directory), in
     /// path order. Paths use `/`.
-    pub(crate) fn walk(&self) -> Vec<(String, Option<&[u8]>)> {
+    pub(crate) fn walk(&self) -> Vec<(String, Option<&Bytes>)> {
         let mut out = Vec::new();
         self.walk_into(ROOT, String::new(), &mut out, 0);
         out
@@ -238,7 +229,7 @@ impl Tree {
         &'a self,
         dir: Ino,
         prefix: String,
-        out: &mut Vec<(String, Option<&'a [u8]>)>,
+        out: &mut Vec<(String, Option<&'a Bytes>)>,
         depth: usize,
     ) {
         // A directory cannot hold itself (rename refuses it); the bound is a
@@ -256,7 +247,7 @@ impl Tree {
                 format!("{prefix}/{name}")
             };
             match self.nodes.get(ino) {
-                Some(Node::File(bytes)) => out.push((path, Some(bytes.as_slice()))),
+                Some(Node::File(bytes)) => out.push((path, Some(bytes))),
                 Some(Node::Dir(_)) => {
                     out.push((path.clone(), None));
                     self.walk_into(*ino, path, out, depth + 1);
@@ -284,8 +275,7 @@ impl Tree {
             match bytes {
                 Some(b) => {
                     eat(&[1]);
-                    eat(&(b.len() as u64).to_le_bytes());
-                    eat(b);
+                    b.digest_into(&mut eat);
                 }
                 None => eat(&[2]),
             }
@@ -444,7 +434,7 @@ impl Disk {
 
     pub(crate) fn len(&self, ino: Ino) -> io::Result<u64> {
         let s = self.state()?;
-        Ok(s.live.file(ino).map_or(0, |f| f.len() as u64))
+        Ok(s.live.file(ino).map_or(0, Bytes::len))
     }
 
     pub(crate) fn read_at(&self, ino: Ino, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -455,14 +445,7 @@ impl Disk {
                 "outage: cannot read a directory",
             ));
         };
-        let start = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(bytes.len());
-        let n = buf.len().min(bytes.len() - start);
-        if let (Some(dst), Some(src)) = (buf.get_mut(..n), bytes.get(start..start + n)) {
-            dst.copy_from_slice(src);
-        }
-        Ok(n)
+        Ok(bytes.read_at(offset, buf))
     }
 
     /// Writes `data` at `offset`, or at the end of the file when `offset` is
@@ -477,7 +460,7 @@ impl Disk {
         let mut s = self.state()?;
         let at = match offset {
             Some(at) => at,
-            None => s.live.file(ino).map_or(0, |f| f.len() as u64),
+            None => s.live.file(ino).map_or(0, Bytes::len),
         };
         let end = at
             .checked_add(data.len() as u64)
@@ -500,7 +483,7 @@ impl Disk {
 
     pub(crate) fn set_len(&self, ino: Ino, len: u64, name: &str) -> io::Result<()> {
         let mut s = self.state()?;
-        if s.live.file(ino).is_some_and(|f| f.len() as u64 == len) {
+        if s.live.file(ino).is_some_and(|f| f.len() == len) {
             return Ok(());
         }
         // The simulated disk holds files in memory: refuse a length it could
@@ -681,7 +664,7 @@ impl Disk {
             .lookup(parts)
             .ok_or_else(|| not_found(&show(parts)))?;
         Ok(match s.live.file(ino) {
-            Some(f) => (false, f.len() as u64),
+            Some(f) => (false, f.len()),
             None => (true, 0),
         })
     }
@@ -702,7 +685,7 @@ impl Disk {
         Ok(entries
             .iter()
             .map(|(name, child)| match s.live.file(*child) {
-                Some(f) => (name.clone(), false, f.len() as u64),
+                Some(f) => (name.clone(), false, f.len()),
                 None => (name.clone(), true, 0),
             })
             .collect())
