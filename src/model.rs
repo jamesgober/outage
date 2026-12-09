@@ -1132,13 +1132,11 @@ mod tests {
         // The length before the first write, after both, and inside the
         // first: after its first block and after its second.
         assert_eq!((len.radix(), len.full()), (4, 1));
-        match len {
-            Slot::Len { lens, inside, .. } => {
-                assert_eq!(lens, &[0, 10, 4, 8]);
-                assert_eq!(inside, &[(0, 1), (0, 2)]);
-            }
-            _ => unreachable!(),
-        }
+        let Slot::Len { lens, inside, .. } = len else {
+            panic!("not a length: {len:?}");
+        };
+        assert_eq!(lens, &[0, 10, 4, 8]);
+        assert_eq!(inside, &[(0, 1), (0, 2)]);
         assert_eq!(slots.iter().filter(|s| !s.is_names()).count(), 4);
     }
 
