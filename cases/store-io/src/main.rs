@@ -3,17 +3,32 @@
 //! ```text
 //! store-io-case dry [DIR]
 //! store-io-case kernel --fs ext4|xfs --work DIR --mount DIR
-//!                       [--subsets N] [--failures FILE]
+//!                      [--subsets N] [--block BYTES] [--second N] [--failures FILE]
+//! store-io-case faults --fs ext4|xfs --work DIR --mount DIR
+//!                      [--step N] [--second N] [--failures FILE]
 //! ```
 //!
 //! `dry` runs the workload in a plain directory and the check once on what
-//! it left: no power cut. `kernel` runs the workload on a real file system
-//! over `dm-log-writes` and the check on every state a power cut could have
-//! left the device in. It needs Linux, root or passwordless `sudo`, and the
-//! `dm-log-writes` module. The folder's README says what this covers.
+//! it left: no power cut.
+//!
+//! `kernel` runs the workload on a real file system over `dm-log-writes`
+//! and the check on every state a power cut could have left the device in:
+//! after each logged entry, with subsets of the writes still in the
+//! device's cache, and with each write torn at a block boundary. Up to
+//! `--second` more states (default 4000) come from a second power cut
+//! during the writes the check itself does when it opens the store.
+//!
+//! `faults` runs the workload once for every value it pushes, and makes the
+//! device fail right after that push: first every write and flush, then
+//! every request. The store has to stop, and what it acknowledged has to be
+//! on the device. `--step N` fails after every Nth push only.
+//!
+//! `kernel` and `faults` need Linux, root or passwordless `sudo`, and the
+//! `dm-log-writes` and `dm-flakey` modules. The folder's README says what
+//! all of this covers.
 //!
 //! With `--failures FILE`, the report of a crash state that fails goes to
-//! that file and only the fact is printed. The CI job uses it and encrypts
+//! that file and only the fact is printed. The CI jobs use it and encrypt
 //! the file: a failure here would be a durability bug in a published crate,
 //! and that is fixed before it is printed in a public log.
 //!
@@ -26,25 +41,31 @@ use std::{
     env,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use outage::{
-    Acks, Outage,
-    kernel::{FileSystem, Kernel},
+    Acks, Budget, Outage,
+    kernel::{Fault, FileSystem, Kernel},
 };
 use store_io::{
     Error, RegionOptions, Store, StoreOptions, Trust,
     submit::{Done, SubmitterConfig, WriteMode},
 };
 
+const USAGE: &str = "usage: store-io-case dry [DIR]
+       store-io-case kernel --fs ext4|xfs --work DIR --mount DIR \
+[--subsets N] [--block BYTES] [--second N] [--failures FILE]
+       store-io-case faults --fs ext4|xfs --work DIR --mount DIR \
+[--step N] [--second N] [--failures FILE]";
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let outcome = match args.first().map(String::as_str) {
         Some("dry") => dry(args.get(1)),
-        Some("kernel") => kernel(&args[1..]),
-        _ => Err("usage: store-io-case dry [DIR] | \
-             kernel --fs ext4|xfs --work DIR --mount DIR [--subsets N] [--failures FILE]"
-            .to_owned()),
+        Some("kernel") => Options::parse(&args[1..]).and_then(|o| kernel(&o)),
+        Some("faults") => Options::parse(&args[1..]).and_then(|o| faults(&o)),
+        _ => Err(USAGE.to_owned()),
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
@@ -76,49 +97,135 @@ fn dry(dir: Option<&String>) -> Result<(), String> {
     Ok(())
 }
 
-/// The workload on a logged device, the check on every crash state.
-fn kernel(args: &[String]) -> Result<(), String> {
-    let (mut fs, mut work, mut mount, mut subsets) = (None, None, None, 64usize);
-    let mut failures = None;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or(format!("{arg} needs a value"));
-        match arg.as_str() {
-            "--fs" => fs = Some(value()?.clone()),
-            "--work" => work = Some(value()?.clone()),
-            "--mount" => mount = Some(value()?.clone()),
-            "--subsets" => subsets = value()?.parse().map_err(text)?,
-            "--failures" => failures = Some(value()?.clone()),
-            other => return Err(format!("unknown argument {other}")),
+/// What `kernel` and `faults` were asked for.
+struct Options {
+    fs: FileSystem,
+    work: PathBuf,
+    mount: PathBuf,
+    subsets: usize,
+    block: u64,
+    second: usize,
+    step: usize,
+    failures: Option<String>,
+}
+
+impl Options {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let (mut fs, mut work, mut mount, mut failures) = (None, None, None, None);
+        // 64 subsets for each run of cached writes is the number of
+        // store-io's own crash job.
+        let (mut subsets, mut block, mut second, mut step) = (64usize, 0u64, 4_000usize, 1usize);
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+            match arg.as_str() {
+                "--fs" => fs = Some(value()?.clone()),
+                "--work" => work = Some(value()?.clone()),
+                "--mount" => mount = Some(value()?.clone()),
+                "--subsets" => subsets = value()?.parse().map_err(text)?,
+                "--block" => block = value()?.parse().map_err(text)?,
+                "--second" => second = value()?.parse().map_err(text)?,
+                "--step" => step = value()?.parse::<usize>().map_err(text)?.max(1),
+                "--failures" => failures = Some(value()?.clone()),
+                other => return Err(format!("unknown argument {other}\n{USAGE}")),
+            }
+        }
+        Ok(Self {
+            fs: match fs.as_deref() {
+                Some("ext4") => FileSystem::Ext4,
+                Some("xfs") => FileSystem::Xfs,
+                other => return Err(format!("--fs ext4|xfs, not {other:?}")),
+            },
+            work: work.ok_or("--work DIR is missing")?.into(),
+            mount: mount.ok_or("--mount DIR is missing")?.into(),
+            subsets,
+            block,
+            second,
+            step,
+            failures,
+        })
+    }
+
+    /// outage's defaults for the device (512 MiB) and its log (2 GiB) are
+    /// the sizes store-io's own crash job uses. Writes are torn at the
+    /// device's sector size unless `--block` says otherwise.
+    fn kernel(&self) -> Kernel {
+        Kernel::new(&self.work, &self.mount)
+            .file_system(self.fs)
+            .subsets(self.subsets)
+            .block(self.block)
+    }
+
+    /// At most eight subsets or tears at one entry of what the check
+    /// writes, `--second` states in all.
+    fn outage(&self, kernel: Kernel) -> Outage {
+        let outage = Outage::new().kernel(kernel);
+        if self.second == 0 {
+            outage.without_recovery_crashes()
+        } else {
+            outage.recovery(Budget::new(8, self.second))
         }
     }
-    let fs = match fs.as_deref() {
-        Some("ext4") => FileSystem::Ext4,
-        Some("xfs") => FileSystem::Xfs,
-        other => return Err(format!("--fs ext4|xfs, not {other:?}")),
-    };
-    // outage's defaults for the device (512 MiB) and its log (2 GiB) are the
-    // sizes store-io's own crash job uses; 64 subsets for each run of cached
-    // writes is that job's number too.
-    let kernel = Kernel::new(
-        work.ok_or("--work DIR is missing")?,
-        mount.ok_or("--mount DIR is missing")?,
-    )
-    .file_system(fs)
-    .subsets(subsets);
-    match (Outage::new().kernel(kernel).run(workload, check), failures) {
-        (Ok(report), _) => {
+
+    /// A failing state's report goes to the `--failures` file when there is
+    /// one, and only the fact is returned.
+    fn failed(&self, what: &str, failure: &outage::Failure) -> String {
+        match &self.failures {
+            Some(path) => match std::fs::write(path, format!("{what}\n{failure}")) {
+                Ok(()) => format!("a crash state fails the check; its report is in {path}"),
+                Err(e) => format!("a crash state fails the check; {path}: {e}"),
+            },
+            None => format!("{what}\n{failure}"),
+        }
+    }
+}
+
+/// The workload on a logged device, the check on every crash state.
+fn kernel(options: &Options) -> Result<(), String> {
+    match options.outage(options.kernel()).run(workload, check) {
+        Ok(report) => {
             println!("{report}");
             Ok(())
         }
-        (Err(outage::Error::Failed(failure)), Some(path)) => {
-            std::fs::write(&path, failure.to_string()).map_err(|e| format!("{path}: {e}"))?;
-            Err(format!(
-                "a crash state fails the check; its report is in {path}"
-            ))
-        }
-        (Err(other), _) => Err(text(other)),
+        Err(outage::Error::Failed(failure)) => Err(options.failed("power cut", &failure)),
+        Err(other) => Err(text(other)),
     }
+}
+
+/// The workload once for each value it pushes, on a device that fails right
+/// after that push.
+fn faults(options: &Options) -> Result<(), String> {
+    let plain = options.work.join("no-power-cut");
+    let pushes = outage::dry_run(&plain, workload, check);
+    let _ = std::fs::remove_dir_all(&plain);
+    let pushes = pushes.map_err(text)?;
+    type Make = fn(usize) -> Fault;
+    let kinds: [(&str, Make); 2] = [
+        ("every write and flush fails", Fault::writes),
+        ("every request fails", Fault::everything),
+    ];
+    for (what, make) in kinds {
+        let (mut runs, mut states, mut second) = (0usize, 0usize, 0usize);
+        for after in (1..=pushes).step_by(options.step) {
+            let kernel = options.kernel().fault(make(after));
+            match options.outage(kernel).run(workload, check) {
+                Ok(report) => {
+                    runs += 1;
+                    states += report.states_checked;
+                    second += report.recovery_states_checked;
+                }
+                Err(outage::Error::Failed(failure)) => {
+                    return Err(options.failed(&format!("{what} after push {after}"), &failure));
+                }
+                Err(other) => return Err(format!("{what} after push {after}: {other}")),
+            }
+        }
+        println!(
+            "{what}: {runs} runs, one for each of {pushes} pushes; {states} crash states \
+             checked from the failure on, {second} more after a second crash during recovery"
+        );
+    }
+    Ok(())
 }
 
 // ----- the workload ------------------------------------------------------------
@@ -185,11 +292,14 @@ fn opts() -> StoreOptions {
 fn workload(dir: &Path, acks: &mut Acks<Ack>) -> Result<(), String> {
     let dir = &dir.join("store");
     let store = Store::create(dir, opts()).map_err(text)?;
-    let path = store.io_path();
-    eprintln!(
-        "store-io writes through {} ({})",
-        path.interface, path.reason
-    );
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        let path = store.io_path();
+        eprintln!(
+            "store-io writes through {} ({})",
+            path.interface, path.reason
+        );
+    }
     let wal = store
         .provision_append_region("wal", 8 << 20)
         .map_err(text)?;

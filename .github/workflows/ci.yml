@@ -225,8 +225,10 @@ jobs:
         run: cargo run --locked --manifest-path cases/store-io/Cargo.toml -- dry
 
   # Then every state a power cut could leave, on a real ext4 and a real XFS
-  # over dm-log-writes. store-io writes with direct I/O through io_uring,
-  # which only this backend sees.
+  # over dm-log-writes: after each logged entry, with subsets of the cached
+  # writes, with each write torn, and after a second power cut during what
+  # the check writes when it opens the store. store-io writes with direct
+  # I/O through io_uring, which only this backend sees.
   case-store-io-kernel:
     name: Case (store-io, dm-log-writes, ${{ matrix.fs }})
     runs-on: ubuntu-latest
@@ -245,7 +247,7 @@ jobs:
         run: cargo build --release --locked --manifest-path cases/store-io/Cargo.toml
       # Without the module there is nothing to run, and the job says so and
       # fails: it must never pass by skipping.
-      - name: The dm-log-writes module
+      - name: The device-mapper modules
         run: bash .github/scripts/dm-log-writes.sh "${{ matrix.fs }}"
       # The report of a state that fails goes to a file the next step
       # encrypts, and the log says only that one failed: a durability bug in
@@ -287,6 +289,76 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sealed-report-store-io-${{ matrix.fs }}
+          path: |
+            ${{ runner.temp }}/report.enc
+            ${{ runner.temp }}/report.key.enc
+          if-no-files-found: ignore
+      - name: Nothing left mounted or mapped
+        if: always()
+        run: |
+          findmnt /mnt/outage && { echo "::error::/mnt/outage is still mounted"; exit 1; } || true
+          sudo dmsetup ls
+          sudo losetup -a
+
+  # And a device that fails: the workload once for each value it pushes,
+  # with every write refused right after that push, then with every request
+  # refused. The store has to stop, and what it acknowledged has to be on
+  # the device.
+  case-store-io-faults:
+    name: Case (store-io, a device that fails, ${{ matrix.fs }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ext4, xfs]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cases/store-io
+      - name: Build
+        run: cargo build --release --locked --manifest-path cases/store-io/Cargo.toml
+      - name: The device-mapper modules
+        run: bash .github/scripts/dm-log-writes.sh "${{ matrix.fs }}"
+      - name: The device fails after each push
+        run: |
+          set -uo pipefail
+          sudo mkdir -p /mnt/outage
+          cases/store-io/target/release/store-io-case faults \
+            --fs "${{ matrix.fs }}" \
+            --work "$RUNNER_TEMP/store-io" \
+            --mount /mnt/outage \
+            --failures "$RUNNER_TEMP/failures.txt" | tee "$RUNNER_TEMP/result.txt"
+          status=${PIPESTATUS[0]}
+          {
+            echo "### store-io 0.6.1 on ${{ matrix.fs }}, kernel $(uname -r), a device that fails"
+            echo
+            cat "$RUNNER_TEMP/result.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # A pass that ran nothing is not a pass.
+          if [ "$status" = 0 ]; then
+            [ "$(grep -Ec '^every (write and flush|request) fails: [1-9][0-9]* runs' "$RUNNER_TEMP/result.txt")" = 2 ]
+            status=$?
+          fi
+          exit "$status"
+      - name: Seal the report of a failure
+        if: always()
+        run: |
+          set -eu
+          [ -s "$RUNNER_TEMP/failures.txt" ] || exit 0
+          cd "$RUNNER_TEMP"
+          openssl rand -hex 32 > report.key
+          openssl enc -aes-256-cbc -pbkdf2 -pass file:report.key -in failures.txt -out report.enc
+          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/survey/report-key.pem" \
+            -pkeyopt rsa_padding_mode:oaep -in report.key -out report.key.enc
+          rm -f failures.txt report.key
+      - name: Keep the sealed report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-report-store-io-faults-${{ matrix.fs }}
           path: |
             ${{ runner.temp }}/report.enc
             ${{ runner.temp }}/report.key.enc

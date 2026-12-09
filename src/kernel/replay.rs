@@ -575,13 +575,20 @@ impl<A> Explore<'_, A> {
                     recovery,
                 }))
             };
+            // An equal share of the second crashes that are left for each
+            // state still to come; a remainder goes to states the seed
+            // picks. A state with no share is checked without logging.
+            let ahead = cuts.len() - i;
+            let mut share = left / ahead;
+            if rng.below(ahead as u64) < (left % ahead) as u64 {
+                share += 1;
+            }
             match self.second {
-                Some(budget) if left > 0 => {
+                Some(budget) if share > 0 => {
                     let recovery_log = match recover(&state_path, acked)? {
                         Ok(path) => path,
                         Err(message) => return Err(failure(message, &state_path, None)),
                     };
-                    let share = left.div_ceil(cuts.len() - i);
                     let second = Second {
                         replayer,
                         base: &state_path,
@@ -1123,11 +1130,12 @@ mod tests {
                 },
             )
             .unwrap();
-        // Three states share two second crashes: one each for the first
-        // two, and the third is checked without logging.
+        // Three states share two second crashes; a state whose share is
+        // nothing is checked without logging.
         assert_eq!(report.states_checked, 3);
         assert_eq!(report.recovery_states_checked, 2);
-        assert_eq!((logged, plain), (2, 2 + 1));
+        assert!((1..=2).contains(&logged), "{logged}");
+        assert_eq!(plain, 2 + (3 - logged));
         // One subset or tear at most per entry of recovery.
         let report = explore(&replayer, &log, &[()], Some(Budget::new(1, 1_000)))
             .run(&mut |_, _| Ok(()), &mut |_, _| Ok(Ok(rlog.clone())))
