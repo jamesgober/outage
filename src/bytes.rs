@@ -486,7 +486,36 @@ mod tests {
         assert_eq!(a.to_vec(), vec![1u8; 3 * CHUNK]);
     }
 
+    /// The same on a file that is mostly a hole, which costs little enough
+    /// to run anywhere.
     #[test]
+    fn test_a_copy_of_a_sparse_file_shares_the_groups_it_does_not_change() {
+        let g = (GROUP * CHUNK) as u64;
+        let mut a = Bytes::default();
+        a.set_len(3 * g + 10);
+        assert_eq!((a.groups.len(), a.count()), (4, 3 * GROUP + 1));
+        let mut b = a.clone();
+        b.write_at(g + 7, &[2]);
+        assert!(Arc::ptr_eq(&a.groups[0], &b.groups[0]));
+        assert!(!Arc::ptr_eq(&a.groups[1], &b.groups[1]));
+        assert!(Arc::ptr_eq(&a.groups[2], &b.groups[2]));
+        assert!(shared(&a, &b, GROUP + 1));
+        assert_ne!(digest(&a), digest(&b));
+        let mut buf = [9u8; 3];
+        assert_eq!(b.read_at(g + 6, &mut buf), 3);
+        assert_eq!(buf, [0, 2, 0]);
+        b.write_at(g + 7, &[0]);
+        assert_eq!(digest(&a), digest(&b));
+        // Cut inside the second group, then to nothing.
+        b.set_len(g + CHUNK as u64 + 1);
+        assert_eq!((b.groups.len(), b.count()), (2, GROUP + 2));
+        assert!(Arc::ptr_eq(&a.groups[0], &b.groups[0]));
+        b.set_len(0);
+        assert!(b.groups.is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "megabytes of plain copying")]
     fn test_a_copy_shares_the_groups_it_does_not_change() {
         let g = (GROUP * CHUNK) as u64;
         let mut a = Bytes::default();
