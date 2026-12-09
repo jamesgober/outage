@@ -415,14 +415,15 @@ impl RecoveryCrash {
     }
 
     /// The second crash point: just after this operation of recovery
-    /// (numbered from 0).
+    /// (numbered from 0). On the kernel backend, just after this entry of
+    /// the log of what recovery wrote.
     #[must_use]
     pub fn point(&self) -> usize {
         self.point
     }
 
     /// How many operations recovery did on the first crash state when
-    /// nothing cut it.
+    /// nothing cut it (kernel backend: how many entries were logged).
     #[must_use]
     pub fn operations(&self) -> usize {
         self.operations
@@ -489,7 +490,8 @@ impl Failure {
         self.image.as_ref()
     }
 
-    /// Where the failing device image was kept (kernel backend).
+    /// Where the failing device image was kept (kernel backend). After a
+    /// second crash, the image that one left.
     #[must_use]
     pub fn kept_at(&self) -> Option<&Path> {
         self.kept_at.as_deref()
@@ -758,14 +760,17 @@ impl Outage {
         }
     }
 
-    /// Sets the crash rules of the in-process backend.
+    /// Sets the crash rules of the in-process backend. The kernel backend
+    /// has its own on [`crate::kernel::Kernel`].
     #[must_use]
     pub fn model(mut self, model: Model) -> Self {
         self.model = model;
         self
     }
 
-    /// Sets how many states are checked.
+    /// Sets how many states of the workload are checked (in-process
+    /// backend; on the kernel backend see `Kernel::subsets` and
+    /// `Kernel::tears`).
     #[must_use]
     pub fn budget(mut self, budget: Budget) -> Self {
         self.budget = budget;
@@ -780,17 +785,17 @@ impl Outage {
         self
     }
 
-    /// Checks only the one state a [`Failure`] named, instead of exploring.
-    /// Use the seed the failure printed, and the model and budgets of the
-    /// run that failed.
+    /// Checks only the one state a [`Failure`] named, instead of exploring
+    /// (in-process backend). Use the seed the failure printed, and the
+    /// model and budgets of the run that failed.
     #[must_use]
     pub fn replay(mut self, replay: Replay) -> Self {
         self.replay = Some(replay);
         self
     }
 
-    /// Sets how many states of a second crash, during recovery, are checked
-    /// (in-process backend).
+    /// Sets how many states of a second crash, during recovery, are
+    /// checked.
     ///
     /// When the check passes on a crash state, the operations it did there
     /// are the store's recovery, and they were recorded like the workload's.
@@ -807,6 +812,13 @@ impl Outage {
     /// sample of them is checked. The default is 16 per point and 20,000 in
     /// all. One level only: the recovery after the second crash is not cut
     /// again.
+    ///
+    /// The kernel backend does the same with a second log: each state that
+    /// passes is mounted through a `log-writes` target of its own, and what
+    /// the mount and the check write there is cut like the workload's
+    /// writes. `per_point` bounds the subsets and tears at one logged
+    /// entry. The default there is 16 and 2,000, since every state is a
+    /// device image and a mount.
     ///
     /// ```
     /// use outage::{Budget, Outage};

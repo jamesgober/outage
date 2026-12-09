@@ -35,6 +35,9 @@ A pass from outage means: no explored state of the model breaks the rule "what w
 - [Kernel backend](#kernel-backend)
   - [What the log holds](#what-the-log-holds)
   - [States](#states)
+  - [The block a tear respects](#the-block-a-tear-respects)
+  - [A second crash on the kernel backend](#a-second-crash-on-the-kernel-backend)
+  - [A device that fails](#a-device-that-fails)
   - [What the kernel backend does not cover](#what-the-kernel-backend-does-not-cover)
 - [By platform](#by-platform)
 - [No backend covers](#no-backend-covers)
@@ -48,7 +51,7 @@ Two consequences:
 - Crash points before the first acknowledgement are not checked. Push one as soon as the store exists.
 - Before any crash state, the check is run on the final disk with every acknowledgement. If that fails, the run stops: the workload and the check disagree, and no crash state would mean anything.
 
-The check usually reopens the store, and reopening is the store's recovery. If recovery writes to the disk, the in-process backend treats those writes as a second workload and cuts them as well: see [A second crash, during recovery](#a-second-crash-during-recovery). So the check can run twice on what is almost the same disk, and it must not take what its own interrupted run left behind for damage.
+The check usually reopens the store, and reopening is the store's recovery. If recovery writes to the disk, those writes are treated as a second workload and cut as well, on both backends: see [A second crash, during recovery](#a-second-crash-during-recovery) and [A second crash on the kernel backend](#a-second-crash-on-the-kernel-backend). So the check can run twice on what is almost the same disk, and it must not take what its own interrupted run left behind for damage.
 
 A check can be more than "these records exist". Push a value before an operation as well as after it ("about to replace X by Y", "replaced") and the check can accept either outcome while the operation is in flight and exactly one afterwards.
 
@@ -152,7 +155,7 @@ When the check passes on a crash state of the workload, the operations it did on
 
 A failure found this way says so. It reports the first crash (which passed), the point inside recovery where the second crash came, what the second crash took of recovery's pending operations, and both sequences of operations. The second crash is reduced the same way as a first one. The first crash is reduced as far as recovery still does the same operations and the same second crash still fails.
 
-What this does not cover: recovery that is correct for one second crash and wrong for two; and the kernel backend, where the check still runs once per state.
+What this does not cover: recovery that is correct for one second crash and wrong for two. The kernel backend cuts recovery too, in its own way: see [A second crash on the kernel backend](#a-second-crash-on-the-kernel-backend).
 
 ### What a failure report is
 
@@ -196,27 +199,59 @@ From the first acknowledgement's mark on:
 
 - **After every entry.** The device with the log applied up to and including that entry: every write, flush, FUA write and mark.
 - **Subsets of cached writes.** Writes that are not FUA are logged as a run just before the flush that makes them durable. A crash before that flush can keep any of them. For each run, the device with only some of its writes applied, in log order: every proper subset when they fit `Kernel::subsets`, otherwise each write alone, all but each one, then seeded random subsets up to the cap.
-- **Tears** (off by default, `Kernel::tears`). A cached write cut short at its first, middle or last sector boundary, with everything before it and nothing after it.
+- **Tears.** A write longer than one block cut short at a block boundary, with everything before it on the device and nothing after it: at the first, the middle and the last boundary inside the write (`Kernel::tears`, default 3; `0` tears nothing). FUA writes are torn like cached ones. A boundary is a multiple of `Kernel::block` on the device.
 
 Each state is a copy of the device image, mounted with `mount -o loop`. The file system replays its journal as it would after a power cut, and the check runs on the mount.
 
 The reader and the replay do not need the device: `Log::open` and `Replayer::run` work on a log file from anywhere, on any platform, with a mount step of the caller's own.
 
+### The block a tear respects
+
+`Kernel::block` is 4096 by default, the block size of both file systems as outage makes them. A write of one block is then never torn, and a longer one is cut between blocks.
+
+`block(512)` cuts inside a block, at the sector size of the loop device. That is the test for a store which says it survives a torn sector. It also tears the file system's own blocks, and a file system is built on the assumption that one of its blocks reaches the device whole. A state the file system refuses to mount is reported as a failure like any other, with "the file system does not mount" as the message; whether that is a fault of the store is for the reader to say, and usually it is not.
+
+### A second crash on the kernel backend
+
+When a state passes, it is mounted once more through a `log-writes` target of its own, and the check runs there. What reaches the device during that mount and that check is logged: the file system's own journal replay, and whatever the store writes when it opens (a tail cut off, an index rebuilt, a journal folded in). Those entries are then cut the same three ways, after each entry, with subsets of each cached run, and torn, on top of the first state. The check runs on each result with the same acknowledgements.
+
+- **A check that only reads** writes nothing itself, and the mount is `noatime` so that reading does not write either. What is left is what the file system writes on its own after it has mounted a crashed device. In CI, XFS logged nothing there and a read-only check had no second crash; ext4 logged about four entries per state, so on ext4 even a read-only check has second-crash states, and they test the file system more than the store.
+- **Budget.** `Outage::recovery(Budget)`, as on the in-process backend: `per_point` bounds the subsets and the tears at one entry of recovery, `total` bounds these checks over the run, spread evenly over the workload's states. The default here is 16 and 2,000, since every state is a device image and a mount. A state whose share is nothing is checked the plain way.
+- **One level.** The recovery after the second crash is not cut again.
+- **Off switch.** `Outage::without_recovery_crashes()`.
+
+A failure found this way reports both crashes, with the entries of both logs, and keeps the image the second crash left.
+
+### A device that fails
+
+`Kernel::fault` makes the device fail part-way through the workload instead of losing power:
+
+- `Fault::writes(n)`: from the moment the workload pushes its acknowledgement number `n`, every write and every flush fails and reads still work (`dm-flakey`);
+- `Fault::everything(n)`: every request fails (`dm-error`);
+- `.until(m)`: the device works again when acknowledgement `m` is pushed.
+
+The failing device sits above the logged one, so a write it refuses never reaches the log. From the failure on, the workload may return an error: a store that stops is doing the right thing. The states checked are those from the failure to the end of the log, and the check asks the usual question of each: is everything that was acknowledged there? A store that reports success after its sync failed has acknowledged something the device never took, and that is what is caught.
+
+A fault set to begin after more acknowledgements than the workload pushes is an error, not a pass.
+
+What the kernel does between the failing write and the error the program sees is the kernel's: outage reports what happened on the kernel it ran on. Linux drops the dirty pages of a failed writeback, so a sync tried again after the device is back can succeed with nothing written; whether a given kernel and file system do that is something a test with `.until` shows and this document does not promise.
+
 ### What the kernel backend does not cover
 
 - File systems other than the one the test ran on.
 - How a physical device differs from a loop device.
-- A tear inside one logged write, unless `tears` is set; a tear inside a sector, never.
-- Injected device errors. A `dm-error` or `dm-flakey` scenario is not part of this version.
-- A crash during recovery. On this backend the check runs once per state and its own writes are not cut.
+- A tear inside a block, unless `block` is set below the file system's block size.
+- A single bad sector, a read that fails while writes work, or an error on one request in a thousand: a fault here is the whole device, from one moment on.
+- More than one crash during recovery.
+- macOS and Windows. There is no real-file-system backend for APFS or NTFS; `dry_run` runs the same workload and check there with no crash.
 
 ## By platform
 
 | | In-process backend | Kernel backend |
 |---|---|---|
 | Linux | yes, the abstract model above | yes: ext4 or XFS, needs root and the `dm-log-writes` module |
-| macOS | yes, the abstract model above | no |
-| Windows | yes, the abstract model above | no |
+| macOS | yes, the abstract model above | no; `dry_run` only |
+| Windows | yes, the abstract model above | no; `dry_run` only |
 
 The in-process model is the same everywhere. What differs by platform is the code under test: a store that syncs directories on Unix and skips it on Windows is a different program on each, and should be run under the strict rule on one and the ordered rule on the other.
 
@@ -224,4 +259,4 @@ The in-process model is the same everywhere. What differs by platform is the cod
 
 - **A drive that lies about a flush.** A device that acknowledges a flush and then loses the data is found only by cutting real power to real hardware, many times.
 - **Bit rot, misdirected writes, latent sector errors.**
-- **What happens after the store has recovered.** The check sees the store as recovery left it, and on the in-process backend as a second crash during recovery left it. Nothing runs the store further from there.
+- **What happens after the store has recovered.** The check sees the store as recovery left it, and as a second crash during recovery left it. Nothing runs the store further from there.

@@ -192,8 +192,8 @@ fn kernel(options: &Options) -> Result<(), String> {
     }
 }
 
-/// The workload once for each value it pushes, on a device that fails right
-/// after that push.
+/// The workload once for each value it pushes (or every `--step`th), on a
+/// device that fails right after that push.
 fn faults(options: &Options) -> Result<(), String> {
     let plain = options.work.join("no-power-cut");
     let pushes = outage::dry_run(&plain, workload, check);
@@ -220,9 +220,13 @@ fn faults(options: &Options) -> Result<(), String> {
                 Err(other) => return Err(format!("{what} after push {after}: {other}")),
             }
         }
+        let which = match options.step {
+            1 => format!("one for each of {pushes} pushes"),
+            step => format!("one for every {step}th of {pushes} pushes"),
+        };
         println!(
-            "{what}: {runs} runs, one for each of {pushes} pushes; {states} crash states \
-             checked from the failure on, {second} more after a second crash during recovery"
+            "{what}: {runs} runs, {which}; {states} crash states checked from the failure on, \
+             {second} more after a second crash during recovery"
         );
     }
     Ok(())

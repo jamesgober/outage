@@ -1064,7 +1064,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_second_crash_cuts_what_the_check_wrote_and_nothing_else() {
+    fn test_replay_second_crash_cuts_what_the_check_wrote_and_nothing_else() {
         let dir = temp("second");
         let mut b = Builder::new(512);
         let _ = b.mark("a0").write(0, 1, 1, true);
@@ -1110,7 +1110,7 @@ mod tests {
     }
 
     #[test]
-    fn test_second_crashes_stay_within_their_budget_and_then_the_check_runs_plain() {
+    fn test_replay_second_crashes_stay_within_their_budget_and_then_the_check_runs_plain() {
         let dir = temp("budget");
         let mut b = Builder::new(512);
         let _ = b.mark("a0").write(0, 1, 1, true).write(0, 1, 2, true);
@@ -1155,7 +1155,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_check_that_writes_nothing_has_no_second_crash() {
+    fn test_replay_check_that_writes_nothing_has_no_second_crash() {
         let dir = temp("readonly");
         let mut b = Builder::new(512);
         let _ = b.mark("a0");
@@ -1182,7 +1182,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_failure_after_a_second_crash_names_both_crashes() {
+    fn test_replay_failure_after_a_second_crash_names_both_crashes() {
         let dir = temp("second-fail");
         let mut b = Builder::new(512);
         let _ = b.mark("a0").write(0, 1, 1, true);
@@ -1229,7 +1229,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_run_with_a_fault_checks_the_states_from_the_failure_on() {
+    fn test_replay_with_a_fault_checks_the_states_from_the_failure_on() {
         let dir = temp("fault");
         let mut b = Builder::new(512);
         // Two values acknowledged, the device fails, a third is pushed
