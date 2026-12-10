@@ -45,6 +45,13 @@ what is still open. The numbers 0.5 to 0.8 were not used.
   is in `docs/SURVEY.md`.
 - `--faults N` in the survey: each workload on a device that fails after
   an acknowledgement, as `cases/store-io` does for one crate.
+- A second finding in `cases/wal-db`, rerun by the same command against
+  wal-db 1.5.0 and 1.6.0 from crates.io. In 1.5.0, after a sync failed and
+  the log was opened again, `append_and_sync` acknowledged a record behind
+  one that was not on the disk: four acknowledged, two came back. 1.6.0
+  passes every state. It was shown on the in-process backend, with a
+  failpoint failing the sync and the model's rule for what that leaves
+  behind, and not on a device that fails under a real file system.
 - `benches/states.rs`: crash states checked per second against the size of
   the store, the length of the workload and the bytes not yet synced.
   `cargo bench --bench states` runs it.

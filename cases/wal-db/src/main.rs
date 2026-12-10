@@ -1,5 +1,7 @@
-//! Reruns one finding against the releases it is about: wal-db 1.4.0 and
-//! 1.4.1, both taken from crates.io.
+//! Reruns two findings against the wal-db releases they are about, all
+//! taken from crates.io: a truncation that no flush made durable (1.4.0,
+//! fixed in 1.4.1) and records acknowledged after a failed sync (1.5.0,
+//! fixed in 1.6.0).
 //!
 //! ```text
 //! cargo run --manifest-path cases/wal-db/Cargo.toml
@@ -10,8 +12,8 @@
 //! 1. fetches the published crate (`cargo fetch`, pinned with `=`),
 //! 2. copies cargo's unpacked source and applies `seam-<version>.diff` to
 //!    the copy, which routes wal-db's file calls through `outage::fs`,
-//! 3. generates a small crate that depends on the copy and holds
-//!    `boundary.rs` as its test,
+//! 3. generates a small crate that depends on the copy and holds the
+//!    finding's test (`boundary.rs` or `failed_sync.rs`),
 //! 4. runs that test and prints what outage reported.
 //!
 //! It exits 0 when the outcomes are the ones the README of this folder
@@ -24,11 +26,45 @@ use std::{
     process::{Command, ExitCode},
 };
 
-/// The releases, oldest first.
-const VERSIONS: [&str; 2] = ["1.4.0", "1.4.1"];
+/// One finding: the test that shows it and the two releases it is about.
+struct Finding {
+    /// The name in the result table.
+    name: &'static str,
+    /// The test file in this folder, without `.rs`.
+    test: &'static str,
+    /// The release that has it.
+    broken: &'static str,
+    /// The release that fixed it.
+    fixed: &'static str,
+    /// The name rules to run the Windows code path under.
+    windows_rules: &'static str,
+    /// Whether the Unix code path has it too.
+    on_unix: bool,
+}
+
+const FINDINGS: [Finding; 2] = [
+    Finding {
+        name: "truncate_after",
+        test: "boundary",
+        broken: "1.4.0",
+        fixed: "1.4.1",
+        windows_rules: "ordered,strict",
+        // On Unix wal-db flushes the directory, and that covers the cut.
+        on_unix: false,
+    },
+    Finding {
+        name: "failed sync",
+        test: "failed_sync",
+        broken: "1.5.0",
+        fixed: "1.6.0",
+        windows_rules: "ordered",
+        on_unix: true,
+    },
+];
 
 /// One line of the result table.
 struct Row {
+    finding: &'static str,
     version: &'static str,
     /// Which of wal-db's two code paths was compiled.
     code: &'static str,
@@ -62,61 +98,73 @@ fn run() -> io::Result<bool> {
     println!("work:    {}", plain(&work));
 
     let mut rows = Vec::new();
-    for version in VERSIONS {
-        println!("\n== wal-db {version}");
-        let dir = work.join(version);
-        let generated = prepare(&case, &outage, &dir, version)?;
+    for finding in &FINDINGS {
+        for version in [finding.broken, finding.fixed] {
+            println!("\n== {}: wal-db {version}", finding.name);
+            let dir = work.join(version);
+            let generated = prepare(&case, &outage, &dir, version, finding.test)?;
 
-        // wal-db flushes a directory on Unix and has nothing to flush it
-        // with on Windows. `--cfg windows_path` compiles the Windows side on
-        // any host; the seam adds that switch and changes nothing else.
-        let windows = test(
-            &generated,
-            "--cfg outage --cfg windows_path",
-            "ordered,strict",
-        )?;
-        for (rule, passed, summary, report) in windows {
-            // The finding: 1.4.0 fails under the ordered rule, 1.4.1 passes.
-            // Under the strict rule both fail, for a reason that is not the
-            // finding (see the README).
-            let expected = rule == "ordered" && version != "1.4.0";
-            if rule == "ordered" && !passed {
-                println!("{report}");
-            }
-            rows.push(Row {
-                version,
-                code: "Windows",
-                rule,
-                passed,
-                expected,
-                summary,
-            });
-        }
-        if cfg!(unix) {
-            let unix = test(&generated, "--cfg outage", "strict")?;
-            for (rule, passed, summary, _) in unix {
+            // wal-db flushes a directory on Unix and has nothing to flush
+            // it with on Windows. `--cfg windows_path` compiles the Windows
+            // side on any host; the seam adds that switch and changes
+            // nothing else.
+            let windows = test(
+                &generated,
+                finding.test,
+                "--cfg outage --cfg windows_path",
+                finding.windows_rules,
+            )?;
+            for (rule, passed, summary, report) in windows {
+                // The finding shows under the ordered rule: the release
+                // that has it fails, the one that fixed it passes. Under
+                // the strict rule every version fails on this code path,
+                // for a reason that is not a finding (see the README).
+                let expected = rule == "ordered" && version == finding.fixed;
+                if rule == "ordered" && !passed {
+                    println!("{report}");
+                }
                 rows.push(Row {
+                    finding: finding.name,
                     version,
-                    code: "Unix",
+                    code: "Windows",
                     rule,
                     passed,
-                    expected: true,
+                    expected,
                     summary,
                 });
+            }
+            if cfg!(unix) {
+                let unix = test(&generated, finding.test, "--cfg outage", "strict")?;
+                for (rule, passed, summary, report) in unix {
+                    let expected = !finding.on_unix || version == finding.fixed;
+                    if !passed {
+                        println!("{report}");
+                    }
+                    rows.push(Row {
+                        finding: finding.name,
+                        version,
+                        code: "Unix",
+                        rule,
+                        passed,
+                        expected,
+                        summary,
+                    });
+                }
             }
         }
     }
 
     println!("\n== result");
     println!(
-        "{:<7} {:<9} {:<8} {:<7} {:<9} what outage said",
-        "wal-db", "code path", "rule", "outcome", "expected"
+        "{:<14} {:<7} {:<9} {:<8} {:<7} {:<9} what outage said",
+        "finding", "wal-db", "code path", "rule", "outcome", "expected"
     );
     let mut as_stated = true;
     for row in &rows {
         let word = |passed: bool| if passed { "passes" } else { "fails" };
         println!(
-            "{:<7} {:<9} {:<8} {:<7} {:<9} {}",
+            "{:<14} {:<7} {:<9} {:<8} {:<7} {:<9} {}",
+            row.finding,
             row.version,
             row.code,
             row.rule,
@@ -137,8 +185,15 @@ fn run() -> io::Result<bool> {
     Ok(as_stated)
 }
 
-/// Steps 1 to 3 for one version. Returns the generated crate's directory.
-fn prepare(case: &Path, outage: &Path, dir: &Path, version: &str) -> io::Result<PathBuf> {
+/// Steps 1 to 3 for one version, with `test` as the generated crate's test.
+/// Returns the generated crate's directory.
+fn prepare(
+    case: &Path,
+    outage: &Path,
+    dir: &Path,
+    version: &str,
+    test: &str,
+) -> io::Result<PathBuf> {
     // 1. The published crate, from crates.io: a throwaway crate pins it,
     //    `cargo fetch` downloads it, and `cargo metadata` says where cargo
     //    unpacked it.
@@ -200,16 +255,18 @@ fn prepare(case: &Path, outage: &Path, dir: &Path, version: &str) -> io::Result<
     )?;
     fs::write(generated.join("src/lib.rs"), "")?;
     let _ = fs::copy(
-        case.join("boundary.rs"),
-        generated.join("tests/boundary.rs"),
+        case.join(format!("{test}.rs")),
+        generated.join(format!("tests/{test}.rs")),
     )?;
     Ok(generated)
 }
 
-/// Step 4: runs the test under `flags` and `rules`. One entry per rule: its
-/// name, whether it passed, the one-line summary, and a failure's report.
+/// Step 4: runs the test `name` under `flags` and `rules`. One entry per
+/// rule: its name, whether it passed, the one-line summary, and a failure's
+/// report.
 fn test(
     generated: &Path,
+    name: &str,
     flags: &str,
     rules: &str,
 ) -> io::Result<Vec<(String, bool, String, String)>> {
@@ -219,7 +276,7 @@ fn test(
             .args([
                 "test",
                 "--test",
-                "boundary",
+                name,
                 "--",
                 "--nocapture",
                 "--test-threads=1",
@@ -230,7 +287,7 @@ fn test(
     )?;
     let mut out = Vec::new();
     for line in output.lines() {
-        // The test harness puts "test boundary ... " before the first line.
+        // The test harness puts "test <name> ... " before the first line.
         let Some(at) = line.find("CASE|") else {
             continue;
         };
