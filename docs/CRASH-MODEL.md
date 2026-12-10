@@ -131,7 +131,7 @@ This is what Linux does with a failed writeback: the pages are marked clean. The
 
 **Off.** The writes stay pending and the next successful sync makes them durable, as on a system that keeps the pages dirty.
 
-Once a failed sync has dropped blocks, each dropped block is a single choice (on the disk as it stood at the failure, or not); the states in which it had only some of the earlier writes are checked at the crash points before the failure and not after it.
+Once a failed sync has dropped blocks, a dropped block is on the disk as it stood at the failure, or it is not; the states in which it had only some of the earlier writes are checked at the crash points before the failure and not after it. Where what was dropped cut the file shorter and the file has grown again since, such a block holds one of three things: the bytes from before the cut, the zeroes the cut left, or what was written since.
 
 A failed directory sync changes nothing: its name changes stay pending.
 

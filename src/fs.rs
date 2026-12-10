@@ -56,10 +56,7 @@ use std::{
     ffi::OsString,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::SystemTime,
 };
 
@@ -106,8 +103,9 @@ struct Sim {
     ino: Ino,
     is_dir: bool,
     /// Shared with every clone of the handle, as the file position of a
-    /// duplicated descriptor is.
-    pos: Arc<AtomicU64>,
+    /// duplicated descriptor is. Held across a read or a write, so that
+    /// two threads with clones of one handle do not start at one offset.
+    pos: Arc<Mutex<u64>>,
     read: bool,
     write: bool,
     append: bool,
@@ -140,9 +138,14 @@ impl Sim {
         Ok(buf.len())
     }
 
+    fn pos(&self) -> MutexGuard<'_, u64> {
+        self.pos.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.read_at(buf, self.pos.load(Ordering::Acquire))?;
-        let _ = self.pos.fetch_add(n as u64, Ordering::AcqRel);
+        let mut pos = self.pos();
+        let n = self.read_at(buf, *pos)?;
+        *pos += n as u64;
         Ok(n)
     }
 
@@ -150,20 +153,21 @@ impl Sim {
         if !self.write {
             return Err(denied("writing"));
         }
-        let at = (!self.append).then(|| self.pos.load(Ordering::Acquire));
-        let end = self.disk.write_at(self.ino, at, buf, &self.name)?;
-        self.pos.store(end, Ordering::Release);
+        let mut pos = self.pos();
+        let at = (!self.append).then_some(*pos);
+        *pos = self.disk.write_at(self.ino, at, buf, &self.name)?;
         Ok(buf.len())
     }
 
     fn seek(&self, to: SeekFrom) -> io::Result<u64> {
+        let mut pos = self.pos();
         let base = match to {
             SeekFrom::Start(n) => {
-                self.pos.store(n, Ordering::Release);
+                *pos = n;
                 return Ok(n);
             }
             SeekFrom::End(_) => self.disk.len(self.ino)?,
-            SeekFrom::Current(_) => self.pos.load(Ordering::Acquire),
+            SeekFrom::Current(_) => *pos,
         };
         let (SeekFrom::End(delta) | SeekFrom::Current(delta)) = to else {
             return Ok(base);
@@ -174,7 +178,7 @@ impl Sim {
                 "outage: seek before the start of the file",
             )
         })?;
-        self.pos.store(target, Ordering::Release);
+        *pos = target;
         Ok(target)
     }
 }
@@ -951,7 +955,7 @@ impl OpenOptions {
             disk,
             ino,
             is_dir,
-            pos: Arc::new(AtomicU64::new(0)),
+            pos: Arc::new(Mutex::new(0)),
             read: self.read,
             write,
             append: self.append,

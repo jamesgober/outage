@@ -74,9 +74,9 @@ Root attaches, formats and mounts image files in the work directory by name. A d
 - one that exists has to be a directory (not a link to one), owned by the calling user, and not writable by its group or by others, or the run stops before any command;
 - each image file is removed by name and made again with "create new", which does not follow a link.
 
-Do not point the work directory at `/tmp` itself or at any directory shared with other users. A directory of your own inside it is fine: `/tmp` has the sticky bit, so nobody else can move it. Under a directory others can write to that has no sticky bit, the work directory is refused.
+Do not point the work directory at `/tmp` itself or at any directory shared with other users. A directory of your own inside it is fine: `/tmp` has the sticky bit, so nobody else can move it. Under a directory others can write to that has no sticky bit, the work directory is refused. So is one under a directory that belongs to a user other than root and you. Every directory above it is looked at, up to the root, and a link on the way is followed first, so the directories looked at are the real ones.
 
-The mount point is checked too. Root makes it if it is missing, mounts on it and hands it to the calling user, so it has to be a directory, or a free name, where nobody else could have put a link: a link or a file is refused, and so is a name in a directory its group or others can write to. Your own directory in `/tmp` is taken; a name that is not there yet is not. `/mnt/outage` is the usual choice. A run that finds something mounted there stops, with an error that says how to clear it.
+The mount point is checked too. Root makes it if it is missing, mounts on it and hands it to the calling user, so it has to be a directory, or a free name, where nobody else could have put a link: a link or a file is refused, and so is a name in a directory its group or others can write to. The directories above it are looked at as the work directory's are. Your own directory in `/tmp` is taken; a name that is not there yet is not. `/mnt/outage` is the usual choice. A run that finds something mounted there stops, with an error that says how to clear it.
 
 Every file system the backend mounts is mounted `nosuid,nodev`. The images come from the run's own log, so this guards against nothing known; it costs nothing.
 
@@ -86,7 +86,9 @@ When a run ends, by passing, failing or an error, the file system is unmounted a
 
 A process that is killed cannot clean up. What it leaves is a mount at the mount point, device-mapper devices named `outage-<pid>...` (`dmsetup ls`) and two loop devices (`losetup -a`). The next run at the same mount point refuses to start and says so.
 
-A failing run keeps the failing state's image in the work directory and names it in `Failure::kept_at`. That image is a copy of the device the store wrote to, so it holds whatever the workload stored. The other files there are scratch and are written over by the next run.
+A failing run keeps the failing state's image in the work directory and names it in `Failure::kept_at`. That image is a copy of the device the store wrote to, so it holds whatever the workload stored. It is the only image that stays; the base it was built from is removed. The other files there are scratch and are written over by the next run.
+
+A state that cannot be unmounted stops the run with an error that says where it is still mounted. Nothing is written to the mounted file after that, and no image is kept.
 
 ### The log reader
 

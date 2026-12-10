@@ -223,37 +223,65 @@ what is still open. The numbers 0.5 to 0.8 were not used.
   directory is durable when its removal is, and a file that moved on
   through it is under its first name until the directory it went to is
   synced.
+- **A durable file moved out of a directory that was then removed or
+  replaced could be lost.** The crash state kept the removal and not the
+  rename that had taken the file out first, so the file was in neither
+  place. A false alarm on correct code. A crash that keeps the removal now
+  keeps every move out of the directory, also when the directory was
+  synced through a handle opened before it was removed. In the same way a
+  directory that moves out of its parent, with the parent then moved into
+  it, is never inside itself. A second seeded search, which checks at
+  every crash that nothing durable is lost, found these and is in the test
+  suite (`tests/names_kept.rs`).
 - `File::try_clone` on a simulated disk gives a handle that shares the
   position with the first, as `std` does. Each used to have its own, so a
   store that scanned a log through a clone and then appended through the
   handle wrote over the start of the file under outage and nowhere else.
+  Two threads that write through clones each start where the last write
+  ended.
 - A second crash is no longer listed for every state of recovery before
   the budget is applied. A recovery that rewrote 48 blocks before its sync
   ran out of memory with `.recovery(Budget::exhaustive())`, and with a
   budget of eight it built the list all the same. The states are numbered
-  and taken in an order the seed picks.
+  and taken in an order the seed picks, and one crash point of recovery
+  is held in memory at a time: a recovery that copied 2 MiB in 4 KiB
+  writes took over 200 MiB for each state it was cut on, and takes under
+  10.
+- The budget of second crashes is shared out over the workload states
+  that are checked. It was shared out over every planned state, so with a
+  workload that rewrites blocks most of it went to duplicates and was
+  lost: 5 of 120 second crashes were used where all 120 are now.
 - A file that was written, never synced and removed keeps no pending
   writes once its removal is durable. Its blocks stayed as choices at
   every later crash point, so 64 KiB of scratch space turned a run that
-  fits the budget into a sample.
+  fits the budget into a sample. What is written through an open handle
+  after the removal is durable is not a choice either.
 - A state is built up to where the file can end and no further. With a
   very large `Model::block`, set to make every write one block, each state
   cost the block: 2.8 s for 285 states at 64 MiB.
 - A name with a NUL byte is refused with `InvalidInput` on a simulated
-  disk, as `std` refuses it.
+  disk, as `std` refuses it, also in a `rename` and when a `..` follows
+  the name.
 - The kernel backend checks its mount point as it checks its work
   directory: a link, a file, or a name in a directory others can write to
   is refused before root makes or mounts anything there. A work directory
   under a directory others can write to is refused too, unless that one
-  has the sticky bit. Every mount is `nosuid,nodev`. A mount point reached
-  through a link, or one with a space in its name, is found in the table
-  of mounts.
+  has the sticky bit. Every directory above the two is looked at, up to
+  the root and as the real directories behind any link: one that belongs
+  to a user other than root and the caller is refused as well. The
+  workload and the check are given the mount point without a link on the
+  way. Every mount is `nosuid,nodev`. A mount point reached through a
+  link, or one with a space in its name, is found in the table of mounts.
 - The image a kernel-backend failure keeps is the device as the crash
   left it. It used to be the file the check had mounted, with the journal
-  replayed and whatever recovery wrote in it.
+  replayed and whatever recovery wrote in it. It is the one image that
+  stays: the base it was built from goes, and after a second crash the
+  first crash's image goes too.
 - A replay that stops with an error removes the images it made, and an
   error about the work directory names it. A state that will not unmount
-  stops the run with `Error::Io`; it used to read as a failed check.
+  stops the run with `Error::Io`; it used to read as a failed check. The
+  error says where the state is still mounted and what the check had
+  said, and nothing is built over the mounted file.
 
 ## [0.4.0] - 2026-12-09
 

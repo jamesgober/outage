@@ -827,6 +827,43 @@ fn scan_then_append(dir: &Path) -> io::Result<Vec<u8>> {
     fs::read(&path)
 }
 
+/// Two threads write through clones of one handle. Each write starts where
+/// the one before it ended, whichever thread made it: no record lands on
+/// another.
+#[test]
+fn test_two_threads_writing_through_clones_do_not_write_over_each_other() {
+    const RECORDS: usize = if cfg!(miri) { 8 } else { 400 };
+    let _ = on_a_simulated_disk(|dir| {
+        let path = dir.join("log");
+        let file = fs::File::create(&path)?;
+        let writers: Vec<_> = b"ab"
+            .iter()
+            .copied()
+            .map(|who| {
+                let mut clone = file.try_clone()?;
+                Ok(std::thread::spawn(move || {
+                    for _ in 0..RECORDS {
+                        clone.write_all(&[who; 16])?;
+                    }
+                    io::Result::Ok(())
+                }))
+            })
+            .collect::<io::Result<_>>()?;
+        for writer in writers {
+            writer
+                .join()
+                .map_err(|_| io::Error::other("a writer panicked"))??;
+        }
+        file.sync_all()?;
+        let bytes = fs::read(&path)?;
+        expect(bytes.len() == 2 * RECORDS * 16, "every record is there")?;
+        expect(
+            bytes.chunks(16).all(|r| r.iter().all(|b| *b == r[0])),
+            "no record is torn by another",
+        )
+    });
+}
+
 #[test]
 fn test_a_cloned_handle_on_a_real_path_shares_its_position() {
     let scratch = Scratch::new("clone");
