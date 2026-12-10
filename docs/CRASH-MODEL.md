@@ -149,7 +149,11 @@ The names of one file are durable in order. When a name change is durable, every
 
 One case follows from the rule and is easy to miss. A file is renamed out of a name into another directory, the name is given to a new file, and the first directory is synced before the second. The new file then holds the name durably while the old one has arrived nowhere, and a crash loses the old file. Sync the directory a file moved into before its old name is used again.
 
-A file whose name did not survive does not exist in the crash state, whatever was synced through its handle. A directory whose own name did not survive takes everything in it along.
+A file that a rename replaced leaves the name for good when the directory is synced, also when the file that replaced it has since moved to another directory. Until then the name holds the old file or nothing.
+
+A directory that is removed was empty, and the model holds to that. When its removal is durable, what happened inside it is durable too: a file that was moved into it and removed there is gone, though the directory itself was never synced and no longer can be. A file that was moved through it into another directory is decided by that other directory, as any rename is. Until that directory is synced the file is under the name it had before it entered the removed one. It is never lost with it.
+
+A file whose name did not survive does not exist in the crash state, whatever was synced through its handle. A directory whose own name did not survive takes everything in it along: a new directory is to be made durable in its parent before files are moved into it.
 
 This is what POSIX promises and no more. Many file systems do more, so a failure under this rule may not reproduce on a given machine. It is still code that relies on something no standard promises, and syncing the directory fixes it. The kernel backend shows what one real file system does with the same workload; `tests/kernel.rs` has a case that prints exactly that for a file whose directory is never synced.
 

@@ -1,0 +1,396 @@
+//! A seeded search for false alarms in the name rules.
+//!
+//! The workload does random file and directory operations, then syncs every
+//! file and every directory that exists, each once, in a random order, and
+//! pushes one acknowledgement that carries the whole tree. Nothing follows.
+//! So every crash state with that acknowledgement is a crash after the last
+//! sync, and under every rule the disk must be exactly the tree.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::{
+    collections::BTreeMap,
+    io::{Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+
+use outage::{Acks, Budget, Error, Model, Outage, fs};
+
+type Tree = BTreeMap<String, Option<Vec<u8>>>;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+fn walk(root: &Path) -> std::io::Result<Tree> {
+    fn go(root: &Path, dir: &Path, out: &mut Tree) -> std::io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if entry.file_type()?.is_dir() {
+                let _ = out.insert(rel, None);
+                go(root, &path, out)?;
+            } else {
+                let _ = out.insert(rel, Some(fs::read(&path)?));
+            }
+        }
+        Ok(())
+    }
+    let mut out = Tree::new();
+    go(root, root, &mut out)?;
+    Ok(out)
+}
+
+fn dirs_of(tree: &Tree) -> Vec<String> {
+    let mut dirs = vec![String::new()];
+    dirs.extend(
+        tree.iter()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.clone()),
+    );
+    dirs
+}
+
+fn files_of(tree: &Tree) -> Vec<String> {
+    tree.iter()
+        .filter(|(_, v)| v.is_some())
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+fn join(root: &Path, rel: &str) -> PathBuf {
+    if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    }
+}
+
+const NAMES: [&str; 4] = ["x", "y", "z", "d"];
+
+fn workload(
+    seed: u64,
+    steps: usize,
+    mid_syncs: bool,
+) -> impl FnOnce(&Path, &mut Acks<Tree>) -> std::io::Result<()> {
+    move |root, acks| {
+        let mut rng = Rng(seed);
+        for _ in 0..steps {
+            let tree = walk(root)?;
+            let dirs = dirs_of(&tree);
+            let files = files_of(&tree);
+            let dir = dirs[rng.below(dirs.len())].clone();
+            let name = NAMES[rng.below(NAMES.len())];
+            let target = if dir.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{dir}/{name}")
+            };
+            // Errors are part of the game: an operation that is refused
+            // changed nothing.
+            match rng.below(if mid_syncs { 11 } else { 9 }) {
+                0 | 1 => {
+                    if let Ok(mut f) = fs::File::create(join(root, &target)) {
+                        let _ = f.write_all(&vec![rng.next() as u8 | 1; 1 + rng.below(1200)]);
+                    }
+                }
+                2 => {
+                    let _ = fs::create_dir(join(root, &target));
+                }
+                3 | 4 => {
+                    // Rename a file or a directory to the target.
+                    let all: Vec<&String> = tree.keys().collect();
+                    if !all.is_empty() {
+                        let from = all[rng.below(all.len())];
+                        let _ = fs::rename(join(root, from), join(root, &target));
+                    }
+                }
+                5 => {
+                    if !files.is_empty() {
+                        let _ = fs::remove_file(join(root, &files[rng.below(files.len())]));
+                    }
+                }
+                6 => {
+                    if dirs.len() > 1 {
+                        let _ = fs::remove_dir(join(root, &dirs[1 + rng.below(dirs.len() - 1)]));
+                    }
+                }
+                7 => {
+                    if !files.is_empty() {
+                        let path = join(root, &files[rng.below(files.len())]);
+                        if let Ok(mut f) = fs::OpenOptions::new().write(true).open(path) {
+                            let at = rng.below(1500) as u64;
+                            let _ = f.seek(SeekFrom::Start(at));
+                            let _ = f.write_all(&vec![rng.next() as u8 | 1; 1 + rng.below(700)]);
+                        }
+                    }
+                }
+                8 => {
+                    if !files.is_empty() {
+                        let path = join(root, &files[rng.below(files.len())]);
+                        if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+                            let _ = f.set_len(rng.below(1600) as u64);
+                        }
+                    }
+                }
+                9 => {
+                    if !files.is_empty() {
+                        let path = join(root, &files[rng.below(files.len())]);
+                        fs::File::open(path)?.sync_all()?;
+                    }
+                }
+                _ => {
+                    fs::File::open(join(root, &dir))?.sync_all()?;
+                }
+            }
+        }
+        // Sync everything that exists, once each, in a random order.
+        let tree = walk(root)?;
+        let mut all: Vec<String> = dirs_of(&tree);
+        all.extend(files_of(&tree));
+        for i in (1..all.len()).rev() {
+            let j = rng.below(i + 1);
+            all.swap(i, j);
+        }
+        for rel in &all {
+            fs::File::open(join(root, rel))?.sync_all()?;
+        }
+        acks.push(tree);
+        Ok(())
+    }
+}
+
+fn check(root: &Path, acked: &[Tree]) -> Result<(), String> {
+    let found = walk(root).map_err(|e| e.to_string())?;
+    let Some(want) = acked.last() else {
+        return Ok(());
+    };
+    if &found == want {
+        return Ok(());
+    }
+    let show = |t: &Tree| -> Vec<String> {
+        t.iter()
+            .map(|(k, v)| match v {
+                None => format!("{k}/"),
+                Some(b) => format!("{k}({})", b.len()),
+            })
+            .collect()
+    };
+    Err(format!(
+        "the disk is {:?}, the synced tree was {:?}",
+        show(&found),
+        show(want)
+    ))
+}
+
+/// Runs the search over `seeds` and returns the alarms, the first three in
+/// full.
+fn search(model: Model, mid_syncs: bool, seeds: std::ops::Range<u64>) -> Vec<String> {
+    let mut alarms = Vec::new();
+    for seed in seeds {
+        let steps = 4 + (seed % 20) as usize;
+        let result = Outage::new()
+            .model(model)
+            .budget(Budget::new(4096, 20_000))
+            .without_recovery_crashes()
+            .run(workload(seed, steps, mid_syncs), check);
+        match result {
+            Ok(_) => {}
+            Err(Error::Failed(f)) if alarms.len() < 3 => alarms.push(format!(
+                "seed {seed}, {steps} steps, syncs on the way {mid_syncs}:\n{f}"
+            )),
+            Err(Error::Failed(_)) => alarms.push(format!("seed {seed}")),
+            Err(e) => panic!("seed {seed}: {e}"),
+        }
+    }
+    alarms
+}
+
+/// How many seeds a search tries. Miri gets a handful.
+const SEEDS: u64 = if cfg!(miri) { 4 } else { 600 };
+
+fn everything_synced_is_durable(model: Model) {
+    for mid_syncs in [false, true] {
+        let alarms = search(model, mid_syncs, 0..SEEDS);
+        assert!(alarms.is_empty(), "{}", alarms.join("\n"));
+    }
+}
+
+#[test]
+fn test_everything_synced_is_durable_under_the_strict_rule() {
+    everything_synced_is_durable(Model::strict());
+}
+
+#[test]
+fn test_everything_synced_is_durable_under_the_ordered_rule() {
+    everything_synced_is_durable(Model::ordered());
+}
+
+#[test]
+fn test_everything_synced_is_durable_under_the_unordered_rule() {
+    everything_synced_is_durable(Model::unordered());
+}
+
+#[test]
+fn test_everything_synced_is_durable_with_stale_bytes_and_small_blocks() {
+    let alarms = search(Model::strict().stale(true).block(64), true, 0..SEEDS / 2);
+    assert!(alarms.is_empty(), "{}", alarms.join("\n"));
+}
+
+// ----- two cases the search found, written out ---------------------------------------
+
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
+/// `x` is replaced by a rename, and the file that replaced it then moves to
+/// another directory. When both directories are synced, `x` is gone.
+#[test]
+fn test_a_replaced_file_does_not_come_back_when_its_replacement_moves_on() {
+    for model in [Model::strict(), Model::unordered(), Model::ordered()] {
+        for old_is_durable in [true, false] {
+            let report = Outage::new()
+                .model(model)
+                .run(
+                    move |dir: &Path, acks: &mut Acks<u8>| {
+                        fs::create_dir(dir.join("d"))?;
+                        fs::write(dir.join("x"), b"old")?;
+                        if old_is_durable {
+                            fs::File::open(dir.join("x"))?.sync_all()?;
+                            sync_dir(dir)?;
+                        }
+                        acks.push(1);
+                        let mut y = fs::File::create(dir.join("y"))?;
+                        y.write_all(b"new")?;
+                        y.sync_all()?;
+                        fs::rename(dir.join("y"), dir.join("x"))?;
+                        fs::rename(dir.join("x"), dir.join("d").join("n"))?;
+                        sync_dir(&dir.join("d"))?;
+                        sync_dir(dir)?;
+                        acks.push(2);
+                        std::io::Result::Ok(())
+                    },
+                    |dir: &Path, acked: &[u8]| {
+                        if acked.last() == Some(&2) {
+                            if fs::metadata(dir.join("x")).is_ok() {
+                                return Err("x is back".to_owned());
+                            }
+                            let n = fs::read(dir.join("d").join("n")).map_err(|e| e.to_string())?;
+                            if n != b"new" {
+                                return Err(format!("d/n holds {n:?}"));
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{model:?}, old file durable {old_is_durable}: {e}"));
+            assert!(report.states_checked > 0);
+        }
+    }
+}
+
+/// A file is moved into a directory, removed there, and the directory is
+/// removed. Nothing is left to sync but the parents, and that is enough.
+#[test]
+fn test_a_file_moved_into_a_directory_that_is_then_removed_does_not_come_back() {
+    for model in [Model::strict(), Model::unordered(), Model::ordered()] {
+        let report = Outage::new()
+            .model(model)
+            .run(
+                |dir: &Path, acks: &mut Acks<u8>| {
+                    let data = dir.join("data");
+                    fs::create_dir(&data)?;
+                    fs::write(data.join("old"), b"old")?;
+                    fs::File::open(data.join("old"))?.sync_all()?;
+                    sync_dir(&data)?;
+                    sync_dir(dir)?;
+                    acks.push(1);
+                    let trash = dir.join("trash");
+                    fs::create_dir(&trash)?;
+                    fs::rename(data.join("old"), trash.join("old"))?;
+                    fs::remove_file(trash.join("old"))?;
+                    fs::remove_dir(&trash)?;
+                    sync_dir(&data)?;
+                    sync_dir(dir)?;
+                    acks.push(2);
+                    std::io::Result::Ok(())
+                },
+                |dir: &Path, acked: &[u8]| {
+                    if acked.last() == Some(&2)
+                        && fs::metadata(dir.join("data").join("old")).is_ok()
+                    {
+                        return Err("data/old is back".to_owned());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_or_else(|e| panic!("{model:?}: {e}"));
+        assert!(report.states_checked > 0);
+    }
+}
+
+/// A file moved through a directory that is removed, on to a directory
+/// that was never synced, is still somewhere: under its first name.
+#[test]
+fn test_a_file_moved_on_through_a_removed_directory_is_not_lost() {
+    for model in [Model::strict(), Model::unordered(), Model::ordered()] {
+        let _ = Outage::new()
+            .model(model)
+            .run(
+                |dir: &Path, acks: &mut Acks<u8>| {
+                    for name in ["data", "kept", "through"] {
+                        fs::create_dir(dir.join(name))?;
+                        sync_dir(&dir.join(name))?;
+                    }
+                    fs::write(dir.join("data").join("old"), b"old")?;
+                    fs::File::open(dir.join("data").join("old"))?.sync_all()?;
+                    sync_dir(&dir.join("data"))?;
+                    sync_dir(dir)?;
+                    acks.push(1);
+                    let through = dir.join("through");
+                    fs::rename(dir.join("data").join("old"), through.join("old"))?;
+                    fs::rename(through.join("old"), dir.join("kept").join("old"))?;
+                    fs::remove_dir(&through)?;
+                    sync_dir(dir)?;
+                    // `kept` is not synced: the file may be under either
+                    // name, and is under one of them.
+                    acks.push(2);
+                    std::io::Result::Ok(())
+                },
+                |dir: &Path, acked: &[u8]| {
+                    if acked.is_empty() {
+                        return Ok(());
+                    }
+                    let found: Vec<&str> = ["data", "through", "kept"]
+                        .into_iter()
+                        .filter(|name| {
+                            fs::read(dir.join(name).join("old")).is_ok_and(|b| b == b"old")
+                        })
+                        .collect();
+                    match found.as_slice() {
+                        ["data"] | ["kept"] => Ok(()),
+                        ["through"] if acked.len() == 1 => Ok(()),
+                        other => Err(format!("the file is in {other:?}")),
+                    }
+                },
+            )
+            .unwrap_or_else(|e| panic!("{model:?}: {e}"));
+    }
+}

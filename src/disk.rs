@@ -53,12 +53,21 @@ pub(crate) enum NameOp {
         name: String,
     },
     /// `node` leaves `from_dir/from` and takes `to_dir/to`, replacing what
-    /// was there.
+    /// was there (`replaced`, when something was).
     Rename {
         from_dir: Ino,
         from: String,
         to_dir: Ino,
         to: String,
+        node: Ino,
+        replaced: Option<Ino>,
+    },
+    /// What is left of a rename that replaced `node` under `dir/name`, once
+    /// the file it put there has durably moved on: the name no longer holds
+    /// `node`. Never recorded; the model makes it from the rename.
+    Gone {
+        dir: Ino,
+        name: String,
         node: Ino,
     },
 }
@@ -68,7 +77,9 @@ impl NameOp {
     /// rule (a rename's destination).
     pub(crate) fn owner(&self) -> Ino {
         match self {
-            NameOp::Link { dir, .. } | NameOp::Unlink { dir, .. } => *dir,
+            NameOp::Link { dir, .. } | NameOp::Unlink { dir, .. } | NameOp::Gone { dir, .. } => {
+                *dir
+            }
             NameOp::Rename { to_dir, .. } => *to_dir,
         }
     }
@@ -78,7 +89,26 @@ impl NameOp {
     pub(crate) fn node(&self) -> Option<Ino> {
         match self {
             NameOp::Link { node, .. } | NameOp::Rename { node, .. } => Some(*node),
-            NameOp::Unlink { .. } => None,
+            NameOp::Unlink { .. } | NameOp::Gone { .. } => None,
+        }
+    }
+
+    /// What is left for the destination's directory when this change is
+    /// passed by a later one of the same node: the file a rename replaced
+    /// is still to leave the name.
+    pub(crate) fn left_behind(&self) -> Option<NameOp> {
+        match self {
+            NameOp::Rename {
+                to_dir,
+                to,
+                replaced: Some(replaced),
+                ..
+            } => Some(NameOp::Gone {
+                dir: *to_dir,
+                name: to.clone(),
+                node: *replaced,
+            }),
+            _ => None,
         }
     }
 }
@@ -213,6 +243,7 @@ impl Tree {
                 to_dir,
                 to,
                 node,
+                ..
             } => {
                 let _ = self
                     .nodes
@@ -227,7 +258,32 @@ impl Tree {
                     let _ = d.insert(to.clone(), *node);
                 }
             }
+            NameOp::Gone { dir, name, node } => {
+                if let Some(d) = self.dir_mut(*dir) {
+                    if d.get(name) == Some(node) {
+                        let _ = d.remove(name);
+                    }
+                }
+            }
         }
+    }
+
+    /// The directory this change takes out of the tree when it is applied
+    /// now: the one a removal names, or the empty one a rename replaces.
+    pub(crate) fn dir_removed_by(&self, op: &NameOp) -> Option<Ino> {
+        let (dir, name, keeps) = match op {
+            NameOp::Unlink { dir, name } => (dir, name, None),
+            NameOp::Rename {
+                to_dir, to, node, ..
+            } => (to_dir, to, Some(*node)),
+            NameOp::Gone { dir, name, node } => {
+                return (self.dir(*dir)?.get(name) == Some(node) && self.dir(*node).is_some())
+                    .then_some(*node);
+            }
+            NameOp::Link { .. } => return None,
+        };
+        let held = *self.dir(*dir)?.get(name)?;
+        (Some(held) != keeps && self.dir(held).is_some()).then_some(held)
     }
 
     /// Applies what is left of a name change once a later change has moved
@@ -246,7 +302,7 @@ impl Tree {
                     }
                 });
             }
-            NameOp::Unlink { .. } => {}
+            NameOp::Unlink { .. } | NameOp::Gone { .. } => {}
             NameOp::Rename {
                 from_dir,
                 from,
@@ -714,6 +770,7 @@ impl Disk {
             to_dir,
             to: to_name.clone(),
             node,
+            replaced: s.live.lookup(to).filter(|held| *held != node),
         };
         s.live.apply_name(&op);
         s.events.push(Event {

@@ -502,6 +502,9 @@ pub(crate) struct Pending {
     pub(crate) dropped: BTreeMap<Ino, usize>,
     /// The events whose writes a failed sync dropped.
     pub(crate) dropped_events: BTreeSet<usize>,
+    /// Directories that are durably removed and still own pending name
+    /// changes. No sync of them can come any more.
+    gone: BTreeSet<Ino>,
 }
 
 impl Pending {
@@ -513,6 +516,7 @@ impl Pending {
             ghosts: BTreeMap::new(),
             dropped: BTreeMap::new(),
             dropped_events: BTreeSet::new(),
+            gone: BTreeSet::new(),
         }
     }
 
@@ -696,21 +700,64 @@ impl Pending {
     /// Makes durable the pending name changes owned by `dir`, or all of
     /// them, and with each the earlier changes of the node it names.
     fn settle_names(&mut self, dir: Option<Ino>) {
-        let picked: Vec<bool> = self
-            .names
-            .iter()
-            .map(|(_, op)| dir.is_none_or(|d| op.owner() == d))
-            .collect();
-        let kept = self.with_earlier(&picked);
-        let mut rest = Vec::new();
-        for ((index, op), kept) in std::mem::take(&mut self.names).into_iter().zip(kept) {
-            match kept {
-                Kept::Itself => self.durable.apply_name(&op),
-                Kept::Passed => self.durable.apply_name_passed(&op),
-                Kept::No => rest.push((index, op)),
+        // Directories whose removal became durable on the way. Each was
+        // empty when it was removed, so what it owns had happened, and no
+        // sync of it can come any more.
+        let mut removed: Vec<Ino> = Vec::new();
+        let mut owner = dir;
+        let mut synced = true;
+        loop {
+            let picked: Vec<bool> = self
+                .names
+                .iter()
+                .enumerate()
+                .map(|(i, (_, op))| match owner {
+                    None => true,
+                    Some(d) => op.owner() == d && (synced || !self.moved_out(i, d)),
+                })
+                .collect();
+            let kept = self.with_earlier(&picked);
+            let mut rest = Vec::new();
+            for ((index, op), kept) in std::mem::take(&mut self.names).into_iter().zip(kept) {
+                match kept {
+                    Kept::Itself => {
+                        removed.extend(self.durable.dir_removed_by(&op));
+                        self.durable.apply_name(&op);
+                    }
+                    Kept::Passed => {
+                        self.durable.apply_name_passed(&op);
+                        // The file a rename replaced is still under the
+                        // name: its directory has that left to write.
+                        rest.extend(op.left_behind().map(|left| (index, left)));
+                    }
+                    Kept::No => rest.push((index, op)),
+                }
             }
+            self.names = rest;
+            let Some(next) = removed.pop() else {
+                break;
+            };
+            let _ = self.gone.insert(next);
+            owner = Some(next);
+            synced = false;
         }
-        self.names = rest;
+        let names = &self.names;
+        self.gone
+            .retain(|dir| names.iter().any(|(_, op)| op.owner() == *dir));
+    }
+
+    /// Whether the node of pending name change `i`, which put it in
+    /// directory `dir`, has a later pending change that another directory
+    /// owns. That directory's sync decides where the node is, so a removal
+    /// of `dir` does not.
+    fn moved_out(&self, i: usize, dir: Ino) -> bool {
+        let Some(node) = self.names.get(i).and_then(|(_, op)| op.node()) else {
+            return false;
+        };
+        self.names
+            .iter()
+            .skip(i + 1)
+            .any(|(_, later)| later.node() == Some(node) && later.owner() != dir)
     }
 
     /// What becomes of each pending name change when the `picked` ones are
@@ -876,12 +923,46 @@ impl Pending {
                 }
             }
         }
-        for ((_, op), kept) in self.names.iter().zip(self.with_earlier(&picked)) {
-            match kept {
-                Kept::Itself => tree.apply_name(op),
-                Kept::Passed => tree.apply_name_passed(op),
-                Kept::No => {}
+        loop {
+            // Directories this state has removed, with the ones that were
+            // removed before it.
+            let mut removed: Vec<Ino> = self.gone.iter().copied().collect();
+            for ((_, op), kept) in self.names.iter().zip(self.with_earlier(&picked)) {
+                match kept {
+                    Kept::Itself => {
+                        removed.extend(tree.dir_removed_by(op));
+                        tree.apply_name(op);
+                    }
+                    Kept::Passed => tree.apply_name_passed(op),
+                    Kept::No => {}
+                }
             }
+            // A removed directory was empty when it was removed. If this
+            // state has something in it, that is a file or directory which
+            // moved on and whose arrival the crash took. It is not lost
+            // with the directory: it never durably entered it, and is where
+            // it was before.
+            let mut stranded = false;
+            for (i, (_, op)) in self.names.iter().enumerate() {
+                let (dir, Some(node)) = (op.owner(), op.node()) else {
+                    continue;
+                };
+                if picked.get(i).copied().unwrap_or(false)
+                    && removed.contains(&dir)
+                    && tree
+                        .dir(dir)
+                        .is_some_and(|names| names.values().any(|held| *held == node))
+                {
+                    if let Some(p) = picked.get_mut(i) {
+                        *p = false;
+                    }
+                    stranded = true;
+                }
+            }
+            if !stranded {
+                break;
+            }
+            tree = self.durable.clone();
         }
 
         // Then each file with pending operations: its length and its blocks.
@@ -1642,6 +1723,7 @@ mod tests {
             to_dir: ROOT,
             to: "old".into(),
             node: 3,
+            replaced: None,
         }));
         p.advance(3, &rename, &m);
         let slots = p.slots(&m);
