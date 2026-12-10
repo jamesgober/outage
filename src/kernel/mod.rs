@@ -514,11 +514,13 @@ where
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    // Root commands are given these paths: absolute, so that none can be
-    // read as an option.
+    // Root commands are given these paths: checked, absolute, so that none
+    // can be read as an option, and without a link on the way, so that
+    // what was checked is what the commands reach.
+    let (work, mount) = device::checked(kernel)?;
     let kernel = &Kernel {
-        work: std::path::absolute(&kernel.work)?,
-        mount: std::path::absolute(&kernel.mount)?,
+        work,
+        mount,
         ..kernel.clone()
     };
     let device = device::Device::create(kernel)?;

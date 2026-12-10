@@ -868,3 +868,46 @@ fn test_a_name_with_a_nul_byte_is_refused_as_std_refuses_it() {
         expect(fs::read_dir(dir)?.count() == 0, "nothing was made")
     });
 }
+
+/// A rename says what is wrong with the name, not that the two paths are
+/// on different devices. And a `..` after the bad name does not make the
+/// path a good one.
+#[test]
+fn test_a_nul_byte_in_a_rename_or_before_a_dot_dot_is_refused_as_std_refuses_it() {
+    let scratch = Scratch::new("nul-rename");
+    let real = scratch.path();
+    std::fs::write(real.join("good"), b"x").unwrap();
+    let on_real = [
+        fs::rename(real.join("good"), real.join("a\0b")).unwrap_err(),
+        fs::rename(real.join("a\0b"), real.join("good")).unwrap_err(),
+        fs::metadata(real.join("a\0b").join("..").join("good")).unwrap_err(),
+    ];
+    for e in &on_real {
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
+    }
+    let _ = on_a_simulated_disk(|dir| {
+        let (good, bad) = (dir.join("good"), dir.join("a\0b"));
+        fs::write(&good, b"x")?;
+        expect_kind(
+            fs::rename(&good, &bad),
+            ErrorKind::InvalidInput,
+            "rename to the name",
+        )?;
+        expect_kind(
+            fs::rename(&bad, &good),
+            ErrorKind::InvalidInput,
+            "rename from the name",
+        )?;
+        expect_kind(
+            fs::rename(&bad, dir.join("c\0d")),
+            ErrorKind::InvalidInput,
+            "rename between two such names",
+        )?;
+        expect_kind(
+            fs::metadata(bad.join("..").join("good")),
+            ErrorKind::InvalidInput,
+            "the name and then ..",
+        )?;
+        expect(fs::read(&good)? == b"x", "the file is as it was")
+    });
+}

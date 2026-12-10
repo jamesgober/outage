@@ -927,18 +927,24 @@ pub(crate) fn find(path: &Path) -> Option<(Arc<Disk>, Vec<String>)> {
             continue;
         };
         let mut parts: Vec<String> = Vec::new();
+        // A name with a NUL byte is no name, also when a `..` after it
+        // takes it out of the path again. The path goes to the real file
+        // system, where `std` refuses it before it asks anything.
+        let mut nul = false;
         for c in below.components() {
             match c {
-                Component::Normal(name) => parts.push(name.to_string_lossy().into_owned()),
+                Component::Normal(name) => {
+                    let name = name.to_string_lossy().into_owned();
+                    nul |= name.contains('\0');
+                    parts.push(name);
+                }
                 Component::ParentDir => {
                     let _ = parts.pop();
                 }
                 Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
             }
         }
-        // A name with a NUL byte is no name. The path goes to the real
-        // file system, where `std` refuses it before it asks anything.
-        if parts.iter().any(|part| part.contains('\0')) {
+        if nul {
             return None;
         }
         return Some((Arc::clone(disk), parts));

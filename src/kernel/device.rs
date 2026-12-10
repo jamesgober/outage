@@ -57,9 +57,34 @@ fn ids() -> Option<(u32, u32)> {
     })
 }
 
+/// Why somebody other than root and this user could put another directory
+/// in the place of one that is in the directory `meta` describes. The
+/// sticky bit (`/tmp`) counts when `sticky` says so: there only the owner
+/// moves what is there.
+fn open_to_others(meta: &std::fs::Metadata, sticky: bool) -> Option<&'static str> {
+    if meta.uid() != 0 && ids().is_none_or(|(user, _)| meta.uid() != user) {
+        return Some("which belongs to another user");
+    }
+    let mode = meta.mode();
+    if mode & 0o022 != 0 && !(sticky && mode & 0o1000 != 0) {
+        return Some("which its group or others can write to");
+    }
+    None
+}
+
+/// The work directory and the mount point, checked, as the paths root's
+/// commands are to be given: without a link on the way.
+pub(crate) fn checked(kernel: &Kernel) -> io::Result<(PathBuf, PathBuf)> {
+    Ok((
+        private_work(&kernel.work)?,
+        private_mount_point(&kernel.mount)?,
+    ))
+}
+
 /// The work directory, made if missing and checked: root is about to
 /// attach, format and mount files in it by name, so it has to be a
-/// directory nobody else can put a file or a link in.
+/// directory nobody else can put a file or a link in. Returns it without
+/// a link on the way.
 fn private_work(work: &Path) -> io::Result<PathBuf> {
     let work = std::path::absolute(work)?;
     if !work.exists() {
@@ -89,19 +114,17 @@ fn private_work(work: &Path) -> io::Result<PathBuf> {
     if meta.mode() & 0o022 != 0 {
         return refuse("can be written to by its group or by others");
     }
-    // A directory above it that others can write to lets them put another
-    // directory in its place after this check. The sticky bit (`/tmp`)
-    // stops that: only the owner moves what is there.
-    for above in work.ancestors().skip(1) {
-        let mode = std::fs::metadata(above)?.mode();
-        if mode & 0o022 != 0 && mode & 0o1000 == 0 {
-            return refuse(&format!(
-                "is under {}, which its group or others can write to",
-                above.display()
-            ));
+    // A directory above it that others can write to, or that is another
+    // user's, lets them put another directory in its place after this
+    // check. The directories are the real ones: a link on the way is
+    // followed first, so that what it points into is looked at too.
+    let real = std::fs::canonicalize(&work)?;
+    for above in real.ancestors().skip(1) {
+        if let Some(why) = open_to_others(&std::fs::metadata(above)?, true) {
+            return refuse(&format!("is under {}, {why}", above.display()));
         }
     }
-    Ok(work)
+    Ok(real)
 }
 
 /// The mount point, checked: root makes it if it is missing, mounts a file
@@ -128,21 +151,44 @@ fn private_mount_point(at: &Path) -> io::Result<PathBuf> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(e),
     };
-    // The nearest directory above it that exists: `mkdir -p` makes the rest.
-    for above in at.ancestors().skip(1) {
-        let Ok(meta) = std::fs::metadata(above) else {
-            continue;
-        };
-        let mode = meta.mode();
-        if mode & 0o022 != 0 && !(own && mode & 0o1000 != 0) {
-            return refuse(&format!(
-                "is in {}, which its group or others can write to",
-                above.display()
-            ));
+    // The nearest directory that exists, without a link on the way, and
+    // below it the names `mkdir -p` is still to make.
+    let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut real = None;
+    for there in at.ancestors() {
+        if let Ok(path) = std::fs::canonicalize(there) {
+            real = Some(path);
+            break;
         }
-        break;
+        if let Some(name) = there.file_name() {
+            missing.push(name);
+        }
     }
-    Ok(std::fs::canonicalize(&at).unwrap_or(at))
+    let Some(mut real) = real else {
+        return refuse("is under no directory that exists");
+    };
+    // Every directory above the mount point. In the nearest one the sticky
+    // bit only keeps a directory that is there and is root's or this
+    // user's: a free name in `/tmp` is anybody's.
+    let exists = missing.is_empty();
+    let above = if exists {
+        real.parent()
+    } else {
+        Some(real.as_path())
+    };
+    let mut nearest = true;
+    for dir in above.into_iter().flat_map(Path::ancestors) {
+        let sticky = !nearest || (exists && own);
+        if let Some(why) = open_to_others(&std::fs::metadata(dir)?, sticky) {
+            let how = if nearest { "is in" } else { "is under" };
+            return refuse(&format!("{how} {}, {why}", dir.display()));
+        }
+        nearest = false;
+    }
+    for name in missing.into_iter().rev() {
+        real.push(name);
+    }
+    Ok(real)
 }
 
 /// A path as `/proc/self/mounts` writes it, read back: a space, a tab, a
@@ -412,8 +458,8 @@ pub(crate) struct Device {
 
 impl Device {
     pub(crate) fn create(kernel: &Kernel) -> io::Result<Self> {
-        let work = private_work(&kernel.work)?;
-        let _ = private_mount_point(&kernel.mount)?;
+        // Both paths were checked before the kernel's settings got here.
+        let work = &kernel.work;
         free_mount_point(&kernel.mount)?;
         let data_image = work.join("outage-data.img");
         let log_image = work.join("outage-log.img");
@@ -662,6 +708,51 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
         assert_eq!(private_work(&work).unwrap(), work);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_every_directory_above_a_mount_point_is_looked_at() {
+        let dir = scratch("above");
+        let mid = dir.join("mid");
+        std::fs::create_dir(&mid).unwrap();
+        std::fs::set_permissions(&mid, std::fs::Permissions::from_mode(0o755)).unwrap();
+        private_mount_point(&mid.join("free")).unwrap();
+        // The directory two levels up is open to others: they can put
+        // another directory in the place of the one in between.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let refused = private_mount_point(&mid.join("free")).unwrap_err();
+        assert!(refused.to_string().contains("is under"), "{refused}");
+        // With the sticky bit the one in between stays this user's.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        private_mount_point(&mid.join("free")).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_a_link_on_the_way_is_followed_before_the_directories_are_looked_at() {
+        let dir = scratch("through");
+        let open = dir.join("open");
+        let real = open.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        for d in [&open, &real] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
+        // The paths that come back are the real ones.
+        let work = private_work(&dir.join("link").join("work")).unwrap();
+        assert_eq!(work, std::fs::canonicalize(&real).unwrap().join("work"));
+        let mount = private_mount_point(&dir.join("link").join("mount")).unwrap();
+        assert_eq!(mount, std::fs::canonicalize(&real).unwrap().join("mount"));
+        // By name the link is in a closed directory. What it points into
+        // is under one that is open to others.
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let refused = private_work(&dir.join("link").join("work")).unwrap_err();
+        assert!(refused.to_string().contains("is under"), "{refused}");
+        let refused = private_mount_point(&dir.join("link").join("mount")).unwrap_err();
+        assert!(refused.to_string().contains("is under"), "{refused}");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

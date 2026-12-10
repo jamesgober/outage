@@ -1908,6 +1908,18 @@ pub fn remove_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
 /// refused with [`io::ErrorKind::CrossesDevices`].
 pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> {
     let (from, to) = (from.as_ref(), to.as_ref());
+    // A name with a NUL byte is on no disk, so with one such path and one
+    // on a simulated disk the answer would be that they are on two
+    // devices. `std` says what is wrong with the name.
+    if [from, to]
+        .iter()
+        .any(|path| path.as_os_str().as_encoded_bytes().contains(&0))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file name contained an unexpected NUL byte",
+        ));
+    }
     match (disk::find(from), disk::find(to)) {
         (None, None) => std::fs::rename(from, to),
         (Some((a, from)), Some((b, to))) if Arc::ptr_eq(&a, &b) => a.rename(&from, &to),
