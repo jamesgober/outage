@@ -261,7 +261,7 @@ fn all(run: &Run, load: Load, names: &[String]) -> Result<ExitCode, String> {
             "{fs} on dm-log-writes, a device that fails after {}, {}",
             match step {
                 1 => "each acknowledgement".to_owned(),
-                n => format!("every {n}th acknowledgement"),
+                n => format!("one acknowledgement in every {n}"),
             },
             if *second {
                 "and a power cut during recovery"
