@@ -99,7 +99,9 @@ struct Sim {
     disk: Arc<Disk>,
     ino: Ino,
     is_dir: bool,
-    pos: AtomicU64,
+    /// Shared with every clone of the handle, as the file position of a
+    /// duplicated descriptor is.
+    pos: Arc<AtomicU64>,
     read: bool,
     write: bool,
     append: bool,
@@ -445,8 +447,8 @@ impl File {
         }
     }
 
-    /// A second handle to the same file. On a simulated disk the two handles
-    /// keep separate positions.
+    /// A second handle to the same file. The two share one position, as the
+    /// handles `std` gives do: a read through one moves the other.
     ///
     /// # Examples
     ///
@@ -476,7 +478,7 @@ impl File {
                 disk: Arc::clone(&s.disk),
                 ino: s.ino,
                 is_dir: s.is_dir,
-                pos: AtomicU64::new(s.pos.load(Ordering::Acquire)),
+                pos: Arc::clone(&s.pos),
                 read: s.read,
                 write: s.write,
                 append: s.append,
@@ -943,7 +945,7 @@ impl OpenOptions {
             disk,
             ino,
             is_dir,
-            pos: AtomicU64::new(0),
+            pos: Arc::new(AtomicU64::new(0)),
             read: self.read,
             write,
             append: self.append,

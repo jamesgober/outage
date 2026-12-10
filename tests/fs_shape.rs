@@ -793,3 +793,56 @@ fn test_parent_components_are_resolved_on_the_simulated_disk() {
         )
     });
 }
+
+// ----- a cloned handle ---------------------------------------------------------------
+
+/// Scans a log through a clone of its handle, then appends through the
+/// handle itself: the append lands where the scan stopped.
+fn scan_then_append(dir: &Path) -> io::Result<Vec<u8>> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+    let path = dir.join("log");
+    {
+        let mut file = fs::File::create(&path)?;
+        file.write_all(b"one\ntwo\n")?;
+        file.sync_all()?;
+    }
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+    let mut lines = 0;
+    for line in BufReader::new(file.try_clone()?).lines() {
+        let _ = line?;
+        lines += 1;
+    }
+    expect(lines == 2, "two lines were scanned")?;
+    file.write_all(b"three\n")?;
+    // A seek through a clone moves the handle too.
+    let mut clone = file.try_clone()?;
+    let _ = clone.seek(SeekFrom::Start(4))?;
+    expect(
+        file.stream_position()? == 4,
+        "the clone's seek moved the handle",
+    )?;
+    // A handle opened again by path has a position of its own.
+    let mut other = fs::File::open(&path)?;
+    expect(other.stream_position()? == 0, "a second open starts at 0")?;
+    fs::read(&path)
+}
+
+#[test]
+fn test_a_cloned_handle_on_a_real_path_shares_its_position() {
+    let scratch = Scratch::new("clone");
+    assert_eq!(
+        scan_then_append(scratch.path()).unwrap(),
+        b"one\ntwo\nthree\n"
+    );
+}
+
+#[test]
+fn test_a_cloned_handle_on_a_simulated_disk_shares_its_position() {
+    let _ = on_a_simulated_disk(|dir| {
+        let bytes = scan_then_append(dir)?;
+        expect(
+            bytes == b"one\ntwo\nthree\n",
+            "the append landed after the scan",
+        )
+    });
+}
