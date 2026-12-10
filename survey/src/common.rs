@@ -6,7 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use outage::{Acks, Budget, Error, Outage, kernel::Kernel};
+use outage::{
+    Acks, Budget, Error, Outage,
+    kernel::{Fault, Kernel},
+};
 
 /// Records each workload writes, one at a time.
 pub const RECORDS: u64 = 16;
@@ -295,7 +298,13 @@ pub enum Mode {
     Dry(PathBuf),
     /// The kernel backend: a real file system on a `dm-log-writes` device.
     /// With `second`, the recovery each crash state triggers is cut too.
-    Kernel { kernel: Kernel, second: bool },
+    /// With `faults`, the workload is run once for every so many
+    /// acknowledgements, on a device that fails right after that one.
+    Kernel {
+        kernel: Kernel,
+        second: bool,
+        faults: Option<usize>,
+    },
 }
 
 /// What a run came to.
@@ -319,7 +328,7 @@ pub enum Verdict {
 /// directory of a crash state and how many records were acknowledged.
 pub fn drive<W, C>(mode: &Mode, load: Load, workload: W, check: C) -> Verdict
 where
-    W: FnOnce(&Path, &mut dyn FnMut(u64)) -> Result<(), String>,
+    W: Fn(&Path, &mut dyn FnMut(u64)) -> Result<(), String>,
     C: Fn(&Path, usize) -> Result<(), String>,
 {
     match mode {
@@ -347,7 +356,66 @@ where
                 Err(other) => Verdict::Error(other.to_string()),
             }
         }
-        Mode::Kernel { kernel, second } => {
+        Mode::Kernel {
+            kernel,
+            second,
+            faults: Some(step),
+        } => {
+            // A store on a device that fails may return errors and must not
+            // acknowledge what it could not make durable. One run for each
+            // acknowledgement the device fails after, first with every write
+            // and flush failing, then with every request.
+            type Make = fn(usize) -> Fault;
+            let kinds: [(&str, Make); 2] = [
+                ("every write and flush fails", Fault::writes),
+                ("every request fails", Fault::everything),
+            ];
+            let (mut states, mut after_second, mut points, mut entries) = (0, 0, 0, 0);
+            for (what, make) in kinds {
+                for after in (1..=load.len() as usize).step_by((*step).max(1)) {
+                    let outage = if *second {
+                        Outage::new().recovery(Budget::new(8, 40))
+                    } else {
+                        Outage::new().without_recovery_crashes()
+                    };
+                    let result = outage.kernel(kernel.clone().fault(make(after))).run(
+                        |dir: &Path, acks: &mut Acks<u64>| workload(dir, &mut |i| acks.push(i)),
+                        |dir: &Path, acked: &[u64]| check(dir, acked.len()),
+                    );
+                    match result {
+                        Ok(report) => {
+                            states += report.states_checked;
+                            after_second += report.recovery_states_checked;
+                            points += report.crash_points;
+                            entries += report.operations;
+                        }
+                        Err(Error::Failed(failure)) => {
+                            let at = format!("{what} after acknowledgement {after}");
+                            return Verdict::Fail {
+                                message: format!("{at}: {}", failure.message()),
+                                report: format!("{at}\n{failure}"),
+                            };
+                        }
+                        Err(other) => {
+                            return Verdict::Error(format!(
+                                "{what} after acknowledgement {after}: {other}"
+                            ));
+                        }
+                    }
+                }
+            }
+            Verdict::Pass {
+                states,
+                second: after_second,
+                crash_points: points,
+                entries,
+            }
+        }
+        Mode::Kernel {
+            kernel,
+            second,
+            faults: None,
+        } => {
             let outage = match (second, load) {
                 (false, _) => Outage::new().without_recovery_crashes(),
                 (true, Load::Plain) => Outage::new(),

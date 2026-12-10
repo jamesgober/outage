@@ -4,7 +4,7 @@
 //! survey list
 //! survey dry [--load plain|churn] [TARGET...]
 //! survey kernel --fs ext4|xfs --work DIR --mount DIR [--load plain|churn]
-//!               [--tears N] [--second-crash]
+//!               [--tears N] [--second-crash] [--faults STEP]
 //!               [--show-failures | --failures FILE] [TARGET...]
 //! ```
 //!
@@ -15,7 +15,11 @@
 //! Without `--tears` and `--second-crash` a run is the one docs/SURVEY.md
 //! tabulates: every write whole or absent, one power cut. `--tears N` also
 //! cuts each write short at up to N block boundaries, and `--second-crash`
-//! cuts the recovery each crash state triggers.
+//! cuts the recovery each crash state triggers. `--faults STEP` is another
+//! run altogether: the workload once for every STEPth acknowledgement, on a
+//! device that fails right after it, first every write and flush and then
+//! every request. A store there may return errors; it must not acknowledge
+//! what it could not make durable.
 //!
 //! `kernel` needs Linux, root or passwordless `sudo`, and the
 //! `dm-log-writes` module. Each target runs in a process of its own, one
@@ -53,7 +57,7 @@ fn main() -> ExitCode {
         _ => Err(
             "usage: survey list | dry [--load plain|churn] [TARGET...] | \
              kernel --fs ext4|xfs --work DIR --mount DIR [--load plain|churn] \
-             [--tears N] [--second-crash] \
+             [--tears N] [--second-crash] [--faults STEP] \
              [--show-failures | --failures FILE] [TARGET...]"
                 .to_owned(),
         ),
@@ -82,6 +86,8 @@ enum Run {
         tears: usize,
         /// Whether recovery is cut by a second power cut.
         second: bool,
+        /// A device that fails after every so many acknowledgements.
+        faults: Option<usize>,
     },
 }
 
@@ -115,6 +121,7 @@ fn kernel(args: &[String]) -> Result<ExitCode, String> {
     let mut failures = None;
     let mut load = Load::Plain;
     let (mut tears, mut second) = (0, false);
+    let mut faults = None;
     let mut names = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -126,6 +133,14 @@ fn kernel(args: &[String]) -> Result<ExitCode, String> {
                     .ok_or("--tears takes a number")?;
             }
             "--second-crash" => second = true,
+            "--faults" => {
+                faults = Some(
+                    args.next()
+                        .and_then(|n| n.parse().ok())
+                        .filter(|n| *n > 0)
+                        .ok_or("--faults takes a step of 1 or more")?,
+                );
+            }
             "--fs" => fs = args.next().cloned(),
             "--work" => work = args.next().cloned(),
             "--mount" => mount = args.next().cloned(),
@@ -143,6 +158,7 @@ fn kernel(args: &[String]) -> Result<ExitCode, String> {
         failures,
         tears,
         second,
+        faults,
     };
     all(&run, load, &names)
 }
@@ -179,17 +195,34 @@ fn all(run: &Run, load: Load, names: &[String]) -> Result<ExitCode, String> {
                 mount,
                 tears,
                 second,
+                faults,
                 ..
             } => {
                 let _ = command.args(["kernel", fs, work, mount]);
                 let _ = command.arg(tears.to_string()).arg(second.to_string());
+                let _ = command.arg(faults.unwrap_or(0).to_string());
             }
         }
         eprintln!("running a target ({} of {})", rows.len() + 1, chosen.len());
         let output = command.output().map_err(|e| e.to_string())?;
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
-        rows.push((*target, parse(&text)));
+        let verdict = match (parse(&text), run) {
+            // On a device that fails, a store that panics or never returns
+            // is a result about the store, not about the run: it is kept
+            // with the failures and out of the log.
+            (
+                Verdict::Error(e),
+                Run::Kernel {
+                    faults: Some(_), ..
+                },
+            ) => Verdict::Fail {
+                message: format!("no verdict on a device that fails: {e}"),
+                report: text.clone(),
+            },
+            (verdict, _) => verdict,
+        };
+        rows.push((*target, verdict));
     }
 
     // A failure docs/SURVEY.md already describes is printed like a pass: it
@@ -219,6 +252,23 @@ fn all(run: &Run, load: Load, names: &[String]) -> Result<ExitCode, String> {
     };
     let what = match run {
         Run::Dry => "no power cut, a plain directory".to_owned(),
+        Run::Kernel {
+            fs,
+            second,
+            faults: Some(step),
+            ..
+        } => format!(
+            "{fs} on dm-log-writes, a device that fails after {}, {}",
+            match step {
+                1 => "each acknowledgement".to_owned(),
+                n => format!("every {n}th acknowledgement"),
+            },
+            if *second {
+                "and a power cut during recovery"
+            } else {
+                "one power cut"
+            }
+        ),
         Run::Kernel {
             fs, tears, second, ..
         } => format!(
@@ -347,6 +397,10 @@ fn one(args: &[String]) -> Result<ExitCode, String> {
             let mount = args.get(4).ok_or("one: no mount point")?;
             let tears = args.get(5).and_then(|n| n.parse().ok()).unwrap_or(0);
             let second = args.get(6).is_some_and(|s| s == "true");
+            let faults = args
+                .get(7)
+                .and_then(|n| n.parse().ok())
+                .filter(|n: &usize| *n > 0);
             let kernel = Kernel::new(work.join(target.id), mount)
                 .file_system(fs)
                 .size(512 << 20)
@@ -360,6 +414,7 @@ fn one(args: &[String]) -> Result<ExitCode, String> {
                     Load::Churn => kernel.subsets(4),
                 },
                 second,
+                faults,
             }
         }
         other => return Err(format!("one: unknown mode {other:?}")),

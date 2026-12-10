@@ -24,6 +24,10 @@ on:
         type: boolean
         required: false
         default: false
+      faults:
+        description: "A device that fails after every Nth acknowledgement (empty: a power cut only)"
+        required: false
+        default: ""
   schedule:
     - cron: "17 5 * * 1"
 
@@ -92,6 +96,7 @@ jobs:
           TARGETS: ${{ inputs.targets }}
           TEARS: ${{ inputs.tears || '0' }}
           SECOND: ${{ inputs.second && '--second-crash' || '' }}
+          FAULTS: ${{ inputs.faults && format('--faults {0}', inputs.faults) || '' }}
         run: |
           set -uo pipefail
           sudo mkdir -p /mnt/outage
@@ -102,7 +107,7 @@ jobs:
             --work "$RUNNER_TEMP/survey" \
             --mount /mnt/outage \
             --failures "$RUNNER_TEMP/failures.txt" \
-            --tears "$TEARS" $SECOND \
+            --tears "$TEARS" $SECOND $FAULTS \
             $TARGETS | tee "$RUNNER_TEMP/result.md"
           status=${PIPESTATUS[0]}
           {
