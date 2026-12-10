@@ -19,11 +19,12 @@
 
 The kernel backend runs code as it is: nothing in it is replaced, so it can be pointed at a storage crate straight from crates.io. This page is what happened when it was pointed at nine of them, ten configurations in all.
 
-Nine configurations pass. One fails, and reproduces a report that has been open against that crate since 2023. Both kinds of result are given in the same detail, and both are small: one plain workload per crate, one kernel, two file systems. Read [what a pass means](#what-a-pass-means-and-what-it-does-not) before quoting either.
+Nine configurations pass. One fails, and reproduces a report that has been open against that crate since 2023. Both kinds of result are given in the same detail, and both are small: one plain workload per crate and one larger one, one kernel, two file systems. Read [what a pass means](#what-a-pass-means-and-what-it-does-not) before quoting either.
 
 - [Results](#results)
 - [sled 0.34.7](#sled-0347)
 - [What each workload does](#what-each-workload-does)
+- [The larger workload](#the-larger-workload)
 - [The rule](#the-rule)
 - [The states checked](#the-states-checked)
 - [What a pass means, and what it does not](#what-a-pass-means-and-what-it-does-not)
@@ -100,6 +101,42 @@ A record is 64 to 6,063 bytes that say which record they are; the longer ones sp
 | emdb | a key and a value | `flush()` | [emdb.rs](../survey/src/targets/emdb.rs) |
 
 SQLite is the library bundled by rusqlite, built with rusqlite's defaults.
+
+## The larger workload
+
+Sixteen records written once each leave most of a storage crate unused. The second workload, `--load churn`, is 96 steps over 24 keys: a value written, written again, and every sixth step a delete. A value is 64 to 6,063 bytes, and every eighth step writes 40,000 to 48,999. Each step is made durable and acknowledged before the next, as in the plain workload. Half-way, before step 48, the crate's own housekeeping runs where it has a call for it:
+
+| Target | Half-way |
+|---|---|
+| redb | `Database::compact` |
+| fjall | nothing asked for |
+| okaywal | nothing; 96 entries, checkpointing left off as in the plain workload |
+| SQLite, rollback journal | `VACUUM` |
+| SQLite, write-ahead log | `PRAGMA wal_checkpoint(TRUNCATE)` |
+| wal-db | nothing; 96 records over 16 KiB segments |
+| lsm-db | `Lsm::flush`, the write buffer to a run |
+| page-db | nothing; twelve pages rewritten in place, a sync after each |
+| emdb | `Emdb::compact` |
+
+The rule is the plain one carried over to updates and deletes: after a crash a key holds the value of its last acknowledged step, or of the step that was running; a key whose delete was acknowledged is gone; nothing reads back that was never written. For the two logs it is the plain rule on 96 records.
+
+sled 0.34.7 is not run under it. It fails the plain workload at the first record, and a longer run would say the same thing again.
+
+One run, on GitHub's `ubuntu-26.04` runner, kernel `7.0.0-1020-azure`, Rust 1.100.1: [run 48429690521](https://github.com/jamesgober/outage/actions/runs/48429690521), 2026-12-10. Whole writes, one power cut, at most 4 subsets of each run of cached writes (the plain run takes 16; the larger workload has several times the log).
+
+| Crate | Version | ext4 | XFS |
+|---|---|---|---|
+| redb | 5.0.1 | passes: 1,437 at 987 | passes: 1,278 at 860 |
+| fjall | 3.1.13 | passes: 1,079 at 695 | passes: 516 at 456 |
+| okaywal | 0.3.1 | passes: 313 at 309 | passes: 311 at 307 |
+| SQLite, rollback journal | 3.54.1, through rusqlite 0.43.0 | passes: 4,055 at 2,803 | passes: 1,557 at 1,261 |
+| SQLite, write-ahead log | 3.54.1, through rusqlite 0.43.0 | passes: 1,411 at 1,011 | passes: 711 at 511 |
+| wal-db | 1.4.1 | passes: 1,863 at 1,247 | passes: 744 at 646 |
+| lsm-db | 1.10.0 | passes: 1,287 at 863 | passes: 579 at 475 |
+| page-db | 1.1.0 | passes: 440 at 390 | passes: 322 at 318 |
+| emdb | 1.1.0 | passes: 1,216 at 820 | passes: 564 at 458 |
+
+Nine of nine pass on both file systems. [What a pass means](#what-a-pass-means-and-what-it-does-not) holds here as it does above: it is one workload, with one writer, and a pass says the crate kept its word on the states this run reached.
 
 ## The rule
 

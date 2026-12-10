@@ -39,7 +39,8 @@ whole API before it is frozen.
 - A second, larger workload in the survey (`--load churn`): 96 steps over
   24 keys, with values written again and deleted, some of 40 KiB and more,
   and the crate's own housekeeping run half-way where it has a call for
-  it.
+  it. Nine of nine configurations pass it on ext4 and on XFS; the table
+  is in `docs/SURVEY.md`.
 - `benches/states.rs`: crash states checked per second against the size of
   the store, the length of the workload and the bytes not yet synced.
   `cargo bench --bench states` runs it.
