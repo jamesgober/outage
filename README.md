@@ -106,7 +106,7 @@ outage goes into the crate under test behind a cfg, so that a normal build does 
 
 ```toml
 [target.'cfg(outage)'.dependencies]
-outage = "0.5"
+outage = "0.9"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)'] }
@@ -331,7 +331,7 @@ Whatever the kernel and the file system did. The states are the device after eve
 
 ## **Status**
 
-**Current Version:** `0.5.0`. Every public name was read again for this version, and the ones that changed are in the [release notes](docs/release/v0.5.0.md). They are meant to stay until `1.0.0`: the [API reference](docs/API.md#what-is-settled) says which, and [what 1.0 would freeze](docs/STABILITY-1.0.md) lists what is still open.
+**Current Version:** `0.9.0`, the beta. Every public name was read again for this version, and the ones that changed are in the [release notes](docs/release/v0.9.0.md). From here to `1.0.0` the API changes only for a defect: the [API reference](docs/API.md#what-is-settled) says which, and [what 1.0 would freeze](docs/STABILITY-1.0.md) lists what is still open.
 
 **What has been run, and where** (as of this version):
 - **In-process backend, failpoints, `outage::fs`**: CI runs the test suite on Linux, macOS and Windows, each with stable Rust (1.100 when this was written) and with 1.85, and runs the in-process tests under Miri on Linux.

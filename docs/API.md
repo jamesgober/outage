@@ -17,7 +17,7 @@
 
 <br>
 
-Version 0.5.0. Pre-1.0. The names on this page were read again for 0.5 and are meant to stay: see [What is settled](#what-is-settled).
+Version 0.9.0, the beta. The names on this page were read again for 0.9 and are meant to stay: see [What is settled](#what-is-settled).
 
 ## Table of Contents
 
@@ -78,10 +78,10 @@ The three names that were open:
 
 Settled does not mean closed. Methods can be added. `Report` can gain fields, and `Error`, `Names`, `FileSystem`, `When` and `Action` can gain variants: all of them are `#[non_exhaustive]`.
 
-The last two lines of that list were open until 0.5. What settling them changed:
+The last two lines of that list were open until 0.9. What settling them changed:
 
 - **The kernel pieces.** `kernel::subsets`, the function that picks which cached writes a state keeps, is no longer public: `Kernel::subsets` and `Replayer::subsets` set its cap, and nothing outside the crate had a reason to call it. `Log::open` takes any path type, like every other function here. The `Replayer` gives the states of one crash; a second crash and a failing device need the devices `Kernel` sets up, and stay there.
-- **Failpoints.** 0.5 gave them their first real job: failing a sync part-way through a workload, for the rule about what a failed sync leaves behind. Two things came out of that. Points are now quiet while the check runs: a scope armed around a run used to fire inside the check as well, on whichever crash state happened to reach the count. And the parts nothing used are gone: `Action::Panic` (a workload that panics is not a crash state here) and the `failpoint!` macro (it was `hit(name)?`).
+- **Failpoints.** 0.9 gave them their first real job: failing a sync part-way through a workload, for the rule about what a failed sync leaves behind. Two things came out of that. Points are now quiet while the check runs: a scope armed around a run used to fire inside the check as well, on whichever crash state happened to reach the count. And the parts nothing used are gone: `Action::Panic` (a workload that panics is not a crash state here) and the `failpoint!` macro (it was `hit(name)?`).
 
 ---
 

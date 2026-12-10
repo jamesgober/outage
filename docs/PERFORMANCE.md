@@ -37,7 +37,7 @@ cargo bench --bench states -- 1 16 64 256 1024    # store sizes in MiB
 
 `benches/states.rs` is a plain program with no harness. It prints wall-clock time for whole runs of `Outage::run`, the workload and the check included.
 
-The numbers below are the middle one of three runs on 2026-12-09: an AMD Ryzen 9 9950X3D, 128 GB of memory, Windows 11, Rust 1.100, the release profile. A run uses one thread. The machine was doing other work at the time, and the three runs agreed to within a few percent.
+The numbers below are the middle one of three runs on 2026-12-10: an AMD Ryzen 9 9950X3D, 128 GB of memory, Windows 11, Rust 1.100, the release profile. A run uses one thread. The machine was doing other work at the time, and the three runs agreed to within a few percent.
 
 ## In-process backend
 
@@ -47,10 +47,10 @@ The workload writes the store's size to one file and syncs it, then appends 64 r
 
 | Store | States | Check reads the records | Check reads the whole file |
 |---|---|---|---|
-| 1 MiB | 1,870 | 44,805 states a second | 4,956 states a second |
-| 16 MiB | 1,867 | 29,054 | 2,007 |
-| 64 MiB | 1,872 | 12,861 | 421 |
-| 256 MiB | 1,869 | 3,906 | 102 |
+| 1 MiB | 1,870 | 44,955 states a second | 5,653 states a second |
+| 16 MiB | 1,867 | 29,419 | 2,048 |
+| 64 MiB | 1,872 | 13,254 | 431 |
+| 256 MiB | 1,869 | 3,831 | 108 |
 
 Synced data is not copied for a state: a file is held in 64 KiB pieces, in groups of 64, and a state shares every piece and every group it did not change. The times are for the whole run, so the larger rows also carry the workload writing the store once. With the check that reads the records, a run at 256 MiB comes to 0.26 ms a state against 0.02 ms at 1 MiB. A check that reads the whole store pays for the reading, 10 ms a state at 256 MiB, and that is the check's own time.
 
@@ -60,10 +60,10 @@ A 1 MiB store, then the given number of 2 KiB records, each synced and acknowled
 
 | Records | States checked | Seconds | States a second |
 |---|---|---|---|
-| 64 | 1,870 | 0.04 | 44,706 |
-| 256 | 7,509 | 0.25 | 30,309 |
-| 1,024 | 19,999 | 1.51 | 13,216 |
-| 4,096 | 19,999 | 5.30 | 3,774 |
+| 64 | 1,870 | 0.04 | 44,579 |
+| 256 | 7,509 | 0.25 | 30,274 |
+| 1,024 | 19,999 | 1.53 | 13,089 |
+| 4,096 | 19,999 | 5.28 | 3,791 |
 
 The last two rows stop at the default total of 20,000 checks, spread over the whole workload. The rate falls because the check reads more records as the file grows, not because a state costs more to build.
 
@@ -73,9 +73,9 @@ One write of the given size, never synced, and 200 states asked for at the crash
 
 | Unsynced | Time for one state |
 |---|---|
-| 1 MiB | 0.83 ms |
-| 8 MiB | 4.63 ms |
-| 32 MiB | 17.19 ms |
+| 1 MiB | 0.85 ms |
+| 8 MiB | 4.76 ms |
+| 32 MiB | 17.18 ms |
 
 This is the one cost that is the model's own. Every block that is pending is a choice, and a state is built from those choices, so a state costs about half a millisecond for each MiB that is pending at the crash point. A store that syncs every few kilobytes never sees it. A store that writes tens of megabytes between syncs gets some dozens of states a second, and the default budget of 20,000 checks then takes minutes.
 

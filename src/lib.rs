@@ -83,7 +83,7 @@
 //!
 //! ```toml
 //! [target.'cfg(outage)'.dependencies]
-//! outage = "0.5"
+//! outage = "0.9"
 //!
 //! [lints.rust]
 //! unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)'] }

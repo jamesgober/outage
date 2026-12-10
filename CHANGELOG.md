@@ -7,11 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-12-10
+## [0.9.0] - 2026-12-10
 
-Four more things the in-process model can do to a store, files that no
-longer cost their whole size at every crash state, and a pass over the
-whole API before it is frozen.
+The beta. Four more things the in-process model can do to a store, files
+that no longer cost their whole size at every crash state, and a pass
+over the whole API before it is frozen. From here to 1.0 the API changes
+only for a defect; `docs/STABILITY-1.0.md` lists what 1.0 would freeze and
+what is still open. The numbers 0.5 to 0.8 were not used.
 
 ### Added
 
@@ -118,7 +120,7 @@ whole API before it is frozen.
 - File contents on the simulated disk are kept in 64 KiB pieces, in groups
   of 64, that crash states share. A state costs what it changes, not the
   size of its files. On my machine a store of 64 MiB went from 6 states a
-  second to 421 with a check that reads the whole file, and to 12,861 with
+  second to 431 with a check that reads the whole file, and to 13,254 with
   a check that reads the tail of it. `docs/PERFORMANCE.md` has the tables.
 - A state's files are built in runs of neighbouring blocks that kept the
   same operations, not block by block. With 8 MiB pending at a crash point
@@ -411,7 +413,8 @@ The API was read again next to two real uses, `cases/wal-db` and the new
   operation.
 - Examples `quick_start` and `planted_bugs`.
 
-[Unreleased]: https://github.com/jamesgober/outage/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/jamesgober/outage/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/jamesgober/outage/compare/v0.4.0...v0.9.0
 [0.4.0]: https://github.com/jamesgober/outage/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jamesgober/outage/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/jamesgober/outage/compare/v0.1.0...v0.2.0
