@@ -1,4 +1,4 @@
-# Reruns one finding against the wal-db releases it is about. Not part of
+# Reruns three findings against the wal-db releases they are about. Not part of
 # the outage crate: `cargo run --manifest-path cases/wal-db/Cargo.toml`.
 [package]
 name = "wal-db-case"

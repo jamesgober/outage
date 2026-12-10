@@ -89,7 +89,7 @@ A test written against the kernel backend compiles everywhere. Off Linux `Outage
 | Unit, integration and documentation tests | Linux, macOS and Windows, each on stable Rust and on 1.85 |
 | The in-process tests under Miri | Linux |
 | The kernel backend end to end, with torn writes, a second crash and a failing device | Linux, ext4 and XFS, on GitHub's Ubuntu runner |
-| The wal-db case | Linux, macOS and Windows |
+| The wal-db case | Linux, macOS and Windows; its third finding on Linux and macOS |
 | The store-io case with no power cut | Linux, macOS and Windows |
 | The store-io case on the kernel backend | Linux, ext4 and XFS |
 | The store-io case on a device that fails | Linux, ext4 and XFS |

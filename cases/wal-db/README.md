@@ -1,17 +1,18 @@
-# wal-db: two findings, rerun against the releases they are about
+# wal-db: three findings, rerun against the releases they are about
 
-Two findings outage made in [wal-db](https://crates.io/crates/wal-db), my own write-ahead log, each rerun here against the release that had it and the release that fixed it. All four releases come from crates.io, pinned by version.
+Three findings outage made in [wal-db](https://crates.io/crates/wal-db), my own write-ahead log, each rerun here against the release that had it and the release that fixed it. All five releases come from crates.io, pinned by version.
 
 | Finding | Has it | Fixed in |
 |---|---|---|
 | [A truncation that no flush made durable](#a-truncation-that-no-flush-made-durable) | 1.4.0 | 1.4.1 |
 | [Records acknowledged after a failed sync](#records-acknowledged-after-a-failed-sync) | 1.5.0 | 1.6.0 |
+| [A log directory whose name no sync flushed](#a-log-directory-whose-name-no-sync-flushed) | 1.6.0 | 1.6.1 |
 
 ```bash
 cargo run --manifest-path cases/wal-db/Cargo.toml
 ```
 
-It needs `cargo`, `git` (for `git apply`) and the network the first time. It takes a few minutes, most of it compiling.
+It needs `cargo`, `git` (for `git apply`) and the network the first time. It takes a few minutes, most of it compiling. The third finding is on wal-db's Unix code path, which only compiles on a Unix host: on Windows the command reruns the first two and says it left the third out.
 
 ## A truncation that no flush made durable
 
@@ -98,6 +99,60 @@ The rule itself is what Linux is known to do after a failed flush, and outage's 
 
 It is also narrow. A sync has to fail, and the log has to be opened again before the machine restarts; a restart in between clears the cache and the open reads the disk. The test fails a sync only once the log exists and holds one durable record, and it fails one sync per run.
 
+## A log directory whose name no sync flushed
+
+### What it shows
+
+A segmented log lives in a directory, and `open_segmented` makes that directory when it is missing, along with any directory missing above it. On Unix a new directory's name is kept in the directory that holds it, and all POSIX promises is that the name is durable once that directory has been flushed. A record is no more durable than the path to it.
+
+In 1.6.0 `sync` flushed the directory that holds the log directory on one handle only: the one whose open had made the log directory. That left two ways to an unflushed name.
+
+- **An open that failed.** The open makes the directory and then fails, here at its first sync. The caller opens again. That open finds the directory in place, so no sync of its handle ever flushes the directory's name.
+- **A directory made above the log.** `open_segmented("data/log")` with `data` missing makes both. `sync` flushed `data`, which holds the name of `log`. Nothing flushed the directory that holds the name of `data`, and nothing had to fail for that.
+
+Either way records were appended, synced and acknowledged in a directory that a power cut could still take away whole.
+
+outage's strict rule for names is the POSIX one: a name is durable when its directory is synced, and not before. The test runs both workloads under it, three records each, with a power cut tried at every point. On 1.6.0 both lose the log at the first acknowledgement. The open that failed:
+
+```text
+outage: a crash state fails the check
+  the check said:  1 record was acknowledged and 0 came back
+  crash point:     just after operation 13 of 20 (ack #0)
+  acknowledged:    1 before the crash
+  rules:           512-byte blocks; a name is durable when its directory is synced
+  the crash took:
+    - operation 0: mkdir log (the name change did not reach the disk)
+  recorded operations up to the crash:
+       0  mkdir log                                    pending, LOST
+       1  create log/meta.tmp                          durable
+       2  write log/meta.tmp @0 +20                    dropped by the failed sync
+       3  sync log/meta.tmp, which FAILED              <- the first open returns an error
+       4  truncate log/meta.tmp to 0                   durable
+       5  write log/meta.tmp @0 +20                    durable
+       6  sync log/meta.tmp
+       7  rename log/meta.tmp to log/meta              durable
+       8  sync directory log
+       9  create log/00000000000000000000.wal          durable
+      10  write log/00000000000000000000.wal @0 +48    durable
+      11  sync directory log
+      12  sync log/00000000000000000000.wal
+      13  ack #0        <- append_and_sync returned Ok for the first record
+```
+
+Everything inside `log` was flushed, and `log` itself was not: no operation in the list syncs the directory it is in. With a directory made above the log the report has the same shape. `data/log` and `data` are both synced, and the crash takes `mkdir data`.
+
+1.6.1 has a fix for each, in its notes under "The name of a segmented log's directory could be left unflushed." and "Directories made above the log directory were never flushed." The first sync of every open now flushes the directory that holds the log directory, whichever open made it, and an open flushes the name of every directory it makes above the log before it does anything else that can fail. The same test passes every state of the model on 1.6.1, including every second crash during recovery.
+
+### What it does not show
+
+**That a log is lost on a real disk.** This was shown on outage's in-process backend and nowhere else, under the strict rule. The rule is what POSIX promises and no more. wal-db was not run for this on outage's kernel backend or on any real file system, not ext4, not XFS, not APFS, and nobody cut power. wal-db's 1.6.1 notes state the same limit, and add that ext4 and XFS are known to put a new directory's entry on disk along with the flush of a file inside it, which would hide the gap there. That was not tested here either.
+
+In the first workload no device failed: a failpoint made the first `sync` call of the first open return an error.
+
+It is also narrow. Segmented logs only, and the Unix code path only: on Windows wal-db flushes no directory at all, which it documents, so this finding has no rows for that code path. It takes an open that fails after it has made the directory, or a log opened under a directory that does not exist yet. A log whose directories were all there and flushed before the first open is not touched by it.
+
+One case stays with the caller, and wal-db's docs say so: a process that stops between making a directory above the log directory and flushing its name leaves that name unflushed, and a later open cannot tell. The test does not run that case.
+
 ## The result
 
 | Finding | wal-db | Code path | Name rule | Outcome |
@@ -112,6 +167,8 @@ It is also narrow. A sync has to fail, and the log has to be opened again before
 | failed sync | 1.6.0 | Windows | ordered | passes, every state of the model |
 | failed sync | 1.5.0 | Unix | strict | **fails**: 4 records were acknowledged and 2 came back |
 | failed sync | 1.6.0 | Unix | strict | passes, every state of the model |
+| log directory | 1.6.0 | Unix | strict | **fails**: 1 record was acknowledged and 0 came back, in both workloads |
+| log directory | 1.6.1 | Unix | strict | passes, every state of the model |
 
 The runner prints this table from what it measured and exits 1 if any row differs.
 
@@ -119,21 +176,23 @@ The runner prints this table from what it measured and exits 1 if any row differ
 
 **The Unix rows.** On Linux and macOS wal-db flushes the directory after a removal, and that flush covers the cut: 1.4.0 passes under the strict rule. The failed sync is not about names, and 1.5.0 fails there as it does on the Windows path. The Unix code path only compiles on a Unix host, so the runner adds these four rows there and leaves them out on Windows.
 
+**The log-directory rows.** They are Unix rows too, and the only ones this finding has: there is no directory flush on the Windows path to get wrong. On a Windows host the runner runs nothing of this finding and prints that it left it out.
+
 ## How it is run
 
 `src/main.rs` does four things per version, and prints each:
 
-1. **Fetches the release.** A throwaway crate pins `wal-db = "=1.4.0"` (then the other three), `cargo fetch` downloads it, and `cargo metadata` says where cargo unpacked it.
-2. **Copies it and applies the seam.** `seam-1.4.0.diff`, `seam-1.4.1.diff`, `seam-1.5.0.diff` and `seam-1.6.0.diff` are the whole change, and they change the same lines in every version:
+1. **Fetches the release.** A throwaway crate pins `wal-db = "=1.4.0"` (then the other four), `cargo fetch` downloads it, and `cargo metadata` says where cargo unpacked it.
+2. **Copies it and applies the seam.** `seam-1.4.0.diff`, `seam-1.4.1.diff`, `seam-1.5.0.diff`, `seam-1.6.0.diff` and `seam-1.6.1.diff` are the whole change, and they change the same lines in every version:
    - two imports: `std::fs` becomes `outage::fs` under `cfg(outage)`;
-   - one `dir.is_dir()` becomes `fs::metadata(&dir)`, because `Path::is_dir` calls `std::fs` directly and would not see the simulated disk;
+   - one `dir.is_dir()` becomes `fs::metadata(&dir)`, because `Path::is_dir` calls `std::fs` directly and would not see the simulated disk (1.6.1 no longer has that line, so its seam is the other three changes);
    - the `cfg` on wal-db's two `sync_dir` functions gains a `windows_path` switch, so the Windows side (which does nothing) can be compiled on any host;
    - the manifest gains the `outage` dependency under `cfg(outage)`.
 
    Nothing else in wal-db is touched. A simulated disk can only see file calls that are routed to it, so some patch of this kind is needed for any crate that does not have the import swap built in.
 3. **Generates a test crate** that depends on the copy and holds the finding's test. Its manifest points `outage` at this repository.
-4. **Runs the test** with `RUSTFLAGS="--cfg outage --cfg windows_path"`, and on a Unix host once more without `windows_path` under the strict rule.
+4. **Runs the test** with `RUSTFLAGS="--cfg outage --cfg windows_path"`, and on a Unix host once more without `windows_path` under the strict rule. The third finding is run the second way only.
 
 Everything generated goes to `cases/wal-db/work/`, or to the directory given as the first argument.
 
-`boundary.rs` is the first finding's test: six records appended and synced, a `truncate_after` on the boundary, a check that reopens the log. `failed_sync.rs` is the second's: six records appended and synced, one sync of the run failing, the log opened again, and a check that reopens it and counts the records. Both ask for every state of the model and every second crash during recovery, so a pass is a pass over all of them.
+`boundary.rs` is the first finding's test: six records appended and synced, a `truncate_after` on the boundary, a check that reopens the log. `failed_sync.rs` is the second's: six records appended and synced, one sync of the run failing, the log opened again, and a check that reopens it and counts the records. `log_dir.rs` is the third's: the two workloads above, three records each, and the same check. All three ask for every state of the model and every second crash during recovery, so a pass is a pass over all of them.

@@ -1,0 +1,74 @@
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -179,6 +179,9 @@
+ [dev-dependencies.tempfile]
+ version = "3"
+ 
++[target."cfg(outage)".dependencies.outage]
++version = "0.9"
++
+ [target."cfg(loom)".dependencies.loom]
+ version = "0.7"
+ 
+@@ -188,7 +191,7 @@
+ [lints.rust.unexpected_cfgs]
+ level = "warn"
+ priority = 0
+-check-cfg = ["cfg(loom)"]
++check-cfg = ["cfg(loom)", "cfg(outage)", "cfg(windows_path)"]
+ 
+ [profile.release]
+ opt-level = 3
+diff -ruN a/src/segment.rs b/src/segment.rs
+--- a/src/segment.rs
++++ b/src/segment.rs
+@@ -14,10 +14,13 @@
+ //! bytes spread across `00000000000000000000.wal`, `00000000000000000001.wal`,
+ //! and so on inside a directory.
+ 
++#[cfg(outage)]
++use outage::fs::{self, File, OpenOptions};
++#[cfg(not(outage))]
++use std::fs::{self, File, OpenOptions};
+ use std::{
+     collections::HashMap,
+     ffi::OsStr,
+-    fs::{self, File, OpenOptions},
+     io,
+     path::{Path, PathBuf},
+     sync::{
+diff -ruN a/src/store.rs b/src/store.rs
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -9,8 +9,11 @@
+ //! a file; a custom implementation could put the log on any byte-addressable,
+ //! appendable medium.
+ 
++#[cfg(outage)]
++use outage::fs::{File, OpenOptions};
++#[cfg(not(outage))]
++use std::fs::{File, OpenOptions};
+ use std::{
+-    fs::{File, OpenOptions},
+     io,
+     path::{Path, PathBuf},
+     sync::{
+@@ -446,7 +449,7 @@
+ /// I/O error is returned. Plain `fsync` on macOS, where `F_FULLFSYNC` is not
+ /// dependable on a directory; callers flush the directory first, so the file
+ /// flush that follows empties the drive's write cache behind it.
+-#[cfg(unix)]
++#[cfg(all(unix, not(windows_path)))]
+ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+     #[cfg(test)]
+     dir_flushes::note(dir);
+@@ -473,7 +476,7 @@
+ /// is not durable the moment the call returns. Nothing may rest on such a
+ /// change alone: whatever has to survive a power loss is carried by the flush
+ /// of a file (see `SegmentedStore::truncate`).
+-#[cfg(not(unix))]
++#[cfg(any(not(unix), windows_path))]
+ pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
+     #[cfg(test)]
+     dir_flushes::note(_dir);

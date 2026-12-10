@@ -206,11 +206,12 @@ jobs:
             ${{ runner.temp }}/outage/**/outage-log.img
           if-no-files-found: ignore
 
-  # The worked example in cases/wal-db: wal-db 1.4.0, 1.4.1, 1.5.0 and 1.6.0
-  # from crates.io, each patched to do its file calls through outage::fs.
-  # Two findings, each run against the release that had it and the release
-  # that fixed it. The runner exits 1 unless every outcome is the one the
-  # folder's README states (1.4.0 and 1.5.0 fail, 1.4.1 and 1.6.0 pass).
+  # The worked example in cases/wal-db: wal-db 1.4.0, 1.4.1, 1.5.0, 1.6.0 and
+  # 1.6.1 from crates.io, each patched to do its file calls through
+  # outage::fs. Three findings, each run against the release that had it and
+  # the release that fixed it. The third is on the Unix code path alone, so
+  # the Windows job leaves it out. The runner exits 1 unless every outcome
+  # is the one the folder's README states.
   case:
     name: Case (wal-db, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A third finding in `cases/wal-db`, rerun by the same command against
+  wal-db 1.6.0 and 1.6.1 from crates.io. In 1.6.0 on Unix, the name of a
+  segmented log's directory could be left unflushed: after an open that
+  failed and a second one, or under a directory the open had to make above
+  the log, one record was acknowledged and none came back. 1.6.1 passes
+  every state. It was shown on the in-process backend under the strict name
+  rule, which is what POSIX promises, and on no real file system. It is on
+  wal-db's Unix code path alone, so on a Windows host the command leaves it
+  out and says so.
+
 ### Changed
 
 - `examples/planted_bugs.rs` also runs the log that ignores a failed sync,

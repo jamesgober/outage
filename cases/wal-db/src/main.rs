@@ -1,7 +1,8 @@
-//! Reruns two findings against the wal-db releases they are about, all
+//! Reruns three findings against the wal-db releases they are about, all
 //! taken from crates.io: a truncation that no flush made durable (1.4.0,
-//! fixed in 1.4.1) and records acknowledged after a failed sync (1.5.0,
-//! fixed in 1.6.0).
+//! fixed in 1.4.1), records acknowledged after a failed sync (1.5.0, fixed
+//! in 1.6.0), and a log directory whose name no sync flushed (1.6.0, fixed
+//! in 1.6.1).
 //!
 //! ```text
 //! cargo run --manifest-path cases/wal-db/Cargo.toml
@@ -13,7 +14,7 @@
 //! 2. copies cargo's unpacked source and applies `seam-<version>.diff` to
 //!    the copy, which routes wal-db's file calls through `outage::fs`,
 //! 3. generates a small crate that depends on the copy and holds the
-//!    finding's test (`boundary.rs` or `failed_sync.rs`),
+//!    finding's test (`boundary.rs`, `failed_sync.rs` or `log_dir.rs`),
 //! 4. runs that test and prints what outage reported.
 //!
 //! It exits 0 when the outcomes are the ones the README of this folder
@@ -36,19 +37,21 @@ struct Finding {
     broken: &'static str,
     /// The release that fixed it.
     fixed: &'static str,
-    /// The name rules to run the Windows code path under.
-    windows_rules: &'static str,
+    /// The name rules to run the Windows code path under. `None` for a
+    /// finding that code path has no part in: it is then run on a Unix host
+    /// alone.
+    windows_rules: Option<&'static str>,
     /// Whether the Unix code path has it too.
     on_unix: bool,
 }
 
-const FINDINGS: [Finding; 2] = [
+const FINDINGS: [Finding; 3] = [
     Finding {
         name: "truncate_after",
         test: "boundary",
         broken: "1.4.0",
         fixed: "1.4.1",
-        windows_rules: "ordered,strict",
+        windows_rules: Some("ordered,strict"),
         // On Unix wal-db flushes the directory, and that covers the cut.
         on_unix: false,
     },
@@ -57,7 +60,17 @@ const FINDINGS: [Finding; 2] = [
         test: "failed_sync",
         broken: "1.5.0",
         fixed: "1.6.0",
-        windows_rules: "ordered",
+        windows_rules: Some("ordered"),
+        on_unix: true,
+    },
+    Finding {
+        name: "log directory",
+        test: "log_dir",
+        broken: "1.6.0",
+        fixed: "1.6.1",
+        // It is about flushing a directory, which wal-db does on Unix and
+        // has no way to do on Windows.
+        windows_rules: None,
         on_unix: true,
     },
 ];
@@ -98,7 +111,12 @@ fn run() -> io::Result<bool> {
     println!("work:    {}", plain(&work));
 
     let mut rows = Vec::new();
+    let mut left_out = Vec::new();
     for finding in &FINDINGS {
+        if finding.windows_rules.is_none() && !cfg!(unix) {
+            left_out.push(finding.name);
+            continue;
+        }
         for version in [finding.broken, finding.fixed] {
             println!("\n== {}: wal-db {version}", finding.name);
             let dir = work.join(version);
@@ -108,12 +126,15 @@ fn run() -> io::Result<bool> {
             // it with on Windows. `--cfg windows_path` compiles the Windows
             // side on any host; the seam adds that switch and changes
             // nothing else.
-            let windows = test(
-                &generated,
-                finding.test,
-                "--cfg outage --cfg windows_path",
-                finding.windows_rules,
-            )?;
+            let windows = match finding.windows_rules {
+                Some(rules) => test(
+                    &generated,
+                    finding.test,
+                    "--cfg outage --cfg windows_path",
+                    rules,
+                )?,
+                None => Vec::new(),
+            };
             for (rule, passed, summary, report) in windows {
                 // The finding shows under the ordered rule: the release
                 // that has it fails, the one that fixed it passes. Under
@@ -176,6 +197,9 @@ fn run() -> io::Result<bool> {
     }
     if !cfg!(unix) {
         println!("(the Unix code path needs a Unix host; it was not run here)");
+    }
+    for name in left_out {
+        println!("({name}: on the Unix code path alone, so nothing of it was run here)");
     }
     if as_stated {
         println!("\nEvery outcome is the one this folder's README states.");
