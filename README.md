@@ -367,7 +367,7 @@ Whatever the kernel and the file system did. The states are the device after eve
 
 ### **Getting Started Guides**
 - **[Quick start](examples/quick_start.rs)** - the example above as a program
-- **[Planted bugs](examples/planted_bugs.rs)** - eight broken stores and what outage reports for each
+- **[Planted bugs](examples/planted_bugs.rs)** - nine broken stores and what outage reports for each
 - **[Two real findings](cases/wal-db/)** - wal-db 1.4.0 and 1.4.1, then 1.5.0 and 1.6.0, from crates.io, rerun with one command
 - **[A crate with its own I/O](cases/store-io/)** - store-io 0.6.1 from crates.io on the kernel backend
 - **[Survey](docs/SURVEY.md)** - the kernel backend against nine published storage crates, on ext4 and XFS

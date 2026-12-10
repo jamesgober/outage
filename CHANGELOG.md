@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `examples/planted_bugs.rs` also runs the log that ignores a failed sync,
+  so the example shows all nine planted bugs the tests have. The README
+  said eight in one place and listed nine in another; both say nine now.
+
 ## [0.9.0] - 2026-12-10
 
 The beta. Four more things the in-process model can do to a store, files

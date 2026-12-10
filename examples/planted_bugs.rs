@@ -236,6 +236,10 @@ fn main() {
         retry_run(LogFlavor::Careful),
     );
     show(
+        "a log that ignores a failed sync",
+        retry_run(LogFlavor::IgnoresSyncError),
+    );
+    show(
         "a log that syncs again when a sync fails",
         retry_run(LogFlavor::RetriesSync),
     );
