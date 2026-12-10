@@ -1437,6 +1437,7 @@ fn test_a_removed_file_takes_its_pending_writes_with_it() {
 /// A block size past 4 GiB makes every write one block. A state then costs
 /// what was written, not the block.
 #[test]
+#[cfg_attr(miri, ignore = "timed")]
 fn test_a_block_of_gigabytes_costs_what_was_written() {
     let started = std::time::Instant::now();
     let report = Outage::new()
