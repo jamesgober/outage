@@ -284,12 +284,13 @@ struct Images<'a> {
 
 impl Drop for Images<'_> {
     /// However the walk ends, an error in the middle included, the images
-    /// it made do not stay: each is the size of the device.
+    /// it made do not stay: each is the size of the device. The one
+    /// exception is the image of a state that failed its check, which the
+    /// failure names. The base it was built from goes like the rest.
     fn drop(&mut self) {
-        if self.keep {
-            return;
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.state_path);
         }
-        let _ = std::fs::remove_file(&self.state_path);
         if self.made_base {
             let _ = std::fs::remove_file(&self.base_path);
         }
@@ -808,6 +809,7 @@ impl Replayer {
             from: None,
             note: None,
             second: None,
+            stuck: &|| false,
         }
         .run(&mut check_image, &mut |_, _| {
             Err(io::Error::other("outage: this replay logs no recovery"))
@@ -835,6 +837,15 @@ pub(crate) struct Explore<'a, A> {
     /// The budget of second crashes, during recovery; `None` runs the check
     /// once per state.
     pub(crate) second: Option<Budget>,
+    /// Whether the check that just returned left its state mounted. Its
+    /// message is then no verdict, and its image is not to be built again
+    /// or kept: the walk stops with an error.
+    pub(crate) stuck: &'a dyn Fn() -> bool,
+}
+
+/// The error of a walk that stops because a state would not unmount.
+fn still_mounted() -> Error {
+    Error::Io(io::Error::other("outage: could not unmount the state"))
 }
 
 /// A function that runs the check on a device image.
@@ -946,14 +957,19 @@ impl<A> Explore<'_, A> {
                         share,
                         per_point: budget.per_point(),
                         seed: replayer.seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                        stuck: self.stuck,
                     };
-                    let used = second
-                        .run(&recovery_log, &mut rng, &mut report, check_image, &failure)
-                        .inspect_err(|e| images.keep = matches!(e, Error::Failed(_)))?;
+                    // A second crash that fails keeps its own image, which
+                    // the failure names. The first crash's goes.
+                    let used =
+                        second.run(&recovery_log, &mut rng, &mut report, check_image, &failure)?;
                     left = left.saturating_sub(used);
                 }
                 _ => {
                     if let Err(message) = check_image(&state_path, acked) {
+                        if (self.stuck)() {
+                            return Err(still_mounted());
+                        }
                         // The check mounted the image: the file system
                         // replayed its journal into it, and the check may
                         // have written. What is kept is the state as the
@@ -996,6 +1012,7 @@ struct Second<'a, A> {
     share: usize,
     per_point: usize,
     seed: u64,
+    stuck: &'a dyn Fn() -> bool,
 }
 
 impl<A> Second<'_, A> {
@@ -1036,6 +1053,9 @@ impl<A> Second<'_, A> {
             let _ = points.insert(cut.point());
             report.recovery_states_checked += 1;
             if let Err(message) = check_image(&state_path, self.acked) {
+                if (self.stuck)() {
+                    return Err(still_mounted());
+                }
                 let crash = RecoveryCrash::new(
                     cut.point() - origin,
                     end - origin,
@@ -1475,6 +1495,7 @@ mod tests {
             from: None,
             note: None,
             second,
+            stuck: &|| false,
         }
     }
 
@@ -1629,6 +1650,14 @@ mod tests {
             crash.lost()
         );
         assert_eq!(sectors(failure.kept_at().unwrap()), [0, 0, 6, 9]);
+        // The image the failure names is the one file that stays.
+        assert_eq!(
+            failure.kept_at().unwrap().file_name().unwrap(),
+            "outage-second.img"
+        );
+        for gone in ["outage-base.img", "outage-state.img"] {
+            assert!(!dir.join(gone).exists(), "{gone} was left behind");
+        }
         let text = failure.to_string();
         assert!(text.contains("a crash during recovery"), "{text}");
         assert!(text.contains("    0  write @512 +512"), "{text}");
@@ -1640,6 +1669,46 @@ mod tests {
         };
         assert!(failure.recovery_crash().is_none());
         assert_eq!(sectors(failure.kept_at().unwrap()), [0, 0, 0, 0]);
+        assert!(!dir.join("outage-base.img").exists(), "the base was left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_replay_stops_and_keeps_nothing_when_a_state_stays_mounted() {
+        let dir = temp("stuck");
+        let mut b = Builder::new(512);
+        let _ = b.mark("a0").write(0, 1, 1, true).write(1, 1, 2, true);
+        let log = log_of(&dir, &b);
+        let rlog = recovery_log(&dir);
+        let replayer = Replayer::new(&dir, 4 * 512);
+        // The second check does not get its state unmounted, with and
+        // without second crashes.
+        for second in [None, Some(Budget::new(16, 1_000))] {
+            let checks = std::cell::Cell::new(0);
+            let result = Explore {
+                stuck: &|| checks.get() >= 2,
+                ..explore(&replayer, &log, &[()], second)
+            }
+            .run(
+                &mut |_, _| {
+                    checks.set(checks.get() + 1);
+                    if checks.get() >= 2 {
+                        Err("could not unmount the state".to_owned())
+                    } else {
+                        Ok(())
+                    }
+                },
+                &mut |_, _| Ok(Ok(rlog.clone())),
+            );
+            match result {
+                Err(Error::Io(e)) => assert!(e.to_string().contains("unmount"), "{e}"),
+                other => panic!("expected an error and no failure, got {other:?}"),
+            }
+            assert_eq!(checks.get(), 2, "the walk went on");
+            for image in ["outage-base.img", "outage-state.img", "outage-second.img"] {
+                assert!(!dir.join(image).exists(), "{image} was left");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1668,6 +1737,7 @@ mod tests {
             from: Some(FAULT),
             note: Some("the device failed".to_owned()),
             second: None,
+            stuck: &|| false,
         }
         .run(
             &mut |image, acked: &[&str]| {
@@ -1698,6 +1768,7 @@ mod tests {
             from: Some(FAULT),
             note: None,
             second: None,
+            stuck: &|| false,
         }
         .run(&mut |_, _| Ok(()), &mut |_, _| panic!("not logged"));
         assert!(matches!(missing, Err(Error::Io(_))));

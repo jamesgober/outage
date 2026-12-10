@@ -562,14 +562,16 @@ where
         .block(kernel.block)
         .seed(seed);
     // A state that will not unmount says nothing about the code under
-    // test: the run stops with the error, not with a failure.
-    let stuck: std::cell::RefCell<Option<io::Error>> = std::cell::RefCell::new(None);
+    // test: the run stops with the error, not with a failure. What the
+    // check said about the state goes into the error.
+    let stuck: std::cell::RefCell<Option<(io::Error, Option<String>)>> =
+        std::cell::RefCell::new(None);
     let mut check_image = |image: &Path, acked: &[A]| {
         device::mount_image(image, &kernel.mount, kernel.fs)
             .map_err(|e| format!("the file system does not mount: {e}"))?;
         let checked = crate::run::guarded(&kernel.mount, acked, &check);
         if let Err(e) = device::unmount(&kernel.mount) {
-            *stuck.borrow_mut() = Some(e);
+            *stuck.borrow_mut() = Some((e, checked.err()));
             return Err("could not unmount the state".to_owned());
         }
         checked
@@ -599,12 +601,22 @@ where
             )
         }),
         second: recovery,
+        stuck: &|| stuck.borrow().is_some(),
     }
     .run(&mut check_image, &mut recover);
     match stuck.take() {
-        Some(e) => Err(Error::Io(io::Error::new(
+        Some((e, said)) => Err(Error::Io(io::Error::new(
             e.kind(),
-            format!("outage: could not unmount the state: {e}"),
+            format!(
+                "outage: could not unmount the state: {e}. It is still mounted at {}: \
+                 `umount` it, then `losetup -a` shows the loop device it holds. Its image \
+                 was not kept{}",
+                kernel.mount.display(),
+                match said {
+                    Some(said) => format!("; the check had rejected the state: {said}"),
+                    None => String::new(),
+                }
+            ),
         ))),
         None => explored,
     }
