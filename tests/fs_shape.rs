@@ -846,3 +846,25 @@ fn test_a_cloned_handle_on_a_simulated_disk_shares_its_position() {
         )
     });
 }
+
+// ----- names ---------------------------------------------------------------------------
+
+#[test]
+fn test_a_name_with_a_nul_byte_is_refused_as_std_refuses_it() {
+    let scratch = Scratch::new("nul");
+    let on_real = fs::File::create(scratch.path().join("a\0b")).unwrap_err();
+    assert_eq!(on_real.kind(), ErrorKind::InvalidInput);
+    let _ = on_a_simulated_disk(|dir| {
+        expect_kind(
+            fs::File::create(dir.join("a\0b")),
+            ErrorKind::InvalidInput,
+            "create",
+        )?;
+        expect_kind(
+            fs::create_dir(dir.join("d\0")),
+            ErrorKind::InvalidInput,
+            "create_dir",
+        )?;
+        expect(fs::read_dir(dir)?.count() == 0, "nothing was made")
+    });
+}

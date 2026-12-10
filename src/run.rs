@@ -628,9 +628,12 @@ impl Image {
     /// assert_eq!(image.read("no/such/file"), None);
     /// ```
     #[must_use]
-    pub fn read(&self, path: &str) -> Option<Vec<u8>> {
+    pub fn read(&self, path: impl AsRef<Path>) -> Option<Vec<u8>> {
+        // `/` separates on every platform, as in the report.
         let parts: Vec<String> = path
-            .split('/')
+            .as_ref()
+            .to_string_lossy()
+            .split(['/', std::path::MAIN_SEPARATOR])
             .filter(|p| !p.is_empty())
             .map(str::to_owned)
             .collect();
@@ -677,7 +680,8 @@ impl Image {
     /// # Errors
     ///
     /// The real file system's error.
-    pub fn write_to(&self, dir: &Path) -> io::Result<()> {
+    pub fn write_to(&self, dir: impl AsRef<Path>) -> io::Result<()> {
+        let dir = dir.as_ref();
         std::fs::create_dir_all(dir)?;
         for (path, bytes) in self.tree.walk() {
             let to = path

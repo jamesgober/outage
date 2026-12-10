@@ -403,7 +403,9 @@ On a simulated disk there are no links: `symlink_metadata` is `metadata`, `canon
 - On a simulated disk a directory can be opened with `File::open` on every host, so that it can be synced.
 - The simulated disk has POSIX name rules on every host.
 - A simulated disk has no links and keeps no times, no permissions and no open flags.
-- Permissions (`set_permissions`, `Metadata::permissions`) and locks (`File::lock` and the rest) are not here. Code that needs them keeps calling `std::fs` for those, and outage does not see it.
+- Permissions (`set_permissions`, `Metadata::permissions`), locks (`File::lock` and the rest) and `DirBuilder` are not here. A call to `std::fs` for them does not find a path on a simulated disk, because that path is not on the real file system. Build those calls out of the crash tests with the same cfg that swaps the module: a lock guards against a second process, and a crash test has none.
+- A handle opened for reading can be synced on a simulated disk. Windows refuses that on a real file, so a store that does it there passes here.
+- `write_at` and `seek_write` on a handle opened for appending write at the offset they are given. Linux appends.
 - There is no way from a `File` to the `std::fs::File` or the descriptor under it (`AsFd`, `AsRawFd`, `AsHandle`): a file on a simulated disk has none.
 - `Path::exists`, `Path::is_dir` and `Path::metadata` call `std::fs` directly; use `fs::exists` and `fs::metadata`.
 - A handle from before a crash fails every later operation.

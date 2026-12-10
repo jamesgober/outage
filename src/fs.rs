@@ -40,8 +40,14 @@
 //!   no open flags. [`hard_link`] and the times of a [`Metadata`] answer
 //!   [`io::ErrorKind::Unsupported`] there, and the platform's `OpenOptionsExt`
 //!   settings are ignored.
-//! - Permissions and locks are not here. Code that needs them keeps calling
-//!   `std::fs` for those and outage does not see it.
+//! - Permissions and locks are not here, and neither is `DirBuilder`. A
+//!   call to `std::fs` for them does not find a path on a simulated disk
+//!   (it is not on the real file system), so build those calls out of the
+//!   crash tests with the same cfg that swaps the module.
+//! - A handle opened for reading can be synced on a simulated disk. Windows
+//!   refuses that on a real file.
+//! - `write_at` (and `seek_write`) on a handle opened for appending writes
+//!   at the offset it is given. Linux appends.
 //! - `Path::exists`, `Path::is_dir` and `Path::metadata` call `std::fs`
 //!   directly and never see a simulated disk. Use [`exists`] and
 //!   [`metadata`].
@@ -1325,7 +1331,7 @@ impl Metadata {
 /// fs::remove_dir_all(&dir)?;
 /// # Ok::<(), std::io::Error>(())
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileType {
     is_dir: bool,
     is_file: bool,

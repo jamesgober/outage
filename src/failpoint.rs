@@ -68,7 +68,7 @@ use std::{
 /// let fired = [1, 2, 3, 4].map(|_| failpoint::hit("wal.sync").is_err());
 /// assert_eq!(fired, [true, true, false, false]);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum When {
     /// On every hit.
@@ -107,7 +107,7 @@ impl When {
 /// assert_eq!(error.kind(), ErrorKind::StorageFull);
 /// assert!(error.to_string().contains("wal.append"));
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Action {
     /// [`hit`] returns an error of this kind. Its message names the point.

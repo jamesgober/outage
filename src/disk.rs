@@ -911,6 +911,11 @@ pub(crate) fn find(path: &Path) -> Option<(Arc<Disk>, Vec<String>)> {
                 Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
             }
         }
+        // A name with a NUL byte is no name. The path goes to the real
+        // file system, where `std` refuses it before it asks anything.
+        if parts.iter().any(|part| part.contains('\0')) {
+            return None;
+        }
         return Some((Arc::clone(disk), parts));
     }
     None
