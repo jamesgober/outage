@@ -1284,3 +1284,45 @@ fn test_a_state_one_crash_point_could_not_afford_is_checked_at_a_later_one() {
         }
     }
 }
+
+/// A recovery that rewrites many blocks before it syncs has more second
+/// crashes than can be listed. A budget of eight checks eight, at once,
+/// and does not list the rest first.
+#[test]
+fn test_a_second_crash_with_more_states_than_fit_in_memory_keeps_to_its_budget() {
+    let run = |blocks: usize, recovery: Budget| {
+        Outage::new()
+            .recovery(recovery)
+            .run(
+                |dir: &Path, acks: &mut Acks<u8>| {
+                    fs::File::create(dir.join("index"))?.sync_all()?;
+                    fs::File::open(dir)?.sync_all()?;
+                    acks.push(1);
+                    io::Result::Ok(())
+                },
+                move |dir: &Path, _: &[u8]| {
+                    // Recovery: the index is written again, then synced.
+                    let mut index =
+                        fs::File::create(dir.join("index")).map_err(|e| e.to_string())?;
+                    index
+                        .write_all(&vec![7u8; blocks * 512])
+                        .map_err(|e| e.to_string())?;
+                    index.sync_all().map_err(|e| e.to_string())
+                },
+            )
+            .unwrap()
+    };
+    // Sixty blocks: more than a million million million states.
+    let report = run(60, Budget::new(usize::MAX, 8));
+    assert_eq!(report.recovery_states_checked, 8, "{report}");
+    assert!(!report.recovery_exhaustive);
+    // The same run is the same run.
+    assert_eq!(
+        format!("{report}"),
+        format!("{}", run(60, Budget::new(usize::MAX, 8)))
+    );
+    // Few enough to check them all: every one is, in order.
+    let small = run(3, Budget::exhaustive());
+    assert!(small.recovery_exhaustive, "{small}");
+    assert!(small.recovery_states_checked >= 8, "{small}");
+}

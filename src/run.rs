@@ -2514,11 +2514,20 @@ impl Outage {
         // Recovery's crash points: after each operation that changes the
         // disk. A crash just after a sync leaves nothing that a crash at
         // the point before it could not.
+        let cuts_something = |event: &Event| matches!(event.op, Op::File { .. } | Op::Name(_));
+        if share == 0 || cuts.left == 0 {
+            // Nothing may be checked here, so nothing is built. Whether a
+            // state would have been new is not looked into.
+            if recovery.iter().any(cuts_something) {
+                report.recovery_exhaustive = false;
+            }
+            return None;
+        }
         let mut pending = Pending::new(base.clone());
         let mut points: Vec<(usize, Pending, Vec<Slot>, explore::Plan)> = Vec::new();
         for (q, event) in recovery.iter().enumerate() {
             pending.advance(q, event, &self.model);
-            if !matches!(event.op, Op::File { .. } | Op::Name(_)) {
+            if !cuts_something(event) {
                 continue;
             }
             let slots = pending.slots(&self.model);
@@ -2534,24 +2543,34 @@ impl Outage {
             return None;
         }
         let mut complete = points.iter().all(|p| p.3.complete);
-        let mut order: Vec<(usize, usize)> = points
-            .iter()
-            .enumerate()
-            .flat_map(|(i, p)| (0..p.3.len()).map(move |s| (i, s)))
-            .collect();
-        if order.len() > share {
-            // More second crashes than this state's share: shuffle them by
-            // the seed and check as many as the share allows.
-            let mut rng = Rng::new(second_seed(self.seed, at.point, state, usize::MAX));
-            for i in (1..order.len()).rev() {
-                let j = rng.below(i as u64 + 1) as usize;
-                order.swap(i, j);
+        // The second crashes are numbered through, point after point, and
+        // never listed: a recovery that writes forty blocks has more of
+        // them than fit in memory. When there are more than this state's
+        // share, the seed picks the order they are taken in.
+        let total: u128 = points.iter().map(|p| p.3.len() as u128).sum();
+        let shuffle = (total > share as u128).then(|| {
+            explore::Shuffle::new(total, second_seed(self.seed, at.point, state, usize::MAX))
+        });
+        let place = |number: u128| -> Option<(usize, usize)> {
+            let mut left = shuffle.as_ref().map_or(number, |s| s.at(number));
+            for (i, point) in points.iter().enumerate() {
+                let here = point.3.len() as u128;
+                if left < here {
+                    return Some((i, left as usize));
+                }
+                left -= here;
             }
-        }
+            None
+        };
         let mut visited = vec![false; points.len()];
         let mut spent = 0usize;
         let mut found = None;
-        for (i, s) in order {
+        let mut number = 0u128;
+        while number < total {
+            let Some((i, s)) = place(number) else {
+                break;
+            };
+            number += 1;
             let Some((q, pending, slots, plan)) = points.get(i) else {
                 continue;
             };

@@ -74,6 +74,55 @@ pub(crate) fn count(slots: &[Slot]) -> u128 {
         .fold(1u128, |n, s| n.saturating_mul(u128::from(s.radix())))
 }
 
+/// The numbers below `total` in an order the seed picks, none of them
+/// stored: the place of each is worked out when it is asked for. A second
+/// crash has more states than can be listed, and its share of the budget
+/// is a handful of them.
+#[derive(Debug)]
+pub(crate) struct Shuffle {
+    total: u128,
+    /// Half the bits the numbers are mixed in.
+    half: u32,
+    keys: [u64; 4],
+}
+
+impl Shuffle {
+    pub(crate) fn new(total: u128, seed: u64) -> Self {
+        let bits = 128 - total.saturating_sub(1).leading_zeros();
+        let mut rng = Rng::new(seed);
+        Self {
+            total,
+            half: bits.div_ceil(2).max(1),
+            keys: [rng.next(), rng.next(), rng.next(), rng.next()],
+        }
+    }
+
+    /// The number in place `index`. Each number below the total is in
+    /// exactly one place. `index` is to be below the total.
+    pub(crate) fn at(&self, index: u128) -> u128 {
+        // Four rounds that swap and mix the two halves change the numbers
+        // of a power of four among themselves. One that lands past the
+        // total is sent round again: it comes back inside, because the
+        // first one was.
+        let mask = (1u128 << self.half) - 1;
+        let mut x = index;
+        loop {
+            let (mut left, mut right) = (x >> self.half, x & mask);
+            for key in self.keys {
+                let mut z = (right as u64) ^ key;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                (left, right) = (right, left ^ (u128::from(z) & mask));
+            }
+            x = (left << self.half) | right;
+            if x < self.total || self.total == 0 {
+                return x;
+            }
+        }
+    }
+}
+
 /// Every state when they fit `cap`; otherwise a fixed list followed by
 /// seeded random states, `cap` in all and at most [`SAMPLED_MOST`]. Depends
 /// only on its arguments.
@@ -441,5 +490,42 @@ mod tests {
         let plan = plan(&p, &slots, usize::MAX, 1);
         assert!(!plan.complete);
         assert_eq!(plan.len(), SAMPLED_MOST);
+    }
+
+    #[test]
+    fn test_a_shuffle_puts_every_number_in_one_place() {
+        for total in (1u128..=70).chain([255, 256, 257, 1000]) {
+            for seed in [0u64, 1, 99] {
+                let shuffle = Shuffle::new(total, seed);
+                let mut places: Vec<u128> = (0..total).map(|i| shuffle.at(i)).collect();
+                places.sort_unstable();
+                assert_eq!(
+                    places,
+                    (0..total).collect::<Vec<_>>(),
+                    "total {total}, seed {seed}"
+                );
+            }
+        }
+        // The seed picks the order, and the same seed the same order.
+        let order = |seed| -> Vec<u128> {
+            let shuffle = Shuffle::new(1000, seed);
+            (0..1000).map(|i| shuffle.at(i)).collect()
+        };
+        assert_eq!(order(7), order(7));
+        assert_ne!(order(7), order(8));
+        assert_ne!(order(7), (0..1000).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_a_shuffle_of_more_numbers_than_can_be_listed_stays_below_the_total() {
+        for total in [1u128 << 40, (1u128 << 64) + 12_345, u128::MAX] {
+            let shuffle = Shuffle::new(total, 3);
+            let mut seen = std::collections::HashSet::new();
+            for index in 0..200u128 {
+                let place = shuffle.at(index);
+                assert!(place < total);
+                assert!(seen.insert(place), "total {total}, place {index}");
+            }
+        }
     }
 }
