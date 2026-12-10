@@ -254,7 +254,7 @@ fn test_everything_synced_is_durable_with_stale_bytes_and_small_blocks() {
     assert!(alarms.is_empty(), "{}", alarms.join("\n"));
 }
 
-// ----- two cases the search found, written out ---------------------------------------
+// ----- cases the search found, written out -------------------------------------------
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     fs::File::open(dir)?.sync_all()
@@ -392,5 +392,174 @@ fn test_a_file_moved_on_through_a_removed_directory_is_not_lost() {
                 },
             )
             .unwrap_or_else(|e| panic!("{model:?}: {e}"));
+    }
+}
+
+// ----- a directory that is removed was empty -----------------------------------------
+
+/// Three durable directories and a durable file `data/old`.
+fn three_directories(dir: &Path, acks: &mut Acks<u8>) -> std::io::Result<()> {
+    for name in ["data", "kept", "through"] {
+        fs::create_dir(dir.join(name))?;
+        sync_dir(&dir.join(name))?;
+    }
+    fs::write(dir.join("data").join("old"), b"old")?;
+    fs::File::open(dir.join("data").join("old"))?.sync_all()?;
+    sync_dir(&dir.join("data"))?;
+    sync_dir(dir)?;
+    acks.push(1);
+    Ok(())
+}
+
+/// The file is under exactly one of the three names.
+fn in_one_place(dir: &Path, acked: &[u8]) -> Result<(), String> {
+    if acked.is_empty() {
+        return Ok(());
+    }
+    let found: Vec<&str> = ["data", "through", "kept"]
+        .into_iter()
+        .filter(|name| fs::read(dir.join(name).join("old")).is_ok_and(|b| b == b"old"))
+        .collect();
+    match found.as_slice() {
+        [_one] => Ok(()),
+        other => Err(format!("the file is in {other:?}")),
+    }
+}
+
+type Moves = fn(&Path) -> std::io::Result<()>;
+
+/// A durable file that is moved out of a directory is not lost when the
+/// directory is then removed or replaced, whatever was synced on the way
+/// and whatever the crash keeps.
+#[test]
+fn test_a_file_moved_out_of_a_directory_that_is_then_removed_is_not_lost() {
+    let cases: [(&str, Moves); 6] = [
+        ("moved out, the directory removed, nothing synced", |dir| {
+            fs::rename(dir.join("data").join("old"), dir.join("kept").join("old"))?;
+            fs::remove_dir(dir.join("data"))
+        }),
+        ("moved out, the directory replaced by an empty one", |dir| {
+            fs::rename(dir.join("data").join("old"), dir.join("kept").join("old"))?;
+            fs::rename(dir.join("through"), dir.join("data"))
+        }),
+        (
+            "moved through a directory that was synced with the file in it",
+            |dir| {
+                let through = dir.join("through");
+                fs::rename(dir.join("data").join("old"), through.join("old"))?;
+                sync_dir(&through)?;
+                fs::rename(through.join("old"), dir.join("kept").join("old"))?;
+                fs::remove_dir(&through)?;
+                sync_dir(dir)
+            },
+        ),
+        (
+            "moved through a directory that was synced after the file left",
+            |dir| {
+                let through = dir.join("through");
+                fs::rename(dir.join("data").join("old"), through.join("old"))?;
+                fs::rename(through.join("old"), dir.join("kept").join("old"))?;
+                sync_dir(&through)?;
+                fs::remove_dir(&through)?;
+                sync_dir(dir)
+            },
+        ),
+        (
+            "moved through a directory synced by a handle from before its removal",
+            |dir| {
+                let through = dir.join("through");
+                let handle = fs::File::open(&through)?;
+                fs::rename(dir.join("data").join("old"), through.join("old"))?;
+                fs::rename(through.join("old"), dir.join("kept").join("old"))?;
+                fs::remove_dir(&through)?;
+                sync_dir(dir)?;
+                handle.sync_all()
+            },
+        ),
+        (
+            "moved out, the new directory synced before the old one is removed",
+            |dir| {
+                fs::rename(dir.join("data").join("old"), dir.join("kept").join("old"))?;
+                sync_dir(&dir.join("kept"))?;
+                fs::remove_dir(dir.join("data"))?;
+                sync_dir(dir)
+            },
+        ),
+    ];
+    for (what, moves) in cases {
+        for model in [Model::strict(), Model::unordered(), Model::ordered()] {
+            let report = Outage::new()
+                .model(model)
+                .run(
+                    move |dir: &Path, acks: &mut Acks<u8>| {
+                        three_directories(dir, acks)?;
+                        moves(dir)?;
+                        acks.push(2);
+                        std::io::Result::Ok(())
+                    },
+                    in_one_place,
+                )
+                .unwrap_or_else(|e| panic!("{what}, {:?}: {e}", model.names()));
+            assert!(report.states_checked > 0);
+        }
+    }
+}
+
+/// A directory is moved out of its parent, and the parent is then moved
+/// into it. A crash cannot keep the second rename without the first: the
+/// two would be inside each other, and everything in them out of reach.
+#[test]
+fn test_a_directory_moved_into_what_was_its_own_child_stays_in_reach() {
+    let cases: [(&str, Moves); 3] = [
+        ("nothing synced after the renames", |dir| {
+            fs::rename(dir.join("a").join("b"), dir.join("c"))?;
+            fs::rename(dir.join("a"), dir.join("c").join("a"))
+        }),
+        ("the child synced after the renames", |dir| {
+            fs::rename(dir.join("a").join("b"), dir.join("c"))?;
+            fs::rename(dir.join("a"), dir.join("c").join("a"))?;
+            sync_dir(&dir.join("c"))
+        }),
+        ("the top directory synced between the renames", |dir| {
+            fs::rename(dir.join("a").join("b"), dir.join("c"))?;
+            sync_dir(dir)?;
+            fs::rename(dir.join("a"), dir.join("c").join("a"))
+        }),
+    ];
+    for (what, moves) in cases {
+        for model in [Model::strict(), Model::unordered(), Model::ordered()] {
+            let report = Outage::new()
+                .model(model)
+                .run(
+                    move |dir: &Path, acks: &mut Acks<u8>| {
+                        fs::create_dir(dir.join("a"))?;
+                        fs::create_dir(dir.join("a").join("b"))?;
+                        fs::write(dir.join("a").join("f"), b"kept")?;
+                        fs::File::open(dir.join("a").join("f"))?.sync_all()?;
+                        sync_dir(&dir.join("a").join("b"))?;
+                        sync_dir(&dir.join("a"))?;
+                        sync_dir(dir)?;
+                        acks.push(1);
+                        moves(dir)?;
+                        acks.push(2);
+                        std::io::Result::Ok(())
+                    },
+                    |dir: &Path, acked: &[u8]| {
+                        if acked.is_empty() {
+                            return Ok(());
+                        }
+                        let first = fs::read(dir.join("a").join("f")).is_ok_and(|b| b == b"kept");
+                        let second =
+                            fs::read(dir.join("c").join("a").join("f")).is_ok_and(|b| b == b"kept");
+                        if first || second {
+                            Ok(())
+                        } else {
+                            Err("the file is nowhere".to_owned())
+                        }
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{what}, {:?}: {e}", model.names()));
+            assert!(report.states_checked > 0);
+        }
     }
 }

@@ -711,9 +711,12 @@ impl Pending {
         // sync of it can come any more.
         let mut removed: Vec<Ino> = Vec::new();
         let mut owner = dir;
-        let mut synced = true;
+        // A handle opened before a directory was removed can still sync it.
+        // Once the removal is durable that sync decides no more than the
+        // removal did.
+        let mut synced = dir.is_none_or(|d| !self.gone.contains(&d));
         loop {
-            let picked: Vec<bool> = self
+            let mut picked: Vec<bool> = self
                 .names
                 .iter()
                 .enumerate()
@@ -722,6 +725,11 @@ impl Pending {
                     Some(d) => op.owner() == d && (synced || !self.moved_out(i, d)),
                 })
                 .collect();
+            // With what has to be durable with them: a move out of a
+            // directory whose removal is, and the like.
+            if !self.names.is_empty() {
+                let _ = self.named(&mut picked);
+            }
             let kept = self.with_earlier(&picked);
             let mut rest = Vec::new();
             for ((index, op), kept) in std::mem::take(&mut self.names).into_iter().zip(kept) {
@@ -812,6 +820,115 @@ impl Pending {
             }
         }
         kept
+    }
+
+    /// The names a crash leaves when it keeps the `picked` pending changes,
+    /// with `picked` completed so that they hold together:
+    ///
+    /// - A directory that is removed, or replaced by a rename, was empty.
+    ///   What this state still has in it left before the removal. If its
+    ///   arrival there is one of the picked changes, the arrival is dropped
+    ///   and it is where it was before: it never durably entered. If it was
+    ///   durably there, the rename that took it out is kept with the
+    ///   removal, as a file system that wrote the removal had written it.
+    /// - A directory cannot be inside itself. A kept rename that puts a
+    ///   directory under one of its own descendants happened after that
+    ///   descendant had moved out, so that move is kept too.
+    fn named(&self, picked: &mut [bool]) -> Tree {
+        // Changes this function kept itself. They are not dropped again, so
+        // the passes below end.
+        let mut forced: BTreeSet<usize> = BTreeSet::new();
+        let mut tree = self.durable.clone();
+        for _ in 0..=2 * self.names.len() + 1 {
+            tree = self.durable.clone();
+            // Directories this state has removed, with the ones that were
+            // removed before it.
+            let mut removed: Vec<Ino> = self.gone.iter().copied().collect();
+            // Kept renames of directories: the change, the directory, and
+            // the directory it went into.
+            let mut moved: Vec<(usize, Ino, Ino)> = Vec::new();
+            let kept = self.with_earlier(picked);
+            for (i, ((_, op), kept)) in self.names.iter().zip(&kept).enumerate() {
+                match kept {
+                    Kept::Itself => {
+                        removed.extend(tree.dir_removed_by(op));
+                        tree.apply_name(op);
+                        if let NameOp::Rename { node, to_dir, .. } = op {
+                            if tree.dir(*node).is_some() {
+                                moved.push((i, *node, *to_dir));
+                            }
+                        }
+                    }
+                    Kept::Passed => tree.apply_name_passed(op),
+                    Kept::No => {}
+                }
+            }
+            if removed.is_empty() && moved.is_empty() {
+                return tree;
+            }
+            let mut keep: Vec<usize> = Vec::new();
+            let mut drop: Vec<usize> = Vec::new();
+            for dir in &removed {
+                let Some(names) = tree.dir(*dir) else {
+                    continue;
+                };
+                for node in names.values() {
+                    let arrivals: Vec<usize> = self
+                        .names
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, (_, op))| {
+                            picked.get(*i).copied().unwrap_or(false)
+                                && !forced.contains(i)
+                                && op.owner() == *dir
+                                && op.node() == Some(*node)
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    if !arrivals.is_empty() {
+                        drop.extend(arrivals);
+                        continue;
+                    }
+                    let left = self.names.iter().rposition(|(_, op)| {
+                        matches!(op, NameOp::Rename { from_dir, node: n, .. }
+                            if from_dir == dir && n == node)
+                    });
+                    if let Some(j) = left.filter(|j| kept.get(*j) == Some(&Kept::No)) {
+                        keep.push(j);
+                    }
+                }
+            }
+            for (i, node, into) in moved {
+                let Some(path) = tree.path_down(node, into) else {
+                    continue;
+                };
+                // The directory on the way down that moved out before this
+                // rename, and whose move the crash took.
+                let out = self.names.iter().take(i).rposition(
+                    |(_, op)| matches!(op, NameOp::Rename { node: n, .. } if path.contains(n)),
+                );
+                match out.filter(|j| kept.get(*j) == Some(&Kept::No)) {
+                    Some(j) => keep.push(j),
+                    None if !forced.contains(&i) => drop.push(i),
+                    None => {}
+                }
+            }
+            if keep.is_empty() && drop.is_empty() {
+                return tree;
+            }
+            for i in drop {
+                if let Some(p) = picked.get_mut(i) {
+                    *p = false;
+                }
+            }
+            for j in keep {
+                if let Some(p) = picked.get_mut(j) {
+                    *p = true;
+                }
+                let _ = forced.insert(j);
+            }
+        }
+        tree
     }
 
     /// The choices a crash has right now.
@@ -952,46 +1069,8 @@ impl Pending {
                 }
             }
         }
-        loop {
-            // Directories this state has removed, with the ones that were
-            // removed before it.
-            let mut removed: Vec<Ino> = self.gone.iter().copied().collect();
-            for ((_, op), kept) in self.names.iter().zip(self.with_earlier(&picked)) {
-                match kept {
-                    Kept::Itself => {
-                        removed.extend(tree.dir_removed_by(op));
-                        tree.apply_name(op);
-                    }
-                    Kept::Passed => tree.apply_name_passed(op),
-                    Kept::No => {}
-                }
-            }
-            // A removed directory was empty when it was removed. If this
-            // state has something in it, that is a file or directory which
-            // moved on and whose arrival the crash took. It is not lost
-            // with the directory: it never durably entered it, and is where
-            // it was before.
-            let mut stranded = false;
-            for (i, (_, op)) in self.names.iter().enumerate() {
-                let (dir, Some(node)) = (op.owner(), op.node()) else {
-                    continue;
-                };
-                if picked.get(i).copied().unwrap_or(false)
-                    && removed.contains(&dir)
-                    && tree
-                        .dir(dir)
-                        .is_some_and(|names| names.values().any(|held| *held == node))
-                {
-                    if let Some(p) = picked.get_mut(i) {
-                        *p = false;
-                    }
-                    stranded = true;
-                }
-            }
-            if !stranded {
-                break;
-            }
-            tree = self.durable.clone();
+        if !self.names.is_empty() {
+            tree = self.named(&mut picked);
         }
 
         // Then each file with pending operations: its length and its blocks.

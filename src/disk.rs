@@ -322,6 +322,31 @@ impl Tree {
         }
     }
 
+    /// The directories on the way from `from` down to `to`, `to` included
+    /// and `from` not, when `to` is `from` or somewhere under it.
+    pub(crate) fn path_down(&self, from: Ino, to: Ino) -> Option<Vec<Ino>> {
+        if from == to {
+            return Some(Vec::new());
+        }
+        let mut seen: BTreeSet<Ino> = BTreeSet::from([from]);
+        // Each directory to look into, with the way down to it.
+        let mut open: Vec<(Ino, Vec<Ino>)> = vec![(from, Vec::new())];
+        while let Some((at, path)) = open.pop() {
+            for child in self.dir(at)?.values() {
+                if self.dir(*child).is_none() || !seen.insert(*child) {
+                    continue;
+                }
+                let mut path = path.clone();
+                path.push(*child);
+                if *child == to {
+                    return Some(path);
+                }
+                open.push((*child, path));
+            }
+        }
+        None
+    }
+
     /// Every file and directory some directory holds under a name. The
     /// directory need not be reachable itself: a new one whose own name is
     /// still pending holds what was synced into it.
