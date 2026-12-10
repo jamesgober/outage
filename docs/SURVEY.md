@@ -193,7 +193,7 @@ survey/target/release/outage-survey kernel --fs ext4 \
     --work /tmp/outage-survey --mount /mnt/outage --show-failures
 ```
 
-That is the run in the table. `--tears 3` also cuts each write at up to three block boundaries, and `--second-crash` also cuts the recovery of each state. `--fs xfs` for XFS, a target's name at the end to run one (`outage-survey list` prints them), and `outage-survey dry` to run every workload once with no power cut, which needs no root and no kernel module. On Windows nine of the ten run that way; okaywal's workload stops with an access error there.
+That is the run in the table. `--tears 3` also cuts each write at up to three block boundaries, and `--second-crash` also cuts the recovery of each state. `--faults N` is another run: the workload once for one acknowledgement in every N, on a device that fails right after it. `--fs xfs` for XFS, a target's name at the end to run one (`outage-survey list` prints them), and `outage-survey dry` to run every workload once with no power cut, which needs no root and no kernel module. On Windows nine of the ten run that way; okaywal's workload stops with an access error there.
 
 The versions are pinned: [survey/Cargo.toml](../survey/Cargo.toml) names each crate with `=`, and [survey/Cargo.lock](../survey/Cargo.lock) holds everything under them.
 

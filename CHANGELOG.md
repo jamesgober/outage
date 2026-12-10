@@ -43,6 +43,8 @@ what is still open. The numbers 0.5 to 0.8 were not used.
   and the crate's own housekeeping run half-way where it has a call for
   it. Nine of nine configurations pass it on ext4 and on XFS; the table
   is in `docs/SURVEY.md`.
+- `--faults N` in the survey: each workload on a device that fails after
+  an acknowledgement, as `cases/store-io` does for one crate.
 - `benches/states.rs`: crash states checked per second against the size of
   the store, the length of the workload and the bytes not yet synced.
   `cargo bench --bench states` runs it.
