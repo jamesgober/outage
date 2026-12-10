@@ -728,7 +728,7 @@ impl Pending {
             // With what has to be durable with them: a move out of a
             // directory whose removal is, and the like.
             if !self.names.is_empty() {
-                let _ = self.named(&mut picked);
+                let _ = self.named(&mut picked, false);
             }
             let kept = self.with_earlier(&picked);
             let mut rest = Vec::new();
@@ -834,7 +834,11 @@ impl Pending {
     /// - A directory cannot be inside itself. A kept rename that puts a
     ///   directory under one of its own descendants happened after that
     ///   descendant had moved out, so that move is kept too.
-    fn named(&self, picked: &mut [bool]) -> Tree {
+    ///
+    /// With `crash` unset this is a sync and not a crash: what a removed
+    /// directory owns is being made durable because it happened, so an
+    /// arrival there is not dropped.
+    fn named(&self, picked: &mut [bool], crash: bool) -> Tree {
         // Changes this function kept itself. They are not dropped again, so
         // the passes below end.
         let mut forced: BTreeSet<usize> = BTreeSet::new();
@@ -885,7 +889,7 @@ impl Pending {
                         })
                         .map(|(i, _)| i)
                         .collect();
-                    if !arrivals.is_empty() {
+                    if crash && !arrivals.is_empty() {
                         drop.extend(arrivals);
                         continue;
                     }
@@ -1070,7 +1074,7 @@ impl Pending {
             }
         }
         if !self.names.is_empty() {
-            tree = self.named(&mut picked);
+            tree = self.named(&mut picked, true);
         }
 
         // Then each file with pending operations: its length and its blocks.

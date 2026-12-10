@@ -61,6 +61,26 @@ impl Plan {
         }
     }
 
+    /// The number of the state with these digits, in a plan that has every
+    /// state.
+    pub(crate) fn number_of(&self, digits: &[u32]) -> Option<usize> {
+        let States::Every { radixes, count } = &self.states else {
+            return None;
+        };
+        if digits.len() != radixes.len() {
+            return None;
+        }
+        let mut number = 0usize;
+        for (digit, radix) in digits.iter().zip(radixes).rev() {
+            let radix = (*radix).max(1) as usize;
+            if *digit as usize >= radix {
+                return None;
+            }
+            number = number.checked_mul(radix)?.checked_add(*digit as usize)?;
+        }
+        (number < *count).then_some(number)
+    }
+
     #[cfg(test)]
     fn all(&self) -> Vec<Vec<u32>> {
         (0..self.len()).filter_map(|i| self.get(i)).collect()
@@ -492,6 +512,28 @@ mod tests {
         let plan = plan(&p, &slots, usize::MAX, 1);
         assert!(!plan.complete);
         assert_eq!(plan.len(), SAMPLED_MOST);
+    }
+
+    #[test]
+    fn test_the_number_of_a_state_is_the_one_that_gives_its_digits() {
+        let plan = Plan {
+            states: States::Every {
+                radixes: vec![3, 1, 4, 2],
+                count: 24,
+            },
+            complete: true,
+        };
+        for state in 0..24 {
+            let digits = plan.get(state).unwrap();
+            assert_eq!(plan.number_of(&digits), Some(state));
+        }
+        assert_eq!(plan.number_of(&[3, 0, 0, 0]), None);
+        assert_eq!(plan.number_of(&[0, 0, 0]), None);
+        let sampled = Plan {
+            states: States::List(vec![vec![0, 0]]),
+            complete: false,
+        };
+        assert_eq!(sampled.number_of(&[0, 0]), None);
     }
 
     #[test]

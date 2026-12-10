@@ -1137,6 +1137,11 @@ fn test_a_setting_the_kernel_backend_cannot_honour_is_an_error() {
         }
         assert!(!ran.get(), "the workload ran");
     }
+    // The rest starts the kernel backend, which asks `id` who is running:
+    // a process Miri cannot start.
+    if cfg!(miri) {
+        return;
+    }
     // The defaults, set by hand, are not a mistake.
     let plain = Outage::new()
         .model(Model::default())
@@ -1468,6 +1473,55 @@ fn test_a_block_of_gigabytes_costs_what_was_written() {
     assert!(report.states_checked > 8, "{report}");
     // 4 GiB for each state would take minutes where it ran at all.
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}
+
+/// Everything kept is the whole of a write that grows the file, not a
+/// length inside it: with a share of two states, the second one checked is
+/// the file as it was written.
+#[test]
+fn test_the_second_state_of_a_short_share_keeps_a_growing_write_whole() {
+    use std::cell::RefCell;
+
+    for seed in 0..8 {
+        let seen: RefCell<Vec<(usize, Vec<u8>)>> = RefCell::new(Vec::new());
+        let _ = Outage::new()
+            .model(Model::strict().block(4))
+            .seed(seed)
+            .budget(Budget::new(64, 5))
+            .without_recovery_crashes()
+            .run(
+                |dir: &Path, acks: &mut Acks<u8>| {
+                    let mut f = fs::File::create(dir.join("f"))?;
+                    f.sync_all()?;
+                    fs::File::open(dir)?.sync_all()?;
+                    acks.push(0);
+                    // Three blocks in one write that grows the file.
+                    f.write_all(b"AAAABBBBCCCC")?;
+                    acks.push(1);
+                    io::Result::Ok(())
+                },
+                |dir: &Path, acked: &[u8]| {
+                    let bytes = fs::read(dir.join("f")).map_err(|e| e.to_string())?;
+                    seen.borrow_mut().push((acked.len(), bytes));
+                    Ok::<(), String>(())
+                },
+            )
+            .unwrap();
+        // The first call is the disk at the end, before any crash.
+        let seen = seen.into_inner();
+        let after_the_write: Vec<&[u8]> = seen
+            .iter()
+            .skip(1)
+            .filter(|(acked, _)| *acked == 1)
+            .map(|(_, bytes)| bytes.as_slice())
+            .collect();
+        assert!(after_the_write.len() >= 2, "seed {seed}: {seen:?}");
+        assert_eq!(after_the_write[0], b"", "seed {seed}: nothing kept");
+        assert_eq!(
+            after_the_write[1], b"AAAABBBBCCCC",
+            "seed {seed}: everything kept"
+        );
+    }
 }
 
 /// A crash point whose states were all planned, with a share that does not

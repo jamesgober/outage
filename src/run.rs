@@ -2306,7 +2306,9 @@ impl Outage {
             (None, Some(budget)) => Some(Cuts {
                 budget,
                 left: budget.total,
-                states_left: quotas.states.min(self.budget.total as u128) as usize,
+                planned_left: quotas.states,
+                tried: 0,
+                fresh: 0,
                 rng: Rng::new(self.seed ^ 0x5EC0_4D5C_4A54_C0DE),
                 seen: HashSet::new(),
             }),
@@ -2382,17 +2384,22 @@ impl Outage {
                 )
             });
             let turns = if shuffle.is_some() { total + 2 } else { total };
+            // Everything kept is not the last state by number: the largest
+            // length choice of a growing file is a length inside its last
+            // write.
+            let full: Vec<u32> = slots.iter().map(Slot::full).collect();
+            let everything = plan.number_of(&full).unwrap_or(total - 1);
             for turn in 0..turns {
                 let state = match (&shuffle, turn) {
                     (None, _) | (Some(_), 0) => turn,
-                    (Some(_), 1) => total - 1,
+                    (Some(_), 1) => everything,
                     (Some(shuffle), _) => shuffle.at(turn as u128 - 2) as usize,
                 };
-                // The two ends are not taken a second time.
+                // The two that went first are not taken a second time.
                 let again = match turn {
                     0 => false,
                     1 => state == 0,
-                    _ => state == 0 || state == total - 1,
+                    _ => state == 0 || state == everything,
                 };
                 if shuffle.is_some() && again {
                     continue;
@@ -2401,7 +2408,9 @@ impl Outage {
                     break;
                 };
                 let digits = &digits;
-                let share = cuts.as_mut().map_or(0, Cuts::share);
+                if let Some(cuts) = cuts.as_mut() {
+                    cuts.tried();
+                }
                 let tree = pending.image(&self.model, &slots, digits);
                 let key = (passed, tree.digest());
                 if seen.contains(&key) {
@@ -2419,6 +2428,10 @@ impl Outage {
                 }
                 let _ = seen.insert(key);
                 here += 1;
+                // Only a state that is checked takes a share of the second
+                // crashes: one given to a duplicate would be lost.
+                let checks_left = self.budget.total.saturating_sub(report.states_checked);
+                let share = cuts.as_mut().map_or(0, |cuts| cuts.share(checks_left));
                 report.states_checked += 1;
                 let base = cuts.is_some().then(|| tree.clone());
                 let (outcome, recovery) = run(tree);
@@ -2566,38 +2579,48 @@ impl Outage {
             }
             return None;
         }
-        let mut pending = Pending::new(base.clone());
-        let mut points: Vec<(usize, Pending, Vec<Slot>, explore::Plan)> = Vec::new();
-        for (q, event) in recovery.iter().enumerate() {
-            pending.advance(q, event, &self.model);
-            if !cuts_something(event) {
-                continue;
-            }
-            let slots = pending.slots(&self.model);
-            let plan = explore::plan(
-                &pending,
-                &slots,
+        // First how many states a second crash has at each point. Nothing
+        // of a point is kept but that number: a recovery that writes a few
+        // megabytes has hundreds of points, and each one's pending state is
+        // as large as what recovery wrote.
+        let plan_at = |pending: &Pending, slots: &[Slot], q: usize| {
+            explore::plan(
+                pending,
+                slots,
                 cuts.budget.per_point,
                 second_seed(self.seed, at.point, state, q),
-            );
-            points.push((q, pending.clone(), slots, plan));
+            )
+        };
+        let mut sizes: Vec<usize> = Vec::new();
+        let mut complete = true;
+        {
+            let mut pending = Pending::new(base.clone());
+            for (q, event) in recovery.iter().enumerate() {
+                pending.advance(q, event, &self.model);
+                if !cuts_something(event) {
+                    continue;
+                }
+                let slots = pending.slots(&self.model);
+                let plan = plan_at(&pending, &slots, q);
+                complete &= plan.complete;
+                sizes.push(plan.len());
+            }
         }
-        if points.is_empty() {
+        if sizes.is_empty() {
             return None;
         }
-        let mut complete = points.iter().all(|p| p.3.complete);
         // The second crashes are numbered through, point after point, and
         // never listed: a recovery that writes forty blocks has more of
         // them than fit in memory. When there are more than this state's
         // share, the seed picks the order they are taken in.
-        let total: u128 = points.iter().map(|p| p.3.len() as u128).sum();
+        let total: u128 = sizes.iter().map(|n| *n as u128).sum();
         let shuffle = (total > share as u128).then(|| {
             explore::Shuffle::new(total, second_seed(self.seed, at.point, state, usize::MAX))
         });
         let place = |number: u128| -> Option<(usize, usize)> {
             let mut left = shuffle.as_ref().map_or(number, |s| s.at(number));
-            for (i, point) in points.iter().enumerate() {
-                let here = point.3.len() as u128;
+            for (i, here) in sizes.iter().enumerate() {
+                let here = *here as u128;
                 if left < here {
                     return Some((i, left as usize));
                 }
@@ -2605,56 +2628,82 @@ impl Outage {
             }
             None
         };
-        let mut visited = vec![false; points.len()];
+        let mut visited = vec![false; sizes.len()];
         let mut spent = 0usize;
         let mut found = None;
         let mut number = 0u128;
-        while number < total {
-            let Some((i, s)) = place(number) else {
-                break;
-            };
-            number += 1;
-            let Some((q, pending, slots, plan)) = points.get(i) else {
-                continue;
-            };
-            let Some(digits) = plan.get(s) else {
-                continue;
-            };
-            let digits = &digits;
-            let tree = pending.image(&self.model, slots, digits);
-            let key = (at.passed, tree.digest());
-            if let Some(v) = visited.get_mut(i) {
-                *v = true;
+        'batches: while number < total {
+            // The next few, put in the order recovery reaches them, so that
+            // one walk through recovery builds every one of them.
+            let room = share.saturating_sub(spent).min(cuts.left);
+            let take = match shuffle {
+                Some(_) => (room as u128).saturating_mul(2).max(16),
+                None => total,
             }
-            if seen.contains(&key) || cuts.seen.contains(&key) {
-                continue;
+            .min(total - number);
+            let mut wanted: Vec<(usize, usize)> =
+                (number..number + take).filter_map(&place).collect();
+            number += take;
+            wanted.sort_unstable();
+            let mut wanted = wanted.into_iter().peekable();
+            let mut pending = Pending::new(base.clone());
+            let mut next = 0usize;
+            for (q, event) in recovery.iter().enumerate() {
+                if wanted.peek().is_none() {
+                    break;
+                }
+                pending.advance(q, event, &self.model);
+                if !cuts_something(event) {
+                    continue;
+                }
+                let here = next;
+                next += 1;
+                if wanted.peek().is_none_or(|w| w.0 != here) {
+                    continue;
+                }
+                let slots = pending.slots(&self.model);
+                let plan = plan_at(&pending, &slots, q);
+                if let Some(v) = visited.get_mut(here) {
+                    *v = true;
+                }
+                while let Some((_, s)) = wanted.next_if(|w| w.0 == here) {
+                    let Some(digits) = plan.get(s) else {
+                        continue;
+                    };
+                    let digits = &digits;
+                    let tree = pending.image(&self.model, &slots, digits);
+                    let key = (at.passed, tree.digest());
+                    if seen.contains(&key) || cuts.seen.contains(&key) {
+                        continue;
+                    }
+                    if spent >= share || cuts.left == 0 {
+                        complete = false;
+                        break 'batches;
+                    }
+                    let _ = cuts.seen.insert(key);
+                    spent += 1;
+                    cuts.left -= 1;
+                    report.recovery_states_checked += 1;
+                    let Err(message) = (at.check)(tree).0 else {
+                        continue;
+                    };
+                    let fails = |digits: &[u32]| {
+                        (at.check)(pending.image(&self.model, &slots, digits))
+                            .0
+                            .err()
+                    };
+                    let (digits, message) = reduce(&slots, digits.clone(), message, fails);
+                    found = Some(Cut {
+                        point: q,
+                        state: s,
+                        digits,
+                        message,
+                        pending: pending.clone(),
+                        slots: slots.clone(),
+                    });
+                    break 'batches;
+                }
             }
-            if spent >= share || cuts.left == 0 {
-                complete = false;
-                break;
-            }
-            let _ = cuts.seen.insert(key);
-            spent += 1;
-            cuts.left -= 1;
-            report.recovery_states_checked += 1;
-            let Err(message) = (at.check)(tree).0 else {
-                continue;
-            };
-            let fails = |digits: &[u32]| {
-                (at.check)(pending.image(&self.model, slots, digits))
-                    .0
-                    .err()
-            };
-            let (digits, message) = reduce(slots, digits.clone(), message, fails);
-            found = Some(Cut {
-                point: *q,
-                state: s,
-                digits,
-                message,
-                pending: pending.clone(),
-                slots: slots.clone(),
-            });
-            break;
         }
         report.recovery_crash_points += visited.iter().filter(|v| **v).count();
         if !complete {
@@ -2816,24 +2865,45 @@ struct Cuts {
     budget: Budget,
     /// Checks left.
     left: usize,
-    /// An upper bound of the workload crash states still to come.
-    states_left: usize,
+    /// An upper bound of the workload crash states still to be planned.
+    planned_left: u128,
+    /// Planned states looked at so far, and how many of them were new.
+    tried: u64,
+    fresh: u64,
     rng: Rng,
     /// States checked after a second crash, with their acknowledgements.
     seen: HashSet<(usize, u128)>,
 }
 
 impl Cuts {
-    /// The next workload crash state's share of the checks left: an even
-    /// split, the remainder handed out by the seed.
-    fn share(&mut self) -> usize {
-        let states = self.states_left.max(1);
+    /// One more planned state was looked at, new or not.
+    fn tried(&mut self) {
+        self.tried = self.tried.saturating_add(1);
+        self.planned_left = self.planned_left.saturating_sub(1);
+    }
+
+    /// The share of the checks left for a workload crash state that is new
+    /// and about to be checked: an even split over the new states still
+    /// expected, the remainder handed out by the seed. `checks_left` is how
+    /// many states the workload's own budget still allows, this one
+    /// included.
+    ///
+    /// Many planned states are duplicates of ones already checked, and get
+    /// no share. So the states still to come are counted as new in the
+    /// proportion the ones so far were.
+    fn share(&mut self, checks_left: usize) -> usize {
+        self.fresh = self.fresh.saturating_add(1);
+        let coming = self.planned_left.saturating_mul(u128::from(self.fresh))
+            / u128::from(self.tried.max(1));
+        let states = coming
+            .saturating_add(1)
+            .min(checks_left.max(1) as u128)
+            .min(usize::MAX as u128) as usize;
         let mut share = self.left / states;
         let extra = (self.left % states) as u64;
         if self.rng.below(states as u64) < extra {
             share = share.saturating_add(1);
         }
-        self.states_left = self.states_left.saturating_sub(1);
         share
     }
 }
@@ -3332,10 +3402,48 @@ mod tests {
         Cuts {
             budget: Budget::new(4, left),
             left,
-            states_left: states,
+            planned_left: states as u128,
+            tried: 0,
+            fresh: 0,
             rng: Rng::new(1),
             seen: HashSet::new(),
         }
+    }
+
+    /// The share of the next planned state, which is new.
+    fn next_share(cuts: &mut Cuts) -> usize {
+        cuts.tried();
+        cuts.share(usize::MAX)
+    }
+
+    #[test]
+    fn test_shares_go_to_new_states_when_most_planned_states_are_duplicates() {
+        // 1,440 planned states, one in eighty of them new.
+        let mut cuts = cuts(120, 1_440);
+        let mut shares = Vec::new();
+        for planned in 0..1_440 {
+            cuts.tried();
+            if planned % 80 == 0 {
+                let share = cuts.share(usize::MAX);
+                cuts.left -= share;
+                shares.push(share);
+            }
+        }
+        assert_eq!(shares.len(), 18);
+        // With an even split over every planned state, one new state in
+        // twelve would get a single check. Here most of the budget is used
+        // and the later states are not left with nothing.
+        assert!(shares.iter().sum::<usize>() >= 100, "{shares:?}");
+        assert!(shares[6..].iter().all(|s| *s >= 2), "{shares:?}");
+    }
+
+    #[test]
+    fn test_a_share_is_within_what_the_workload_budget_still_allows() {
+        // Two checks left in the workload's budget: half of what is left
+        // each, however many states were planned.
+        let mut cuts = cuts(100, 1_000_000);
+        cuts.tried();
+        assert_eq!(cuts.share(2), 50);
     }
 
     #[test]
@@ -3343,7 +3451,7 @@ mod tests {
         let mut cuts = cuts(1_000, 300);
         let shares: Vec<usize> = (0..300)
             .map(|_| {
-                let share = cuts.share();
+                let share = next_share(&mut cuts);
                 cuts.left -= share;
                 share
             })
@@ -3357,7 +3465,7 @@ mod tests {
         let mut cuts = cuts(10, 200);
         let shares: Vec<usize> = (0..200)
             .map(|_| {
-                let share = cuts.share();
+                let share = next_share(&mut cuts);
                 cuts.left -= share;
                 share
             })
@@ -3372,10 +3480,10 @@ mod tests {
         let mut spread = cuts(100, 10);
         // Nine states spend nothing; the last may spend all of it.
         for _ in 0..9 {
-            let _ = spread.share();
+            let _ = next_share(&mut spread);
         }
-        assert_eq!(spread.share(), 100);
-        assert_eq!(cuts(usize::MAX, 0).share(), usize::MAX);
+        assert_eq!(next_share(&mut spread), 100);
+        assert_eq!(next_share(&mut cuts(usize::MAX, 0)), usize::MAX);
     }
 
     #[test]
