@@ -1433,3 +1433,38 @@ fn test_a_removed_file_takes_its_pending_writes_with_it() {
     assert!(with.exhaustive, "{with}");
     assert_eq!(with_disks, 64);
 }
+
+/// A block size past 4 GiB makes every write one block. A state then costs
+/// what was written, not the block.
+#[test]
+fn test_a_block_of_gigabytes_costs_what_was_written() {
+    let started = std::time::Instant::now();
+    let report = Outage::new()
+        .model(Model::strict().block(1 << 32))
+        .budget(Budget::exhaustive())
+        .run(
+            |dir: &Path, acks: &mut Acks<u8>| {
+                let mut log = fs::File::create(dir.join("log"))?;
+                fs::File::open(dir)?.sync_all()?;
+                acks.push(0);
+                for record in 0..8u8 {
+                    log.write_all(&[record; 16])?;
+                }
+                log.sync_all()?;
+                acks.push(1);
+                io::Result::Ok(())
+            },
+            |dir: &Path, acked: &[u8]| {
+                let bytes = fs::read(dir.join("log")).map_err(|e| e.to_string())?;
+                if acked.len() == 2 && bytes.len() != 128 {
+                    return Err(format!("{} bytes of an acknowledged log", bytes.len()));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(report.exhaustive, "{report}");
+    assert!(report.states_checked > 8, "{report}");
+    // 4 GiB for each state would take minutes where it ran at all.
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}

@@ -1007,12 +1007,23 @@ impl Pending {
             // block, how many, the operations that touch them, how many of
             // those each kept.
             let mut run: Option<(u64, u64, &[u32], u32)> = None;
+            // The furthest any byte of the file can be. A block is built up
+            // to there and no further, so a block size of gigabytes, set to
+            // make every write one block, costs what was written.
+            let most = ops.iter().fold(base.len(), |most, (_, op)| match op {
+                FileOp::Write { offset, data } => most.max(offset + data.len() as u64),
+                FileOp::SetLen { len } => most.max(*len),
+            });
+            let room = |start: u64, blocks: u64| -> usize {
+                most.saturating_sub(start)
+                    .min(blocks.saturating_mul(block as u64)) as usize
+            };
             let build = |bytes: &mut Bytes, run: Option<(u64, u64, &[u32], u32)>| {
                 let Some((first, count, touching, digit)) = run else {
                     return;
                 };
                 let start = first.saturating_mul(block as u64);
-                let mut content = vec![0u8; count as usize * block];
+                let mut content = vec![0u8; room(start, count)];
                 let _ = base.read_at(start, &mut content);
                 for j in touching.iter().take(digit as usize) {
                     if let Some((_, op)) = ops.get(*j as usize) {
@@ -1052,7 +1063,7 @@ impl Pending {
                         ops: touching,
                     } if f == file && (*digit > 0 || stale) => {
                         let start = b.saturating_mul(block as u64);
-                        let mut content = vec![0u8; block];
+                        let mut content = vec![0u8; room(start, 1)];
                         let _ = base.read_at(start, &mut content);
                         // Where the file's own bytes end in this block,
                         // going by what the block kept.
