@@ -2360,17 +2360,21 @@ impl Outage {
                 let digits = &digits;
                 let share = cuts.as_mut().map_or(0, Cuts::share);
                 let tree = pending.image(&self.model, &slots, digits);
-                if !seen.insert((passed, tree.digest())) {
+                let key = (passed, tree.digest());
+                if seen.contains(&key) {
                     report.duplicates_skipped += 1;
                     continue;
                 }
                 if here >= quota {
                     // This crash point's share of the total is spent; the
-                    // rest goes to the points after it.
+                    // rest goes to the points after it. The state is not
+                    // marked as seen: nobody checked it, and a later crash
+                    // point that reaches the same disk still has to.
                     report.exhaustive = false;
                     report.recovery_exhaustive = false;
                     break;
                 }
+                let _ = seen.insert(key);
                 here += 1;
                 report.states_checked += 1;
                 let base = cuts.is_some().then(|| tree.clone());

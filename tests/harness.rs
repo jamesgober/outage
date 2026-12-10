@@ -1210,3 +1210,77 @@ fn test_a_length_inside_one_append_is_a_state() {
     let report = Outage::new().run(workload, tolerant).unwrap();
     assert!(report.exhaustive);
 }
+
+/// "f" holds eight 1s durably, in two 4-byte blocks. After the
+/// acknowledgement both blocks are overwritten and never synced, then
+/// `quiet` syncs of another file follow: each is a crash point, and none
+/// changes what is pending.
+fn two_blocks_then_quiet(quiet: usize) -> impl FnOnce(&Path, &mut Acks<u8>) -> io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    move |dir, acks| {
+        let mut f = fs::File::create(dir.join("f"))?;
+        f.write_all(&[1; 8])?;
+        f.sync_all()?;
+        let other = fs::File::create(dir.join("other"))?;
+        other.sync_all()?;
+        fs::File::open(dir)?.sync_all()?;
+        acks.push(1);
+        let _ = f.seek(SeekFrom::Start(0))?;
+        f.write_all(&[2; 8])?;
+        for _ in 0..quiet {
+            other.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
+/// A state that one crash point had no budget left for is not taken as
+/// checked: a later crash point that reaches the same disk checks it. No
+/// run passes with checks to spare and the failing state never looked at.
+#[test]
+fn test_a_state_one_crash_point_could_not_afford_is_checked_at_a_later_one() {
+    use std::{cell::RefCell, collections::BTreeSet};
+    const TORN: [u8; 8] = [1, 1, 1, 1, 2, 2, 2, 2];
+    let run = |budget: Budget, quiet: usize| {
+        let seen: RefCell<BTreeSet<Vec<u8>>> = RefCell::new(BTreeSet::new());
+        let result = Outage::new()
+            .model(Model::strict().block(4))
+            .budget(budget)
+            .without_recovery_crashes()
+            .run(two_blocks_then_quiet(quiet), |dir, _: &[u8]| {
+                let bytes = fs::read(dir.join("f")).map_err(|e| e.to_string())?;
+                let _ = seen.borrow_mut().insert(bytes.clone());
+                if bytes == TORN {
+                    Err("torn the wrong way round".to_owned())
+                } else {
+                    Ok(())
+                }
+            });
+        (result, seen.into_inner())
+    };
+    assert!(matches!(
+        run(Budget::exhaustive(), 6).0,
+        Err(Error::Failed(_))
+    ));
+    // Fourteen checks for four distinct states: it is found.
+    let (result, seen) = run(Budget::new(64, 14), 6);
+    assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
+    assert!(seen.contains(&TORN[..]));
+    // Under every total that does not cover every planned state, the run
+    // fails, or it spent its total, or it did look at the state.
+    for quiet in 1..=6usize {
+        // One state at the acknowledgement, four after the write, four
+        // after each sync.
+        let planned = 1 + 4 + 4 * quiet;
+        for total in 2..planned {
+            let (result, seen) = run(Budget::new(64, total), quiet);
+            if let Ok(report) = result {
+                assert!(
+                    report.states_checked == total || seen.contains(&TORN[..]),
+                    "{quiet} syncs, a total of {total}: {report}"
+                );
+                assert!(!report.exhaustive, "{quiet} syncs, a total of {total}");
+            }
+        }
+    }
+}
