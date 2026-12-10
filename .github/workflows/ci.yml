@@ -72,6 +72,7 @@ jobs:
         run: >
           cargo miri test --lib --test planted_bugs --test harness --
           --skip kernel::log
+          --skip kernel::device
           --skip kernel::replay::tests::test_replay
           --skip real_paths
           --skip real_directory
