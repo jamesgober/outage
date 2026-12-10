@@ -505,6 +505,10 @@ pub(crate) struct Pending {
     /// Directories that are durably removed and still own pending name
     /// changes. No sync of them can come any more.
     gone: BTreeSet<Ino>,
+    /// The files and directories a crash can still show: the ones some
+    /// directory durably holds, and the ones a pending name change names.
+    /// Worked out when a write asks, and again after a sync settled names.
+    in_reach: Option<BTreeSet<Ino>>,
 }
 
 impl Pending {
@@ -517,18 +521,47 @@ impl Pending {
             dropped: BTreeMap::new(),
             dropped_events: BTreeSet::new(),
             gone: BTreeSet::new(),
+            in_reach: None,
         }
+    }
+
+    /// Whether a crash can still show `file`. A file that was removed, with
+    /// the removal durable, is written through its open handle like any
+    /// other, and nothing of it can be found afterwards.
+    fn in_reach(&mut self, file: Ino) -> bool {
+        // A file the durable tree has never had is new, and its name is on
+        // the way.
+        if !self.durable.nodes.contains_key(&file) {
+            return true;
+        }
+        self.in_reach
+            .get_or_insert_with(|| {
+                let mut held = self.durable.held();
+                held.extend(self.names.iter().filter_map(|(_, op)| op.node()));
+                held
+            })
+            .contains(&file)
     }
 
     /// Takes the next recorded event into account.
     pub(crate) fn advance(&mut self, index: usize, event: &Event, model: &Model) {
         match &event.op {
-            Op::File { file, op } => self
-                .files
-                .entry(*file)
-                .or_default()
-                .push((index, op.clone())),
-            Op::Name(op) => self.names.push((index, op.clone())),
+            Op::File { file, op } => {
+                // What is written to a file no crash can show is not a
+                // choice a crash has.
+                if self.in_reach(*file) {
+                    self.files
+                        .entry(*file)
+                        .or_default()
+                        .push((index, op.clone()));
+                }
+            }
+            Op::Name(op) => {
+                if let (Some(held), Some(node)) = (self.in_reach.as_mut(), op.node()) {
+                    let _ = held.insert(node);
+                }
+                self.names.push((index, op.clone()));
+            }
             Op::SyncFile { file } => {
                 if self.dropped.contains_key(file) {
                     self.settle_what_was_written_again(*file, model);
@@ -706,6 +739,7 @@ impl Pending {
     /// Makes durable the pending name changes owned by `dir`, or all of
     /// them, and with each the earlier changes of the node it names.
     fn settle_names(&mut self, dir: Option<Ino>) {
+        self.in_reach = None;
         // Directories whose removal became durable on the way. Each was
         // empty when it was removed, so what it owns had happened, and no
         // sync of it can come any more.

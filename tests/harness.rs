@@ -1475,6 +1475,47 @@ fn test_a_block_of_gigabytes_costs_what_was_written() {
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }
 
+/// A scratch file is removed, the removal made durable, and the file then
+/// written through its open handle. No crash can show those bytes, so they
+/// add no states.
+#[test]
+fn test_writes_to_a_file_whose_removal_is_durable_add_no_states() {
+    let run = |scratch_writes: u8| {
+        Outage::new()
+            .without_recovery_crashes()
+            .run(
+                |dir: &Path, acks: &mut Acks<u8>| {
+                    let mut data = fs::File::create(dir.join("data"))?;
+                    data.sync_all()?;
+                    let mut scratch = fs::File::create(dir.join("scratch"))?;
+                    fs::File::open(dir)?.sync_all()?;
+                    fs::remove_file(dir.join("scratch"))?;
+                    fs::File::open(dir)?.sync_all()?;
+                    acks.push(0);
+                    for block in 0..scratch_writes {
+                        scratch.write_all(&[block + 1; 512])?;
+                    }
+                    data.write_all(b"one record")?;
+                    data.sync_all()?;
+                    acks.push(1);
+                    io::Result::Ok(())
+                },
+                |_: &Path, _: &[u8]| Ok::<(), String>(()),
+            )
+            .unwrap()
+    };
+    let (without, with) = (run(0), run(12));
+    assert!(with.exhaustive, "{with}");
+    assert_eq!(with.states_checked, without.states_checked, "{with}");
+    // Each of the twelve writes is a crash point, with the one disk the
+    // point before it had.
+    assert_eq!(
+        with.duplicates_skipped,
+        without.duplicates_skipped + 12,
+        "{with}"
+    );
+}
+
 /// Everything kept is the whole of a write that grows the file, not a
 /// length inside it: with a share of two states, the second one checked is
 /// the file as it was written.
