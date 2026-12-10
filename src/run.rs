@@ -2353,7 +2353,33 @@ impl Outage {
             if let Some(replay) = self.replay {
                 return self.replay_one(&at, &plan, replay, report);
             }
-            for state in 0..plan.len() {
+            // Every state is planned and the quota is short of them: taken
+            // in counting order, the states checked would all be ones where
+            // the last files and the names kept nothing. Nothing kept and
+            // everything kept go first, then the rest as the seed has it.
+            let total = plan.len();
+            let shuffle = (plan.complete && quota < total).then(|| {
+                explore::Shuffle::new(
+                    total as u128,
+                    self.seed ^ (point as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93),
+                )
+            });
+            let turns = if shuffle.is_some() { total + 2 } else { total };
+            for turn in 0..turns {
+                let state = match (&shuffle, turn) {
+                    (None, _) | (Some(_), 0) => turn,
+                    (Some(_), 1) => total - 1,
+                    (Some(shuffle), _) => shuffle.at(turn as u128 - 2) as usize,
+                };
+                // The two ends are not taken a second time.
+                let again = match turn {
+                    0 => false,
+                    1 => state == 0,
+                    _ => state == 0 || state == total - 1,
+                };
+                if shuffle.is_some() && again {
+                    continue;
+                }
                 let Some(digits) = plan.get(state) else {
                     break;
                 };

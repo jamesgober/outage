@@ -1468,3 +1468,60 @@ fn test_a_block_of_gigabytes_costs_what_was_written() {
     // 4 GiB for each state would take minutes where it ran at all.
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }
+
+/// A crash point whose states were all planned, with a share that does not
+/// reach them all, is checked with nothing kept and everything kept first.
+#[test]
+fn test_a_short_share_of_a_planned_crash_point_checks_both_ends_first() {
+    use std::{cell::RefCell, collections::BTreeSet, io::Seek, io::SeekFrom};
+
+    let run = |seed: u64| {
+        let seen: RefCell<BTreeSet<Vec<u8>>> = RefCell::new(BTreeSet::new());
+        let report = Outage::new()
+            .seed(seed)
+            .budget(Budget::new(64, 4))
+            .without_recovery_crashes()
+            .run(
+                |dir: &Path, acks: &mut Acks<u8>| {
+                    let mut f = fs::File::create(dir.join("f"))?;
+                    f.write_all(&[b'a'; 2048])?;
+                    f.sync_all()?;
+                    fs::File::open(dir)?.sync_all()?;
+                    acks.push(1);
+                    // Four blocks written over: sixteen states, and four
+                    // checks for the whole run.
+                    let _ = f.seek(SeekFrom::Start(0))?;
+                    f.write_all(&[b'b'; 2048])?;
+                    io::Result::Ok(())
+                },
+                |dir: &Path, _: &[u8]| {
+                    let bytes = fs::read(dir.join("f")).map_err(|e| e.to_string())?;
+                    let _ = seen.borrow_mut().insert(bytes);
+                    Ok::<(), String>(())
+                },
+            )
+            .unwrap();
+        assert!(!report.exhaustive, "{report}");
+        seen.into_inner()
+    };
+    let mut all = BTreeSet::new();
+    for seed in 0..4 {
+        let seen = run(seed);
+        assert!(
+            seen.contains(&vec![b'a'; 2048]),
+            "seed {seed}: nothing kept"
+        );
+        assert!(
+            seen.contains(&vec![b'b'; 2048]),
+            "seed {seed}: everything kept"
+        );
+        assert_eq!(seen, run(seed), "the same seed checks the same states");
+        all.extend(seen);
+    }
+    // Other seeds take other states in between.
+    assert!(
+        all.len() > 4,
+        "{} distinct disks over four seeds",
+        all.len()
+    );
+}
