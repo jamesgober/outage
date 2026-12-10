@@ -354,7 +354,7 @@ The files and directories of one crash state.
 |---|---|
 | `entries()` | Every path with its bytes (`None` for a directory), in path order, `/` separated |
 | `read(path)` | The bytes of one file, if the state has it |
-| `write_to(dir)` | Writes the state into a real directory, to inspect it with other tools |
+| `write_to(dir)` | Writes the state into a real directory, to inspect it with other tools. Any path type |
 
 ---
 
@@ -495,7 +495,7 @@ The Linux backend, and a reader and replayer for `dm-log-writes` logs that build
 
 Needs root (it runs `losetup`, `dmsetup`, `mkfs`, `mount`, `umount`, `sync`, `modprobe` directly as root or through `sudo -n`), the `dm-log-writes` module, `dm-flakey` for `Fault::writes`, and for XFS a device of at least 300 MiB.
 
-The work directory has to be the calling user's own and closed to everyone else, because root attaches, formats and mounts files in it by name. outage makes it with mode 0700 when it is missing and refuses one that belongs to another user or that its group or others can write to. One run at a time uses a work directory and a mount point. Runs in one process take turns by themselves, so the kernel tests of one test binary can run on the default test threads. Two processes need a work directory and a mount point each; a run that finds something mounted at the mount point stops with an error that says how to clear it. A failing run leaves the failing state's image in the work directory (`Failure::kept_at`); the other files there are scratch.
+The work directory has to be the calling user's own and closed to everyone else, because root attaches, formats and mounts files in it by name. outage makes it with mode 0700 when it is missing and refuses one that belongs to another user or that its group or others can write to. One run at a time uses a work directory and a mount point. Runs in one process take turns by themselves, so the kernel tests of one test binary can run on the default test threads. Two processes need a work directory and a mount point each; a run that finds something mounted at the mount point stops with an error that says how to clear it. The mount point is to be a directory, or a free name, in a directory nobody else can write to; a link is refused. A failing run leaves the failing state's image in the work directory (`Failure::kept_at`): the device as the crash left it, not yet mounted by anything, so mount a copy to keep it that way. The other files there are scratch.
 
 ```rust
 use outage::{Outage, kernel::{FileSystem, Kernel}};

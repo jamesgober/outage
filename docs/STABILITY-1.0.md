@@ -69,6 +69,9 @@ These are the calls I have not made. Each has the answer I lean to.
 7. **`Replayer::run` takes a check that returns `Result<(), String>`; `Outage::run` takes any error that prints.** The low-level one is mostly given closures that only look at a state and return `Ok(())`, and with a generic error each of those needs a type written out. I lean to leaving the two different.
 8. **A sampled crash point holds at most 65,536 states.** A sample is a list in memory, so it has a limit of its own whatever `per_point` says. Whether that number is the right one is open; nobody has asked for more.
 9. **A thread the workload leaves running.** It keeps reaching the same directory, and what it writes lands in the state being checked. The docs say to join them. Catching it would mean telling a stray thread from one the check started, and I do not see how without false alarms.
+10. **Getters.** `Model` and `Budget` can be asked for everything they were given. `Kernel` answers for its mount point only, and `Fault`, `Replayer` and `Outage` for nothing. Nobody has needed to read a builder back. I lean to adding them only where a caller asks.
+11. **The kernel backend checks some states twice.** Among the subsets of a run of cached writes are the ones that keep the first writes and no others, and each of those is also the state after the last of them. On the kernel backend a state is an image copy and a mount, so this is time. Skipping them changes the counts a run reports, and the numbers in the docs with them. I lean to doing it in a 1.x release with the numbers measured again.
+12. **A read-only handle can sync, and a positioned write through an append handle lands at its offset.** Both are on the list of differences from `std::fs`. Windows refuses the first and Linux appends for the second. Matching either means the simulated disk behaving differently by host, which it does nowhere else. I lean to leaving them as documented differences.
 
 ## Not in 1.0
 

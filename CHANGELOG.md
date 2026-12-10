@@ -67,8 +67,14 @@ whole API before it is frozen.
   A simulated disk has no links, times, permissions or open flags; the API
   reference says what each one answers there.
 - `Model` is `Copy`, and `Model`, `Names`, `Budget`, `Replay`, `Fault`,
-  `FileSystem`, `Kernel` and `Replayer` are `Hash`. `Kernel` and `Replayer`
-  are `PartialEq` and `Eq`.
+  `FileSystem`, `Kernel`, `Replayer`, `failpoint::When`,
+  `failpoint::Action` and `fs::FileType` are `Hash`. `Kernel` and
+  `Replayer` are `PartialEq` and `Eq`. `Image::read` and `Image::write_to`
+  take any path type.
+- `tests/names.rs`: a seeded search for false alarms in the name rules.
+  Random file and directory operations, then every file and directory
+  synced once in a random order: the disk has to be the tree, under each
+  rule. It found the two rename cases under Fixed.
 - The in-process model can leave a file ending inside one write. A write
   that grows a file over several blocks adds up to three lengths to the
   choices at a crash: after its first block, after half of them, and
@@ -151,7 +157,9 @@ whole API before it is frozen.
   20,000 checks were gone before the crash point that shows it. The total
   is now handed out over all crash points by the states each has, at least
   one check each while there is one for each, and
-  `Report::crash_points_skipped` counts the crash points that got none.
+  `Report::crash_points_skipped` counts the crash points that got none. A
+  crash point whose share does not reach all its states gets nothing kept
+  and everything kept first, and the rest in an order the seed picks.
   Breaking in behaviour: a bounded run checks other states than it did,
   and a `Replay` from 0.4 names the same state only if the total did not
   bind.
@@ -194,6 +202,53 @@ whole API before it is frozen.
 - A failpoint reached from a destructor while its thread is ending no
   longer panics, and a global point counts a hit that the thread's own
   point of the same name decided.
+- **A file that a rename replaced could come back for good.** `x` is
+  replaced by a rename, the file that replaced it moves on to another
+  directory, and both directories are synced: `x` is gone on any file
+  system, and under the strict and the unordered rule the old `x` was
+  durable again with nothing pending. A false alarm on correct code, in
+  0.1 to 0.4. The directory now keeps the removal of the old file as a
+  change of its own until it is synced.
+- **A file moved into a directory that was then removed could come back,
+  or be lost.** A removed directory can never be synced, so the name
+  changes it owned stayed pending for ever: a file moved into `trash`,
+  removed there, with `trash` removed and its parent synced, was back
+  under its old name. And a file moved through such a directory into a
+  third one could be in none of them. Now what happened inside a removed
+  directory is durable when its removal is, and a file that moved on
+  through it is under its first name until the directory it went to is
+  synced.
+- `File::try_clone` on a simulated disk gives a handle that shares the
+  position with the first, as `std` does. Each used to have its own, so a
+  store that scanned a log through a clone and then appended through the
+  handle wrote over the start of the file under outage and nowhere else.
+- A second crash is no longer listed for every state of recovery before
+  the budget is applied. A recovery that rewrote 48 blocks before its sync
+  ran out of memory with `.recovery(Budget::exhaustive())`, and with a
+  budget of eight it built the list all the same. The states are numbered
+  and taken in an order the seed picks.
+- A file that was written, never synced and removed keeps no pending
+  writes once its removal is durable. Its blocks stayed as choices at
+  every later crash point, so 64 KiB of scratch space turned a run that
+  fits the budget into a sample.
+- A state is built up to where the file can end and no further. With a
+  very large `Model::block`, set to make every write one block, each state
+  cost the block: 2.8 s for 285 states at 64 MiB.
+- A name with a NUL byte is refused with `InvalidInput` on a simulated
+  disk, as `std` refuses it.
+- The kernel backend checks its mount point as it checks its work
+  directory: a link, a file, or a name in a directory others can write to
+  is refused before root makes or mounts anything there. A work directory
+  under a directory others can write to is refused too, unless that one
+  has the sticky bit. Every mount is `nosuid,nodev`. A mount point reached
+  through a link, or one with a space in its name, is found in the table
+  of mounts.
+- The image a kernel-backend failure keeps is the device as the crash
+  left it. It used to be the file the check had mounted, with the journal
+  replayed and whatever recovery wrote in it.
+- A replay that stops with an error removes the images it made, and an
+  error about the work directory names it. A state that will not unmount
+  stops the run with `Error::Io`; it used to read as a failed check.
 
 ## [0.4.0] - 2026-12-09
 

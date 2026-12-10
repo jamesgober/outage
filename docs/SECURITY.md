@@ -74,9 +74,11 @@ Root attaches, formats and mounts image files in the work directory by name. A d
 - one that exists has to be a directory (not a link to one), owned by the calling user, and not writable by its group or by others, or the run stops before any command;
 - each image file is removed by name and made again with "create new", which does not follow a link.
 
-Do not point the work directory at `/tmp` itself or at any directory shared with other users. A directory of your own inside it is fine.
+Do not point the work directory at `/tmp` itself or at any directory shared with other users. A directory of your own inside it is fine: `/tmp` has the sticky bit, so nobody else can move it. Under a directory others can write to that has no sticky bit, the work directory is refused.
 
-The mount point is checked too: a run that finds something mounted there stops, with an error that says how to clear it.
+The mount point is checked too. Root makes it if it is missing, mounts on it and hands it to the calling user, so it has to be a directory, or a free name, where nobody else could have put a link: a link or a file is refused, and so is a name in a directory its group or others can write to. Your own directory in `/tmp` is taken; a name that is not there yet is not. `/mnt/outage` is the usual choice. A run that finds something mounted there stops, with an error that says how to clear it.
+
+Every file system the backend mounts is mounted `nosuid,nodev`. The images come from the run's own log, so this guards against nothing known; it costs nothing.
 
 ### What a run leaves behind
 
