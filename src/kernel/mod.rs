@@ -198,7 +198,7 @@ impl Fault {
     /// ```
     #[must_use]
     pub fn until(mut self, pushes: usize) -> Self {
-        self.until = Some(pushes.max(self.after + 1));
+        self.until = Some(pushes.max(self.after.saturating_add(1)));
         self
     }
 }
@@ -559,19 +559,25 @@ where
         .tears(kernel.tears)
         .block(kernel.block)
         .seed(seed);
+    // A state that will not unmount says nothing about the code under
+    // test: the run stops with the error, not with a failure.
+    let stuck: std::cell::RefCell<Option<io::Error>> = std::cell::RefCell::new(None);
     let mut check_image = |image: &Path, acked: &[A]| {
         device::mount_image(image, &kernel.mount, kernel.fs)
             .map_err(|e| format!("the file system does not mount: {e}"))?;
         let checked = crate::run::guarded(&kernel.mount, acked, &check);
-        let unmounted = device::unmount(&kernel.mount);
-        checked.and(unmounted.map_err(|e| format!("could not unmount the state: {e}")))
+        if let Err(e) = device::unmount(&kernel.mount) {
+            *stuck.borrow_mut() = Some(e);
+            return Err("could not unmount the state".to_owned());
+        }
+        checked
     };
     let mut recover = |image: &Path, acked: &[A]| {
         device::logged_check(kernel, image, || {
             crate::run::guarded(&kernel.mount, acked, &check)
         })
     };
-    replay::Explore {
+    let explored = replay::Explore {
         replayer: &replayer,
         log: &log,
         acks: &acks,
@@ -592,7 +598,14 @@ where
         }),
         second: recovery,
     }
-    .run(&mut check_image, &mut recover)
+    .run(&mut check_image, &mut recover);
+    match stuck.take() {
+        Some(e) => Err(Error::Io(io::Error::new(
+            e.kind(),
+            format!("outage: could not unmount the state: {e}"),
+        ))),
+        None => explored,
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

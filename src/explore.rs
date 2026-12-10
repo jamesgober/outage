@@ -199,7 +199,9 @@ pub(crate) fn plan(pending: &Pending, slots: &[Slot], cap: usize, seed: u64) -> 
             }
         }
     }
-    ops.sort_unstable_by_key(|op| std::cmp::Reverse(op.0));
+    // Stable: operations a failed sync dropped share its number, and their
+    // order is to be the same on every toolchain.
+    ops.sort_by_key(|op| std::cmp::Reverse(op.0));
 
     for (_, target) in &ops {
         if out.is_full() {

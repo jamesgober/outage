@@ -1446,6 +1446,11 @@ impl Failure {
     /// How to check this state again alone ([`Outage::replay`]); `None` for
     /// the kernel backend, which keeps the failing device image instead.
     ///
+    /// It names the state as the run first found it. [`Failure::lost`] and
+    /// [`Failure::image`] are that state after it was reduced, with
+    /// everything given back that the failure does not need, so the replay
+    /// may show more losses than the failure lists.
+    ///
     /// # Examples
     ///
     /// The failing run is the one shown on [`Failure`]: a store that
@@ -1518,6 +1523,10 @@ impl Failure {
 
     /// Where the failing device image was kept (kernel backend). After a
     /// second crash, the image that one left.
+    ///
+    /// The file is the device as the crash left it: no file system has
+    /// mounted it. Mounting it replays the journal into it, and a store's
+    /// recovery writes to it, so mount a copy to keep the state.
     ///
     /// # Examples
     ///
@@ -2000,6 +2009,10 @@ impl Outage {
     /// Checks only the one state a [`Failure`] named, instead of exploring
     /// (in-process backend). Use the seed the failure printed, and the
     /// model and budgets of the run that failed.
+    ///
+    /// The state is the one the run first found, before its losses were
+    /// reduced to the ones that matter, so its report can list more of
+    /// them than the first failure did.
     ///
     /// # Examples
     ///

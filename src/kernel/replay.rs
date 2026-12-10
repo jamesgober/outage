@@ -277,6 +277,23 @@ struct Images<'a> {
     made_base: bool,
     /// The size of the device: no entry may reach past it.
     size: u64,
+    /// A state failed its check: its image stays for whoever reads the
+    /// failure.
+    keep: bool,
+}
+
+impl Drop for Images<'_> {
+    /// However the walk ends, an error in the middle included, the images
+    /// it made do not stay: each is the size of the device.
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        let _ = std::fs::remove_file(&self.state_path);
+        if self.made_base {
+            let _ = std::fs::remove_file(&self.base_path);
+        }
+    }
 }
 
 /// A log entry that does not fit the device it is replayed onto. Applying
@@ -303,7 +320,16 @@ impl<'a> Images<'a> {
             .write(true)
             .create(true)
             .truncate(true)
-            .open(&base_path)?;
+            .open(&base_path)
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "outage: the work directory cannot hold {}: {e}",
+                        base_path.display()
+                    ),
+                )
+            })?;
         base.set_len(size)?;
         Ok(Self {
             log,
@@ -313,6 +339,7 @@ impl<'a> Images<'a> {
             whole: 0,
             made_base: true,
             size,
+            keep: false,
         })
     }
 
@@ -328,6 +355,7 @@ impl<'a> Images<'a> {
             whole: 0,
             made_base: false,
             size,
+            keep: false,
         })
     }
 
@@ -368,16 +396,10 @@ impl<'a> Images<'a> {
         std::fs::remove_file(&self.state_path)
     }
 
-    fn finish(self) -> io::Result<()> {
-        let Self {
-            base,
-            base_path,
-            made_base,
-            ..
-        } = self;
-        drop(base);
-        if made_base {
-            std::fs::remove_file(base_path)?;
+    fn finish(mut self) -> io::Result<()> {
+        if self.made_base {
+            self.made_base = false;
+            std::fs::remove_file(&self.base_path)?;
         }
         Ok(())
     }
@@ -912,7 +934,10 @@ impl<A> Explore<'_, A> {
                 Some(budget) if share > 0 => {
                     let recovery_log = match recover(&state_path, acked)? {
                         Ok(path) => path,
-                        Err(message) => return Err(failure(message, &state_path, None)),
+                        Err(message) => {
+                            images.keep = true;
+                            return Err(failure(message, &state_path, None));
+                        }
                     };
                     let second = Second {
                         replayer,
@@ -922,12 +947,22 @@ impl<A> Explore<'_, A> {
                         per_point: budget.per_point(),
                         seed: replayer.seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
                     };
-                    let used =
-                        second.run(&recovery_log, &mut rng, &mut report, check_image, &failure)?;
+                    let used = second
+                        .run(&recovery_log, &mut rng, &mut report, check_image, &failure)
+                        .inspect_err(|e| images.keep = matches!(e, Error::Failed(_)))?;
                     left = left.saturating_sub(used);
                 }
-                _ => check_image(&state_path, acked)
-                    .map_err(|message| failure(message, &state_path, None))?,
+                _ => {
+                    if let Err(message) = check_image(&state_path, acked) {
+                        // The check mounted the image: the file system
+                        // replayed its journal into it, and the check may
+                        // have written. What is kept is the state as the
+                        // crash left it, so it is built again.
+                        images.build(cut)?;
+                        images.keep = true;
+                        return Err(failure(message, &state_path, None));
+                    }
+                }
             }
             images.passed()?;
         }
@@ -1011,6 +1046,9 @@ impl<A> Second<'_, A> {
                     cut.lost(entries, origin),
                     trace(entries, origin, cut.point()),
                 );
+                // As the second crash left it, not as the check did.
+                images.build(cut)?;
+                images.keep = true;
                 return Err(failure(message, &state_path, Some(crash)));
             }
             images.passed()?;
@@ -1027,6 +1065,8 @@ pub(crate) fn copy_image(from: &Path, to: &Path) -> io::Result<()> {
     {
         let done = std::process::Command::new("cp")
             .arg("--sparse=always")
+            // Paths follow: a name that starts with a dash is a name.
+            .arg("--")
             .arg(from)
             .arg(to)
             .status()?;
@@ -1307,10 +1347,28 @@ mod tests {
                 }
                 other => panic!("expected a refused entry, got {other:?}"),
             }
-            let grown = std::fs::metadata(dir.join("outage-base.img")).map_or(0, |m| m.len());
-            assert!(grown <= 4 * 512, "the image grew to {grown} bytes");
+            // A replay that stops with an error leaves no image behind.
+            for image in ["outage-base.img", "outage-state.img"] {
+                assert!(!dir.join(image).exists(), "{image} was left");
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn test_replay_names_a_work_directory_it_cannot_use() {
+        let dir = temp("no-work");
+        let mut b = Builder::new(512);
+        let _ = b.mark("a0");
+        let _ = b.write(1, 1, 7, true);
+        let log = log_of(&dir, &b);
+        let missing = dir.join("not-there");
+        let result = Replayer::new(&missing, 4 * 512).run(&log, &[()], |_, _| Ok(()));
+        let Err(Error::Io(e)) = result else {
+            panic!("expected an error, got {result:?}");
+        };
+        assert!(e.to_string().contains("not-there"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

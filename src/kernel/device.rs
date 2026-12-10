@@ -89,7 +89,87 @@ fn private_work(work: &Path) -> io::Result<PathBuf> {
     if meta.mode() & 0o022 != 0 {
         return refuse("can be written to by its group or by others");
     }
+    // A directory above it that others can write to lets them put another
+    // directory in its place after this check. The sticky bit (`/tmp`)
+    // stops that: only the owner moves what is there.
+    for above in work.ancestors().skip(1) {
+        let mode = std::fs::metadata(above)?.mode();
+        if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+            return refuse(&format!(
+                "is under {}, which its group or others can write to",
+                above.display()
+            ));
+        }
+    }
     Ok(work)
+}
+
+/// The mount point, checked: root makes it if it is missing, mounts a file
+/// system on it and hands it to this user. It has to be a directory, or a
+/// free name, where nobody else can put a link first. Returns it as the
+/// kernel's table of mounts will show it.
+fn private_mount_point(at: &Path) -> io::Result<PathBuf> {
+    let at = std::path::absolute(at)?;
+    let refuse = |why: &str| {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "outage: the mount point {} {why}: root mounts a file system there, so it \
+                 must be a directory, or a free name, in a directory nobody else can write to",
+                at.display()
+            ),
+        ))
+    };
+    let own = match std::fs::symlink_metadata(&at) {
+        Ok(meta) if !meta.is_dir() => return refuse("is not a directory"),
+        // A directory of root's or of this user's is theirs to keep, also
+        // in a directory with the sticky bit.
+        Ok(meta) => meta.uid() == 0 || ids().is_some_and(|(user, _)| meta.uid() == user),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    // The nearest directory above it that exists: `mkdir -p` makes the rest.
+    for above in at.ancestors().skip(1) {
+        let Ok(meta) = std::fs::metadata(above) else {
+            continue;
+        };
+        let mode = meta.mode();
+        if mode & 0o022 != 0 && !(own && mode & 0o1000 != 0) {
+            return refuse(&format!(
+                "is in {}, which its group or others can write to",
+                above.display()
+            ));
+        }
+        break;
+    }
+    Ok(std::fs::canonicalize(&at).unwrap_or(at))
+}
+
+/// A path as `/proc/self/mounts` writes it, read back: a space, a tab, a
+/// newline and a backslash are written as a backslash and three octal
+/// digits.
+fn unescaped(field: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(byte) = bytes.get(i).copied() {
+        let octal = bytes.get(i + 1..i + 4).and_then(|digits| {
+            let text = std::str::from_utf8(digits).ok()?;
+            u8::from_str_radix(text, 8).ok()
+        });
+        match octal {
+            Some(escaped) if byte == b'\\' => {
+                out.push(escaped);
+                i += 4;
+            }
+            _ => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    PathBuf::from(std::ffi::OsString::from_vec(out))
 }
 
 /// A new, empty file of `len` bytes at `path`, replacing what was there.
@@ -110,12 +190,14 @@ fn fresh_image(path: &Path, len: u64) -> io::Result<()> {
 /// Refuses a mount point something is mounted at already: a run that is
 /// still going, or one that was killed before it could unmount.
 fn free_mount_point(at: &Path) -> io::Result<()> {
+    // As the kernel names it: without links on the way.
     let at = std::path::absolute(at)?;
+    let at = std::fs::canonicalize(&at).unwrap_or(at);
     let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
     let taken = mounts
         .lines()
         .filter_map(|line| line.split(' ').nth(1))
-        .any(|point| Path::new(point) == at);
+        .any(|point| unescaped(point) == at);
     if taken {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -188,8 +270,8 @@ pub(crate) fn heal(top: &str, lower: &str, sectors: &str) -> io::Result<()> {
 pub(crate) fn mount_image(image: &Path, at: &Path, fs: FileSystem) -> io::Result<()> {
     // XFS refuses a second file system with a UUID it has seen mounted.
     let options = match fs {
-        FileSystem::Xfs => "loop,nouuid",
-        FileSystem::Ext4 => "loop",
+        FileSystem::Xfs => "loop,nosuid,nodev,nouuid",
+        FileSystem::Ext4 => "loop,nosuid,nodev",
     };
     root("mount", &["-o", options, text(image)?, text(at)?]).map(|_| ())
 }
@@ -331,6 +413,7 @@ pub(crate) struct Device {
 impl Device {
     pub(crate) fn create(kernel: &Kernel) -> io::Result<Self> {
         let work = private_work(&kernel.work)?;
+        let _ = private_mount_point(&kernel.mount)?;
         free_mount_point(&kernel.mount)?;
         let data_image = work.join("outage-data.img");
         let log_image = work.join("outage-log.img");
@@ -373,7 +456,7 @@ impl Device {
         };
         let at = text(&kernel.mount)?.to_owned();
         let _ = root("mkdir", &["-p", &at])?;
-        let _ = root("mount", &[&device, &at])?;
+        let _ = root("mount", &["-o", "nosuid,nodev", &device, &at])?;
         mapped.mounted = true;
         let (user, group) =
             ids().ok_or_else(|| io::Error::other("outage: `id` did not say who this is"))?;
@@ -424,8 +507,8 @@ pub(crate) fn logged_check(
     let at = text(&kernel.mount)?;
     // noatime: a check that only reads must log nothing.
     let options = match kernel.fs {
-        FileSystem::Xfs => "noatime,nouuid",
-        FileSystem::Ext4 => "noatime",
+        FileSystem::Xfs => "noatime,nosuid,nodev,nouuid",
+        FileSystem::Ext4 => "noatime,nosuid,nodev",
     };
     if let Err(e) = root("mount", &["-o", options, &mapped.device(), at]) {
         mapped.teardown()?;
@@ -453,6 +536,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("outage-device-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        // Whatever the umask: the checks below look at who can write here.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         dir
     }
 
@@ -523,7 +608,80 @@ mod tests {
     }
 
     #[test]
+    fn test_a_mount_point_is_a_directory_or_a_free_name_nobody_else_can_reach() {
+        let dir = scratch("point");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A free name, and a directory that is there.
+        assert_eq!(
+            private_mount_point(&dir.join("free")).unwrap(),
+            dir.join("free")
+        );
+        std::fs::create_dir(dir.join("there")).unwrap();
+        let there = std::fs::canonicalize(dir.join("there")).unwrap();
+        assert_eq!(private_mount_point(&dir.join("there")).unwrap(), there);
+        // A free name two levels down: the nearest directory decides.
+        private_mount_point(&dir.join("a").join("b")).unwrap();
+        // A link, also one to a directory, and a file.
+        std::os::unix::fs::symlink(dir.join("there"), dir.join("link")).unwrap();
+        std::fs::write(dir.join("file"), b"").unwrap();
+        for name in ["link", "file"] {
+            let refused = private_mount_point(&dir.join(name)).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+            assert!(
+                refused.to_string().contains("is not a directory"),
+                "{refused}"
+            );
+        }
+        // In a directory others can write to: a free name is refused.
+        for mode in [0o777, 0o775, 0o1777] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            let refused = private_mount_point(&dir.join("free")).unwrap_err();
+            assert!(
+                refused.to_string().contains("can write to"),
+                "{mode:o}: {refused}"
+            );
+        }
+        // With the sticky bit, this user's own directory there is taken;
+        // without it, it is not.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        private_mount_point(&dir.join("there")).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(private_mount_point(&dir.join("there")).is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_private_work_refuses_a_directory_under_one_others_can_write_to() {
+        let dir = scratch("under");
+        let work = dir.join("work");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let refused = private_work(&work).unwrap_err();
+        assert!(refused.to_string().contains("is under"), "{refused}");
+        // The sticky bit keeps what is there its owner's.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(private_work(&work).unwrap(), work);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_a_path_from_the_table_of_mounts_is_read_back() {
+        assert_eq!(unescaped("/mnt/outage"), Path::new("/mnt/outage"));
+        assert_eq!(unescaped("/mnt/my\\040disk"), Path::new("/mnt/my disk"));
+        assert_eq!(unescaped("/a\\134b\\011c"), Path::new("/a\\b\tc"));
+        // A backslash that starts no escape is itself.
+        assert_eq!(unescaped("/a\\b\\04"), Path::new("/a\\b\\04"));
+    }
+
+    #[test]
     fn test_a_mount_point_in_use_is_refused() {
+        // Through a link too: the table has the place, not the link.
+        let dir = scratch("mount-link");
+        std::os::unix::fs::symlink("/proc", dir.join("link")).unwrap();
+        let taken = free_mount_point(&dir.join("link")).unwrap_err();
+        assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+        std::fs::remove_dir_all(dir).unwrap();
         let taken = free_mount_point(Path::new("/proc")).unwrap_err();
         assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
         let dir = scratch("mount");
