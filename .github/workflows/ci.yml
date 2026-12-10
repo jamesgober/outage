@@ -59,8 +59,9 @@ jobs:
   miri:
     name: Miri (in-process backend)
     runs-on: ubuntu-latest
-    # About forty minutes on a quiet runner.
-    timeout-minutes: 90
+    # Slow: fifty minutes at its quickest so far, and it has run past
+    # eighty. The widest tests are trimmed or left out under Miri.
+    timeout-minutes: 150
     env:
       MIRIFLAGS: "-Zmiri-disable-isolation"
     steps:
