@@ -831,6 +831,35 @@ impl Pending {
             .any(|(_, later)| later.node() == Some(node) && later.owner() != dir)
     }
 
+    /// For each directory and each file or directory that left it while
+    /// the pending name changes happened: the last change by which it left.
+    /// A rename out of the directory, a removal of the name it had there,
+    /// or the end of a name a rename had replaced it under.
+    fn left(&self) -> BTreeMap<(Ino, Ino), usize> {
+        // The tree as it was when each change happened: the durable one
+        // with every pending change before it.
+        let mut live = self.durable.clone();
+        let mut left = BTreeMap::new();
+        for (i, (_, op)) in self.names.iter().enumerate() {
+            match op {
+                NameOp::Rename { from_dir, node, .. } => {
+                    let _ = left.insert((*from_dir, *node), i);
+                }
+                NameOp::Unlink { dir, name } => {
+                    if let Some(held) = live.dir(*dir).and_then(|names| names.get(name)) {
+                        let _ = left.insert((*dir, *held), i);
+                    }
+                }
+                NameOp::Gone { dir, node, .. } => {
+                    let _ = left.insert((*dir, *node), i);
+                }
+                NameOp::Link { .. } => {}
+            }
+            live.apply_name(op);
+        }
+        left
+    }
+
     /// What becomes of each pending name change when the `picked` ones are
     /// kept. The names of one node are kept in order: a change that is kept
     /// takes with it every earlier pending change of the node it names,
@@ -872,6 +901,9 @@ impl Pending {
     /// With `crash` unset this is a sync and not a crash: what a removed
     /// directory owns is being made durable because it happened, so an
     /// arrival there is not dropped.
+    ///
+    /// [`left`](Self::left) says which change took a file or directory out
+    /// of a directory.
     fn named(&self, picked: &mut [bool], crash: bool) -> Tree {
         // Changes this function kept itself. They are not dropped again, so
         // the passes below end.
@@ -906,6 +938,11 @@ impl Pending {
             }
             let mut keep: Vec<usize> = Vec::new();
             let mut drop: Vec<usize> = Vec::new();
+            let left = if removed.is_empty() {
+                BTreeMap::new()
+            } else {
+                self.left()
+            };
             for dir in &removed {
                 let Some(names) = tree.dir(*dir) else {
                     continue;
@@ -927,11 +964,10 @@ impl Pending {
                         drop.extend(arrivals);
                         continue;
                     }
-                    let left = self.names.iter().rposition(|(_, op)| {
-                        matches!(op, NameOp::Rename { from_dir, node: n, .. }
-                            if from_dir == dir && n == node)
-                    });
-                    if let Some(j) = left.filter(|j| kept.get(*j) == Some(&Kept::No)) {
+                    // What took it out of the directory before the removal:
+                    // a rename, or a removal of its own.
+                    let out = left.get(&(*dir, *node)).copied();
+                    if let Some(j) = out.filter(|j| kept.get(*j) == Some(&Kept::No)) {
                         keep.push(j);
                     }
                 }
@@ -959,11 +995,24 @@ impl Pending {
                     *p = false;
                 }
             }
+            // A change that is kept this way is kept with what its
+            // directory changed before it. The directory wrote its changes
+            // in order, and an earlier one applied later, at the
+            // directory's own sync, would undo this one: a name made and
+            // removed again before a rename took it would be removed after
+            // the rename.
             for j in keep {
-                if let Some(p) = picked.get_mut(j) {
-                    *p = true;
+                let Some(owner) = self.names.get(j).map(|(_, op)| op.owner()) else {
+                    continue;
+                };
+                for (i, (_, op)) in self.names.iter().enumerate().take(j + 1) {
+                    if op.owner() == owner && kept.get(i) == Some(&Kept::No) {
+                        if let Some(p) = picked.get_mut(i) {
+                            *p = true;
+                        }
+                        let _ = forced.insert(i);
+                    }
                 }
-                let _ = forced.insert(j);
             }
         }
         tree

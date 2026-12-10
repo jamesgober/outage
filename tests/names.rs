@@ -224,7 +224,7 @@ fn search(model: Model, mid_syncs: bool, seeds: std::ops::Range<u64>) -> Vec<Str
 }
 
 /// How many seeds a search tries. Miri gets a handful.
-const SEEDS: u64 = if cfg!(miri) { 4 } else { 600 };
+const SEEDS: u64 = if cfg!(miri) { 4 } else { 20_000 };
 
 fn everything_synced_is_durable(model: Model) {
     for mid_syncs in [false, true] {
@@ -561,5 +561,99 @@ fn test_a_directory_moved_into_what_was_its_own_child_stays_in_reach() {
                 .unwrap_or_else(|e| panic!("{what}, {:?}: {e}", model.names()));
             assert!(report.states_checked > 0);
         }
+    }
+}
+
+/// A directory moves out of its parent into a name that a file had and
+/// lost just before, and the parent then moves into it. The sync that
+/// makes the second rename durable makes the first durable too, and with
+/// it what the top directory did to the name before: the file's removal
+/// is not applied after the rename, at the top directory's own sync.
+#[test]
+fn test_a_rename_made_durable_early_is_not_undone_by_what_its_directory_did_before() {
+    for model in [Model::strict(), Model::unordered(), Model::ordered()] {
+        let report = Outage::new()
+            .model(model)
+            .run(
+                |dir: &Path, acks: &mut Acks<u8>| {
+                    fs::create_dir(dir.join("d"))?;
+                    fs::write(dir.join("x"), b"gone")?;
+                    fs::remove_file(dir.join("x"))?;
+                    fs::create_dir(dir.join("d").join("x"))?;
+                    fs::rename(dir.join("d").join("x"), dir.join("x"))?;
+                    fs::rename(dir.join("d"), dir.join("x").join("y"))?;
+                    let file = dir.join("x").join("y").join("f");
+                    fs::write(&file, b"kept")?;
+                    fs::File::open(&file)?.sync_all()?;
+                    sync_dir(&dir.join("x").join("y"))?;
+                    sync_dir(&dir.join("x"))?;
+                    sync_dir(dir)?;
+                    acks.push(1);
+                    std::io::Result::Ok(())
+                },
+                |dir: &Path, acked: &[u8]| {
+                    if acked.is_empty() {
+                        return Ok(());
+                    }
+                    match fs::read(dir.join("x").join("y").join("f")) {
+                        Ok(bytes) if bytes == b"kept" => Ok(()),
+                        other => Err(format!("x/y/f is {other:?}")),
+                    }
+                },
+            )
+            .unwrap_or_else(|e| panic!("{:?}: {e}", model.names()));
+        assert!(report.states_checked > 0);
+    }
+}
+
+/// A durable file leaves a directory two levels down, in two renames, and
+/// both directories are then removed. A crash that keeps the removal of
+/// the outer one keeps what emptied it: the removal of the inner one, and
+/// the renames that took the file out.
+#[test]
+fn test_a_file_moved_out_of_two_directories_that_are_then_removed_is_not_lost() {
+    for model in [Model::strict(), Model::unordered(), Model::ordered()] {
+        let report = Outage::new()
+            .model(model)
+            .budget(Budget::new(256, 20_000))
+            .run(
+                |dir: &Path, acks: &mut Acks<u8>| {
+                    let inner = dir.join("outer").join("inner");
+                    fs::create_dir_all(&inner)?;
+                    fs::write(inner.join("f"), b"kept")?;
+                    fs::File::open(inner.join("f"))?.sync_all()?;
+                    sync_dir(&inner)?;
+                    sync_dir(&dir.join("outer"))?;
+                    sync_dir(dir)?;
+                    acks.push(1);
+                    fs::rename(inner.join("f"), dir.join("outer").join("g"))?;
+                    fs::rename(dir.join("outer").join("g"), dir.join("h"))?;
+                    fs::remove_dir(&inner)?;
+                    fs::remove_dir(dir.join("outer"))?;
+                    acks.push(2);
+                    std::io::Result::Ok(())
+                },
+                |dir: &Path, acked: &[u8]| {
+                    if acked.is_empty() {
+                        return Ok(());
+                    }
+                    let places = [
+                        dir.join("outer").join("inner").join("f"),
+                        dir.join("outer").join("g"),
+                        dir.join("h"),
+                    ];
+                    let found = places
+                        .iter()
+                        .filter(|p| fs::read(p).is_ok_and(|b| b == b"kept"))
+                        .count();
+                    if found == 1 {
+                        Ok(())
+                    } else {
+                        Err(format!("the file is in {found} places"))
+                    }
+                },
+            )
+            .unwrap_or_else(|e| panic!("{:?}: {e}", model.names()));
+        assert!(report.states_checked > 0);
     }
 }

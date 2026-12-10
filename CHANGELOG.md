@@ -227,8 +227,9 @@ what is still open. The numbers 0.5 to 0.8 were not used.
   replaced could be lost.** The crash state kept the removal and not the
   rename that had taken the file out first, so the file was in neither
   place. A false alarm on correct code. A crash that keeps the removal now
-  keeps every move out of the directory, also when the directory was
-  synced through a handle opened before it was removed. In the same way a
+  keeps every move out of the directory and the removal of every
+  directory that was in it, also when the directory was synced through a
+  handle opened before it was removed. In the same way a
   directory that moves out of its parent, with the parent then moved into
   it, is never inside itself. A second seeded search, which checks at
   every crash that nothing durable is lost, found these and is in the test
