@@ -973,6 +973,14 @@ impl Pending {
                 }
             }
             for (i, node, into) in moved {
+                // A directory that a later kept rename took on is no longer
+                // where this one put it, and this one closes no ring.
+                let still_there = tree
+                    .dir(into)
+                    .is_some_and(|names| names.values().any(|held| *held == node));
+                if !still_there {
+                    continue;
+                }
                 let Some(path) = tree.path_down(node, into) else {
                     continue;
                 };
@@ -990,11 +998,16 @@ impl Pending {
                 // directory inside itself, so one of them took a directory
                 // on the way down out of the way: before this rename, or
                 // after it and before a rename that is durable already.
-                // That move is durable with this rename.
+                // That move is durable with this rename. Or the directory
+                // this rename moved went on to another place before the
+                // one it went into was moved under it: then that later
+                // move of it is durable, and this rename is a name it has
+                // passed through.
                 let moves_one_out = |j: usize| {
                     kept.get(j) == Some(&Kept::No)
                         && matches!(self.names.get(j),
-                            Some((_, NameOp::Rename { node: n, .. })) if path.contains(n))
+                            Some((_, NameOp::Rename { node: n, .. }))
+                                if path.contains(n) || (j > i && *n == node))
                 };
                 // A crash drops the rename instead, unless the rename is
                 // one this function kept and will not drop.

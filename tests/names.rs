@@ -666,7 +666,7 @@ fn test_a_file_moved_out_of_two_directories_that_are_then_removed_is_not_lost() 
 #[test]
 fn test_a_sync_from_the_bottom_up_keeps_its_rename_and_opens_the_ring() {
     type Steps = fn(&Path) -> std::io::Result<PathBuf>;
-    let cases: [(&str, Steps); 2] = [
+    let cases: [(&str, Steps); 3] = [
         ("the move out came after", |dir| {
             fs::create_dir(dir.join("y"))?;
             fs::create_dir(dir.join("x"))?;
@@ -693,6 +693,19 @@ fn test_a_sync_from_the_bottom_up_keeps_its_rename_and_opens_the_ring() {
             sync_dir(&dir.join("y"))?;
             Ok(dir.join("y").join("d").join("x"))
         }),
+        ("the renamed directory itself went on", |dir| {
+            sync_dir(dir)?;
+            fs::create_dir(dir.join("d"))?;
+            fs::create_dir(dir.join("d").join("x"))?;
+            fs::create_dir(dir.join("d").join("d"))?;
+            fs::rename(dir.join("d").join("d"), dir.join("d").join("x"))?;
+            fs::rename(dir.join("d").join("x"), dir.join("x"))?;
+            fs::rename(dir.join("d"), dir.join("x").join("d"))?;
+            sync_dir(&dir.join("x"))?;
+            sync_dir(&dir.join("x").join("d"))?;
+            sync_dir(dir)?;
+            Ok(dir.join("x").join("d"))
+        }),
     ];
     for (case, steps) in cases {
         for model in [Model::strict(), Model::unordered(), Model::ordered()] {
@@ -709,9 +722,17 @@ fn test_a_sync_from_the_bottom_up_keeps_its_rename_and_opens_the_ring() {
                         let Some(inner) = acked.first() else {
                             return Ok(());
                         };
-                        match fs::metadata(dir.join(inner)) {
-                            Ok(meta) if meta.is_dir() => Ok(()),
-                            other => Err(format!("{} is {other:?}", inner.display())),
+                        // The innermost directory is there, and empty.
+                        match fs::read_dir(dir.join(inner)) {
+                            Ok(mut names) => match names.next() {
+                                None => Ok(()),
+                                Some(name) => Err(format!(
+                                    "{} holds {:?}",
+                                    inner.display(),
+                                    name.map(|n| n.file_name())
+                                )),
+                            },
+                            Err(e) => Err(format!("{}: {e}", inner.display())),
                         }
                     },
                 )
