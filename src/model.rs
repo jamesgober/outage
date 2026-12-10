@@ -981,7 +981,32 @@ impl Pending {
                 let out = self.names.iter().take(i).rposition(
                     |(_, op)| matches!(op, NameOp::Rename { node: n, .. } if path.contains(n)),
                 );
-                match out.filter(|j| kept.get(*j) == Some(&Kept::No)) {
+                if let Some(j) = out.filter(|j| kept.get(*j) == Some(&Kept::No)) {
+                    keep.push(j);
+                    continue;
+                }
+                // A sync does not drop what it is making durable. Every
+                // pending change happened, and the tree they give has no
+                // directory inside itself, so one of them took a directory
+                // on the way down out of the way: before this rename, or
+                // after it and before a rename that is durable already.
+                // That move is durable with this rename.
+                let moves_one_out = |j: usize| {
+                    kept.get(j) == Some(&Kept::No)
+                        && matches!(self.names.get(j),
+                            Some((_, NameOp::Rename { node: n, .. })) if path.contains(n))
+                };
+                // A crash drops the rename instead, unless the rename is
+                // one this function kept and will not drop.
+                let opens = if crash && !forced.contains(&i) {
+                    None
+                } else {
+                    (0..i)
+                        .rev()
+                        .chain(i + 1..self.names.len())
+                        .find(|j| moves_one_out(*j))
+                };
+                match opens {
                     Some(j) => keep.push(j),
                     None if !forced.contains(&i) => drop.push(i),
                     None => {}

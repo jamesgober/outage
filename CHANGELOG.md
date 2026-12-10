@@ -231,7 +231,8 @@ what is still open. The numbers 0.5 to 0.8 were not used.
   directory that was in it, also when the directory was synced through a
   handle opened before it was removed. In the same way a
   directory that moves out of its parent, with the parent then moved into
-  it, is never inside itself. A second seeded search, which checks at
+  it, is never inside itself, whether a crash or a sync from the bottom
+  up decides which of the renames are durable. A second seeded search, which checks at
   every crash that nothing durable is lost, found these and is in the test
   suite (`tests/names_kept.rs`).
 - `File::try_clone` on a simulated disk gives a handle that shares the

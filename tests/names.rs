@@ -657,3 +657,66 @@ fn test_a_file_moved_out_of_two_directories_that_are_then_removed_is_not_lost() 
         assert!(report.states_checked > 0);
     }
 }
+
+/// Directories turned round, with the syncs going from the bottom up, so
+/// the renames become durable out of order. The sync that would close a
+/// ring of directories makes durable the move that opens it, and the
+/// rename it was asked for is not left pending. In the first case that
+/// move came after the rename, in the second two of them came before it.
+#[test]
+fn test_a_sync_from_the_bottom_up_keeps_its_rename_and_opens_the_ring() {
+    type Steps = fn(&Path) -> std::io::Result<PathBuf>;
+    let cases: [(&str, Steps); 2] = [
+        ("the move out came after", |dir| {
+            fs::create_dir(dir.join("y"))?;
+            fs::create_dir(dir.join("x"))?;
+            fs::create_dir(dir.join("x").join("z"))?;
+            fs::rename(dir.join("y"), dir.join("x").join("z").join("y"))?;
+            fs::rename(dir.join("x").join("z"), dir.join("d"))?;
+            fs::rename(dir.join("x"), dir.join("d").join("y").join("d"))?;
+            sync_dir(&dir.join("d").join("y").join("d"))?;
+            sync_dir(&dir.join("d").join("y"))?;
+            sync_dir(&dir.join("d"))?;
+            sync_dir(dir)?;
+            Ok(dir.join("d").join("y").join("d"))
+        }),
+        ("two moves out came before", |dir| {
+            fs::create_dir(dir.join("d"))?;
+            fs::create_dir(dir.join("d").join("d"))?;
+            fs::rename(dir.join("d").join("d"), dir.join("y"))?;
+            fs::create_dir(dir.join("d").join("y"))?;
+            fs::rename(dir.join("d").join("y"), dir.join("y").join("d"))?;
+            fs::rename(dir.join("d"), dir.join("y").join("d").join("x"))?;
+            sync_dir(&dir.join("y").join("d").join("x"))?;
+            sync_dir(&dir.join("y").join("d"))?;
+            sync_dir(dir)?;
+            sync_dir(&dir.join("y"))?;
+            Ok(dir.join("y").join("d").join("x"))
+        }),
+    ];
+    for (case, steps) in cases {
+        for model in [Model::strict(), Model::unordered(), Model::ordered()] {
+            let report = Outage::new()
+                .model(model)
+                .run(
+                    move |dir: &Path, acks: &mut Acks<PathBuf>| {
+                        let inner = steps(dir)?;
+                        let inner = inner.strip_prefix(dir).map(Path::to_path_buf);
+                        acks.push(inner.unwrap_or_default());
+                        std::io::Result::Ok(())
+                    },
+                    |dir: &Path, acked: &[PathBuf]| {
+                        let Some(inner) = acked.first() else {
+                            return Ok(());
+                        };
+                        match fs::metadata(dir.join(inner)) {
+                            Ok(meta) if meta.is_dir() => Ok(()),
+                            other => Err(format!("{} is {other:?}", inner.display())),
+                        }
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{case}, {:?}: {e}", model.names()));
+            assert!(report.states_checked > 0);
+        }
+    }
+}
