@@ -1007,6 +1007,7 @@ fn test_a_fresh_directory_renamed_into_place_is_a_directory() {
 // ----- a total smaller than the run --------------------------------------------------------
 
 #[test]
+#[cfg_attr(miri, ignore = "hundreds of states of sixty blocks each")]
 fn test_a_total_too_small_for_the_run_still_reaches_its_last_crash_points() {
     // 60 writes nobody syncs, then an acknowledgement of all of them: the
     // crash point that shows it is the last one, and a total spent from the

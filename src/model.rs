@@ -1986,7 +1986,9 @@ mod tests {
     #[test]
     fn test_image_built_in_runs_is_the_image_built_block_by_block() {
         let mut rng = crate::rng::Rng::new(0x000B_10C5);
-        for round in 0..300u64 {
+        // Miri gets a handful of rounds.
+        let rounds = if cfg!(miri) { 12 } else { 300 };
+        for round in 0..rounds {
             let m = Model::strict().block([4, 8, 16][(round % 3) as usize]);
             let mut events = vec![link("f", 2)];
             for _ in 0..rng.below(7) + 1 {
