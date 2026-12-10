@@ -1326,3 +1326,110 @@ fn test_a_second_crash_with_more_states_than_fit_in_memory_keeps_to_its_budget()
     assert!(small.recovery_exhaustive, "{small}");
     assert!(small.recovery_states_checked >= 8, "{small}");
 }
+
+/// A cut changes the blocks it takes bytes from. When the sync that was to
+/// make it durable fails, those blocks are on the disk or not, as blocks a
+/// write changed are.
+#[test]
+fn test_a_failed_sync_leaves_the_blocks_a_cut_changed_on_the_disk_or_not() {
+    use outage::failpoint::{self, Action, When};
+    use std::{cell::RefCell, collections::BTreeSet, io::Seek, io::SeekFrom};
+
+    let states_after_the_failure = |cut: bool| {
+        let after: RefCell<BTreeSet<Vec<u8>>> = RefCell::new(BTreeSet::new());
+        let mut scope = failpoint::scope();
+        scope.arm(
+            "outage.fs.sync",
+            When::Nth(2),
+            Action::Error(io::ErrorKind::Other),
+        );
+        let _ = Outage::new()
+            .model(Model::strict().block(4))
+            .budget(Budget::exhaustive())
+            .without_recovery_crashes()
+            .run(
+                |dir: &Path, acks: &mut Acks<u8>| {
+                    let mut f = fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(dir.join("f"))?;
+                    f.write_all(b"abcdefgh")?;
+                    f.sync_all()?;
+                    fs::File::open(dir)?.sync_all()?;
+                    acks.push(1);
+                    if cut {
+                        f.set_len(2)?;
+                        f.set_len(8)?;
+                    } else {
+                        let _ = f.seek(SeekFrom::Start(2))?;
+                        f.write_all(&[0; 6])?;
+                    }
+                    assert!(f.sync_all().is_err());
+                    acks.push(2);
+                    io::Result::Ok(())
+                },
+                |dir: &Path, acked: &[u8]| {
+                    let bytes = fs::read(dir.join("f")).map_err(|e| e.to_string())?;
+                    if acked.len() == 2 {
+                        let _ = after.borrow_mut().insert(bytes);
+                    }
+                    Ok::<(), String>(())
+                },
+            )
+            .unwrap();
+        drop(scope);
+        after.into_inner()
+    };
+    let by_write = states_after_the_failure(false);
+    let by_cut = states_after_the_failure(true);
+    assert!(by_write.contains(&b"ab\0\0efgh"[..]));
+    assert!(by_write.contains(&b"abcd\0\0\0\0"[..]));
+    // The same bytes zeroed by a cut and a growth: the same states.
+    assert_eq!(by_cut, by_write);
+}
+
+/// A file that was written, never synced and removed is not on any disk a
+/// crash leaves once its removal is durable. Its blocks are not choices
+/// from then on.
+#[test]
+fn test_a_removed_file_takes_its_pending_writes_with_it() {
+    use std::{cell::RefCell, collections::BTreeSet, io::Seek, io::SeekFrom};
+
+    let run = |scratch: bool| {
+        let seen: RefCell<BTreeSet<Vec<u8>>> = RefCell::new(BTreeSet::new());
+        let report = Outage::new()
+            .without_recovery_crashes()
+            .run(
+                |dir: &Path, acks: &mut Acks<u8>| {
+                    let mut v = fs::File::create(dir.join("v"))?;
+                    v.write_all(&[1; 3072])?;
+                    v.sync_all()?;
+                    if scratch {
+                        fs::write(dir.join("scratch"), vec![9u8; 64 * 1024])?;
+                        fs::remove_file(dir.join("scratch"))?;
+                    }
+                    fs::File::open(dir)?.sync_all()?;
+                    acks.push(1);
+                    // Six blocks written over and not synced: 64 states.
+                    let _ = v.seek(SeekFrom::Start(0))?;
+                    v.write_all(&[2; 3072])?;
+                    io::Result::Ok(())
+                },
+                |dir: &Path, _: &[u8]| {
+                    let bytes = fs::read(dir.join("v")).map_err(|e| e.to_string())?;
+                    let _ = seen.borrow_mut().insert(bytes);
+                    Ok::<(), String>(())
+                },
+            )
+            .unwrap();
+        (report, seen.into_inner().len())
+    };
+    let (plain, plain_disks) = run(false);
+    let (with, with_disks) = run(true);
+    assert!(plain.exhaustive, "{plain}");
+    assert_eq!(plain_disks, 64);
+    assert!(with.exhaustive, "{with}");
+    assert_eq!(with_disks, 64);
+}

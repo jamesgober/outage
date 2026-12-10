@@ -2,7 +2,7 @@
 //! the table of disks that [`crate::fs`] routes paths through.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Component, Path, PathBuf},
     sync::{
@@ -320,6 +320,20 @@ impl Tree {
                 }
             }
         }
+    }
+
+    /// Every file and directory some directory holds under a name. The
+    /// directory need not be reachable itself: a new one whose own name is
+    /// still pending holds what was synced into it.
+    pub(crate) fn held(&self) -> BTreeSet<Ino> {
+        self.nodes
+            .values()
+            .filter_map(|node| match node {
+                Node::Dir(names) => Some(names.values().copied()),
+                Node::File(_) => None,
+            })
+            .flatten()
+            .collect()
     }
 
     /// Every reachable path with its bytes (`None` for a directory), in

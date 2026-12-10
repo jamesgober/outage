@@ -569,10 +569,16 @@ impl Pending {
         let mut full = base.clone();
         let mut touched = BTreeSet::new();
         for (j, (event, op)) in ops.iter().enumerate() {
-            if let FileOp::Write { offset, data } = op {
-                if !data.is_empty() {
+            match op {
+                FileOp::Write { offset, data } if !data.is_empty() => {
                     touched.extend(offset / block..=(offset + data.len() as u64 - 1) / block);
                 }
+                // A cut changes the blocks it takes bytes from, also when
+                // the file grows back to its length afterwards.
+                FileOp::SetLen { len } if *len < full.len() => {
+                    touched.extend(len / block..=(full.len() - 1) / block);
+                }
+                _ => {}
             }
             apply(&mut full, op);
             if j >= already {
@@ -744,6 +750,29 @@ impl Pending {
         let names = &self.names;
         self.gone
             .retain(|dir| names.iter().any(|(_, op)| op.owner() == *dir));
+        self.forget_removed_files();
+    }
+
+    /// Drops what is pending for files that no directory durably holds and
+    /// no pending name change names. Nothing can reach them after a crash,
+    /// so their blocks are not choices any more.
+    fn forget_removed_files(&mut self) {
+        if self.files.is_empty() {
+            return;
+        }
+        let linked = self.durable.held();
+        let named: BTreeSet<Ino> = self.names.iter().filter_map(|(_, op)| op.node()).collect();
+        let removed: Vec<Ino> = self
+            .files
+            .keys()
+            .filter(|file| !linked.contains(file) && !named.contains(file))
+            .copied()
+            .collect();
+        for file in removed {
+            let _ = self.files.remove(&file);
+            let _ = self.dropped.remove(&file);
+            let _ = self.ghosts.remove(&file);
+        }
     }
 
     /// Whether the node of pending name change `i`, which put it in
