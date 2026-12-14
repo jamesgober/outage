@@ -33,20 +33,20 @@ Nine configurations pass. One fails, and reproduces a report that has been open 
 
 ## Results
 
-One run, on GitHub's `ubuntu-26.04` runner, kernel `7.0.0-1020-azure`, Rust 1.100.1: [run 47751541989](https://github.com/jamesgober/outage/actions/runs/47751541989), 2026-12-07. The numbers are that run's, and its log prints them. A cell reads: crash states checked, at how many crash points. The counts move a little from run to run with the timing of the file system's own writeback; the outcomes have been the same in every run of these workloads so far. The survey ran again on outage 0.4.0, with whole writes and one power cut as here, and every outcome was the same: [run 48412798558](https://github.com/jamesgober/outage/actions/runs/48412798558), 2026-12-09.
+One run, on GitHub's `ubuntu-26.04` runner, kernel `7.0.0-1020-azure`, Rust 1.100.1, on the code that is outage 0.9.3: [run 49271724341](https://github.com/jamesgober/outage/actions/runs/49271724341), 2026-12-14. The numbers are that run's, and its log prints them. A cell reads: crash states checked, at how many crash points. The counts move a little from run to run with the timing of the file system's own writeback; the outcomes have been the same in every run of these workloads so far. This table was first filled from [run 47751541989](https://github.com/jamesgober/outage/actions/runs/47751541989) of 2026-12-07, and the survey ran again on outage 0.4.0 in [run 48412798558](https://github.com/jamesgober/outage/actions/runs/48412798558) of 2026-12-09; every outcome was the same each time. The counts here are lower than in those runs, at about the same crash points: since 0.9.3 a choice of cached writes that is the device after one of those writes is checked once, not twice. The [section on sled](#sled-0347) was written with the run of 2026-12-07, and where it says "this run" it means that one.
 
 | Crate | Version | A record is durable after | ext4 | XFS |
 |---|---|---|---|---|
-| [redb](https://crates.io/crates/redb) | 5.0.1 | `WriteTransaction::commit()` with `Durability::Immediate` (the default) | passes: 494 at 208 | passes: 390 at 150 |
+| [redb](https://crates.io/crates/redb) | 5.0.1 | `WriteTransaction::commit()` with `Durability::Immediate` (the default) | passes: 461 at 208 | passes: 350 at 150 |
 | [sled](https://crates.io/crates/sled) | 0.34.7 | `Db::flush()` | **fails** at the first record, [see below](#sled-0347) | **fails** at the first record, [see below](#sled-0347) |
-| [fjall](https://crates.io/crates/fjall) | 3.1.13 | `Database::persist(PersistMode::SyncAll)` | passes: 302 at 146 | passes: 139 at 113 |
-| [okaywal](https://crates.io/crates/okaywal) | 0.3.1 | `EntryWriter::commit()` | passes: 91 at 69 | passes: 83 at 67 |
-| SQLite, rollback journal | 3.54.1, through [rusqlite](https://crates.io/crates/rusqlite) 0.43.0 | `COMMIT` with `journal_mode=DELETE`, `synchronous=EXTRA` | passes: 1,218 at 476 | passes: 247 at 201 |
-| SQLite, write-ahead log | 3.54.1, through rusqlite 0.43.0 | `COMMIT` with `journal_mode=WAL`, `synchronous=FULL` | passes: 480 at 192 | passes: 150 at 102 |
-| [wal-db](https://crates.io/crates/wal-db) | 1.4.1 | `append_and_sync`, segmented log with 16 KiB segments | passes: 389 at 157 | passes: 124 at 96 |
-| [lsm-db](https://crates.io/crates/lsm-db) | 1.10.0 | `Lsm::put` with the `durability` feature | passes: 455 at 191 | passes: 133 at 101 |
-| [page-db](https://crates.io/crates/page-db) | 1.1.0 | `PageFile::write_page`, then `PageFile::sync()`; direct I/O, 4,096-byte pages | passes: 436 at 180 | passes: 96 at 80 |
-| [emdb](https://crates.io/crates/emdb) | 1.1.0 | `Emdb::flush()` | passes: 344 at 142 | passes: 122 at 90 |
+| [fjall](https://crates.io/crates/fjall) | 3.1.13 | `Database::persist(PersistMode::SyncAll)` | passes: 270 at 146 | passes: 133 at 113 |
+| [okaywal](https://crates.io/crates/okaywal) | 0.3.1 | `EntryWriter::commit()` | passes: 84 at 69 | passes: 82 at 67 |
+| SQLite, rollback journal | 3.54.1, through [rusqlite](https://crates.io/crates/rusqlite) 0.43.0 | `COMMIT` with `journal_mode=DELETE`, `synchronous=EXTRA` | passes: 1,069 at 460 | passes: 235 at 204 |
+| SQLite, write-ahead log | 3.54.1, through rusqlite 0.43.0 | `COMMIT` with `journal_mode=WAL`, `synchronous=FULL` | passes: 444 at 192 | passes: 133 at 102 |
+| [wal-db](https://crates.io/crates/wal-db) | 1.4.1 | `append_and_sync`, segmented log with 16 KiB segments | passes: 336 at 157 | passes: 117 at 96 |
+| [lsm-db](https://crates.io/crates/lsm-db) | 1.10.0 | `Lsm::put` with the `durability` feature | passes: 406 at 187 | passes: 124 at 101 |
+| [page-db](https://crates.io/crates/page-db) | 1.1.0 | `PageFile::write_page`, then `PageFile::sync()`; direct I/O, 4,096-byte pages | passes: 401 at 173 | passes: 95 at 80 |
+| [emdb](https://crates.io/crates/emdb) | 1.1.0 | `Emdb::flush()` | passes: 322 at 156 | passes: 113 at 90 |
 
 wal-db, lsm-db, page-db and emdb are my own crates. They are in the table on the same terms as the others: same workload, same rule, same runs.
 
@@ -122,19 +122,19 @@ The rule is the plain one carried over to updates and deletes: after a crash a k
 
 sled 0.34.7 is not run under it. It fails the plain workload at the first record, and a longer run would say the same thing again.
 
-One run, on GitHub's `ubuntu-26.04` runner, kernel `7.0.0-1020-azure`, Rust 1.100.1: [run 48429690521](https://github.com/jamesgober/outage/actions/runs/48429690521), 2026-12-10. Whole writes, one power cut, at most 4 subsets of each run of cached writes (the plain run takes 16; the larger workload has several times the log).
+The same run as the first table, on GitHub's `ubuntu-26.04` runner, kernel `7.0.0-1020-azure`, Rust 1.100.1, on the code that is outage 0.9.3: [run 49271724341](https://github.com/jamesgober/outage/actions/runs/49271724341), 2026-12-14. An earlier one, [run 48429690521](https://github.com/jamesgober/outage/actions/runs/48429690521), had the same nine outcomes and higher counts, for the reason given under the first table. Whole writes, one power cut, at most 4 subsets of each run of cached writes (the plain run takes 16; the larger workload has several times the log).
 
 | Crate | Version | ext4 | XFS |
 |---|---|---|---|
-| redb | 5.0.1 | passes: 1,437 at 987 | passes: 1,278 at 860 |
-| fjall | 3.1.13 | passes: 1,079 at 695 | passes: 516 at 456 |
-| okaywal | 0.3.1 | passes: 313 at 309 | passes: 311 at 307 |
-| SQLite, rollback journal | 3.54.1, through rusqlite 0.43.0 | passes: 4,055 at 2,803 | passes: 1,557 at 1,261 |
-| SQLite, write-ahead log | 3.54.1, through rusqlite 0.43.0 | passes: 1,411 at 1,011 | passes: 711 at 511 |
-| wal-db | 1.4.1 | passes: 1,863 at 1,247 | passes: 744 at 646 |
-| lsm-db | 1.10.0 | passes: 1,287 at 863 | passes: 579 at 475 |
-| page-db | 1.1.0 | passes: 440 at 390 | passes: 322 at 318 |
-| emdb | 1.1.0 | passes: 1,216 at 820 | passes: 564 at 458 |
+| redb | 5.0.1 | passes: 1,320 at 987 | passes: 1,168 at 858 |
+| fjall | 3.1.13 | passes: 983 at 695 | passes: 487 at 456 |
+| okaywal | 0.3.1 | passes: 314 at 310 | passes: 310 at 307 |
+| SQLite, rollback journal | 3.54.1, through rusqlite 0.43.0 | passes: 3,780 at 2,823 | passes: 1,494 at 1,293 |
+| SQLite, write-ahead log | 3.54.1, through rusqlite 0.43.0 | passes: 1,281 at 981 | passes: 613 at 511 |
+| wal-db | 1.4.1 | passes: 1,710 at 1,247 | passes: 696 at 646 |
+| lsm-db | 1.10.0 | passes: 1,200 at 882 | passes: 528 at 475 |
+| page-db | 1.1.0 | passes: 424 at 388 | passes: 321 at 318 |
+| emdb | 1.1.0 | passes: 1,117 at 820 | passes: 512 at 458 |
 
 Nine of nine pass on both file systems. [What a pass means](#what-a-pass-means-and-what-it-does-not) holds here as it does above: it is one workload, with one writer, and a pass says the crate kept its word on the states this run reached.
 
@@ -158,7 +158,7 @@ The rule is the `judge` function in [common.rs](../survey/src/common.rs).
 The workload runs once on a real file system on a `dm-log-writes` device, which records what reaches the block device. Then, from the first acknowledgement on, the device is rebuilt as it stood:
 
 - after every logged entry: every write, every flush, every acknowledgement;
-- for each run of writes still in the device's cache before a flush, with only some of them applied, up to 16 choices per run.
+- for each run of writes still in the device's cache before a flush, with only some of them applied, up to 16 choices per run. A choice that keeps the first writes and no others is the device after one of those writes, which the line above has, so it is checked once.
 
 Each of those is mounted, so the file system replays its own journal as it would after a power cut, and the rule is applied to what the crate finds there. [CRASH-MODEL.md](CRASH-MODEL.md) has the backend's rules in full.
 

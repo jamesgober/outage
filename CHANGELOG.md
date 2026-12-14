@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-14
+
+The kernel backend stops checking some crash states twice, so a run on it
+reports fewer states than it did for the same log. No result changed: every
+kernel run in CI and every row of the survey passes or fails as before.
+Nothing changes on the in-process backend, and there is no change to the
+API.
+
+A release that changes counts would be a minor release once 1.0 is out.
+It is made now, in the beta, so that the numbers in these docs do not move
+again on its account.
+
 ### Changed
 
 - The kernel backend no longer checks a subset of cached writes that is a
@@ -22,6 +34,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Kernel::subsets` and `Replayer::subsets` set the most subsets looked at
   for one run of cached writes, as before. The ones left out count towards
   that number, so the states checked for a run can be a few below it.
+- Every number in the docs that comes from the kernel backend was measured
+  again, in [one CI run](https://github.com/jamesgober/outage/actions/runs/49271712169) and
+  [one run of the survey](https://github.com/jamesgober/outage/actions/runs/49271724341),
+  both on the code of this release. The outcomes are the ones the pages
+  had. The counts are lower, and part of each difference is the file
+  system's own writeback, which moves these counts a little from run to
+  run:
+  - README, the careful log: 105 states on ext4 and 945 more after a
+    second crash (were 121 and 1,331), 68 on XFS (was 69). The careful
+    recovery passed 2,994 second crashes on ext4 and 2,379 on XFS (were
+    3,835 and 2,503).
+  - [cases/store-io](cases/store-io/README.md): 711 states on ext4 and 488
+    on XFS (were 739 and 493), with 4,000 more after a second crash on
+    each, as before. The rows for a device that fails are the same: 99
+    and 106 states, 1,120 more after a second crash.
+  - [docs/SURVEY.md](docs/SURVEY.md): both tables, every cell that passes.
+    In the first, redb on ext4 is 461 states at 208 crash points (was 494
+    at 208) and SQLite with a rollback journal is 1,069 at 460 (was 1,218
+    at 476). Nine configurations pass and sled 0.34.7 fails at the first
+    record on both file systems, as before.
+  - [docs/PERFORMANCE.md](docs/PERFORMANCE.md): the kernel backend's
+    states a second, from the same CI run: 8.0 on ext4 and 5.1 on XFS.
 - [What 1.0 would freeze](docs/STABILITY-1.0.md) has every open call of
   the beta settled, each with its reason, and says what 1.0 still waits
   for.
@@ -541,7 +575,8 @@ The API was read again next to two real uses, `cases/wal-db` and the new
   operation.
 - Examples `quick_start` and `planted_bugs`.
 
-[Unreleased]: https://github.com/jamesgober/outage/compare/v0.9.2...HEAD
+[Unreleased]: https://github.com/jamesgober/outage/compare/v0.9.3...HEAD
+[0.9.3]: https://github.com/jamesgober/outage/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/jamesgober/outage/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/jamesgober/outage/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/jamesgober/outage/compare/v0.4.0...v0.9.0
