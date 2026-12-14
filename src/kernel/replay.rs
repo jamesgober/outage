@@ -26,7 +26,9 @@ pub(crate) const CHECKED: &str = "outage-checked";
 /// could have kept, besides none and all (the prefix states cover those):
 /// at most `cap` distinct subsets, each sorted. Every proper subset when
 /// they fit; otherwise each write alone and all but each one (as many as
-/// fit), then seeded random subsets.
+/// fit), then seeded random subsets. Some of them keep the run's first
+/// writes and no others; [`plan`] leaves those out, since the prefix
+/// states cover them too.
 #[must_use]
 pub(crate) fn subsets(k: usize, cap: usize, seed: u64) -> Vec<Vec<usize>> {
     let mut out: Vec<Vec<usize>> = Vec::new();
@@ -150,9 +152,17 @@ fn tears(entry: &Entry, block: u64, most: usize) -> Vec<u64> {
         .collect()
 }
 
+/// Whether `kept` (sorted positions in a run of cached writes) is the
+/// run's first writes and no others.
+fn is_prefix(kept: &[usize]) -> bool {
+    kept.iter().enumerate().all(|(i, position)| i == *position)
+}
+
 /// The crash states of entries `first..end`, in the order they are built:
 /// at each entry, the subsets of the run of cached writes that starts
-/// there, then the entry torn, then the device with the entry applied.
+/// there, then the entry torn, then the device with the entry applied. A
+/// subset that keeps the run's first writes and no others is left out: it
+/// is the device with the last of them applied.
 pub(crate) fn plan(
     entries: &[Entry],
     first: usize,
@@ -174,6 +184,12 @@ pub(crate) fn plan(
                 .count();
             run_end = n + len;
             for kept in subsets(len, subset_cap, seed ^ n as u64) {
+                // The first writes of the run and no others: that is the
+                // device after the last of them, which is a state of its
+                // own further down.
+                if is_prefix(&kept) {
+                    continue;
+                }
                 cuts.push(Cut::Subset {
                     start: n,
                     len,
@@ -515,8 +531,10 @@ impl Replayer {
         }
     }
 
-    /// The most subsets checked for one run of cached writes; `0` checks
-    /// prefix states only.
+    /// The most subsets looked at for one run of cached writes; `0` checks
+    /// prefix states only. A subset that keeps the run's first writes and
+    /// no others is the device after the last of them, which is checked
+    /// anyway, so it is not checked a second time.
     ///
     /// # Examples
     ///
@@ -553,10 +571,11 @@ impl Replayer {
     /// // flush after them.
     /// let log = Log::open(&path)?;
     /// let replayer = Replayer::new(&dir, 8 * 512);
-    /// // The six proper subsets of the three writes, and the device after each
-    /// // of the five entries.
+    /// // Three writes have six proper subsets. Two of them, the first write
+    /// // alone and the first two, are the device after one of the writes. That
+    /// // leaves four, and the device after each of the five entries.
     /// let report = replayer.run(&log, &[()], |_image, _acked| Ok(()))?;
-    /// assert_eq!(report.states_checked, 6 + 5);
+    /// assert_eq!(report.states_checked, 4 + 5);
     /// let report = replayer.subsets(0).run(&log, &[()], |_image, _acked| Ok(()))?;
     /// assert_eq!(report.states_checked, 5);
     /// # drop(log);
@@ -732,7 +751,9 @@ impl Replayer {
     /// - for each run of cached writes, the device with only some of them
     ///   applied (in log order): every proper subset when they fit the cap
     ///   set with [`subsets`](Self::subsets), otherwise each write alone,
-    ///   all but each one, then seeded random subsets;
+    ///   all but each one, then seeded random subsets. The ones that keep
+    ///   the first writes and no others are left out: each is the device
+    ///   after one of those writes, which the line above has;
     /// - each write cut short ([`tears`](Self::tears)).
     ///
     /// `check_image` gets the path of the image file; mounting it is the
@@ -1242,31 +1263,77 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        // The mark, then six proper subsets of the run, then four prefixes.
-        assert_eq!(report.states_checked, 1 + 6 + 4);
+        // The mark, then the subsets of the run, then four prefixes. Of the
+        // six proper subsets, the first write alone and the first two are
+        // two of those prefixes, and are checked there only.
+        assert_eq!(report.states_checked, 1 + 4 + 4);
         assert_eq!(report.crash_points, 5);
-        let subset_states: BTreeSet<Vec<u8>> = states[1..7].iter().cloned().collect();
-        let want: BTreeSet<Vec<u8>> = [
-            vec![1, 0, 0],
-            vec![0, 2, 0],
-            vec![1, 2, 0],
-            vec![0, 0, 3],
-            vec![1, 0, 3],
-            vec![0, 2, 3],
-        ]
-        .into_iter()
-        .collect();
+        let subset_states: BTreeSet<Vec<u8>> = states[1..5].iter().cloned().collect();
+        let want: BTreeSet<Vec<u8>> = [vec![0, 2, 0], vec![0, 0, 3], vec![1, 0, 3], vec![0, 2, 3]]
+            .into_iter()
+            .collect();
         assert_eq!(subset_states, want);
         assert_eq!(
-            &states[7..],
+            &states[5..],
             &[vec![1, 0, 0], vec![1, 2, 0], vec![1, 2, 3], vec![1, 2, 3]]
         );
+        // No device is checked twice but the one a flush leaves as it was.
+        let distinct: BTreeSet<&Vec<u8>> = states.iter().collect();
+        assert_eq!(distinct.len(), states.len() - 1);
         // Prefix states only.
         let only = Replayer::new(&dir, 3 * 512)
             .subsets(0)
             .run(&log, &[()], |_, _| Ok(()))
             .unwrap();
         assert_eq!(only.states_checked, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plan has every subset the cap allows but the ones that keep the
+    /// run's first writes and no others, and it has the device after each
+    /// of those writes, which is what such a subset would be.
+    #[test]
+    #[cfg_attr(miri, ignore = "reads its logs from files")]
+    fn test_plan_leaves_out_the_subsets_that_are_the_device_after_a_write() {
+        assert!(is_prefix(&[0]) && is_prefix(&[0, 1, 2]));
+        assert!(!is_prefix(&[1]) && !is_prefix(&[0, 2]));
+        let dir = temp("prefix-subsets");
+        for k in 2..=7u64 {
+            let mut b = Builder::new(512);
+            let _ = b.mark("a0");
+            for i in 0..k {
+                let _ = b.write(i, 1, i as u8 + 1, false);
+            }
+            let _ = b.flush();
+            let log = log_of(&dir, &b);
+            let entries = log.entries();
+            for cap in [1, 4, 16, 200] {
+                let cuts = plan(entries, 1, entries.len(), 512, cap, 0, 9);
+                let got: Vec<Vec<usize>> = cuts
+                    .iter()
+                    .filter_map(|cut| match cut {
+                        Cut::Subset { kept, .. } => Some(kept.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let all = subsets(k as usize, cap, 9 ^ 1);
+                let want: Vec<Vec<usize>> = all
+                    .iter()
+                    .filter(|kept| !(0..kept.len()).eq(kept.iter().copied()))
+                    .cloned()
+                    .collect();
+                assert_eq!(got, want, "{k} writes, cap {cap}");
+                // What was left out is there as the device after a write.
+                for kept in all.iter().filter(|kept| !want.contains(kept)) {
+                    assert!(cuts.contains(&Cut::After(kept.len())), "{kept:?}");
+                }
+                // With every proper subset in reach, the first k - 1 writes
+                // give k - 1 of them that are not checked twice.
+                if (1usize << k) - 2 <= cap {
+                    assert_eq!(all.len() - want.len(), k as usize - 1);
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1524,21 +1591,22 @@ mod tests {
         // Two states of the workload, each checked with its writes logged.
         assert_eq!(first, [vec![0, 0, 0, 0], vec![1, 0, 0, 0]]);
         assert_eq!((report.states_checked, report.crash_points), (2, 2));
-        // For each: either cached write alone, then the log entry by entry.
-        // The mount's write is in every state, the unmount's in none.
-        assert_eq!(report.recovery_states_checked, 10);
+        // For each: the second cached write alone, then the log entry by
+        // entry. The first cached write alone is the log after its first
+        // entry, and is not checked twice. The mount's write is in every
+        // state, the unmount's in none.
+        assert_eq!(report.recovery_states_checked, 8);
         assert_eq!(report.recovery_crash_points, 6);
         assert_eq!(
-            &second[5..],
+            &second[4..],
             &[
-                vec![1, 5, 0, 9],
                 vec![1, 0, 6, 9],
                 vec![1, 5, 0, 9],
                 vec![1, 5, 6, 9],
                 vec![1, 5, 6, 9]
             ]
         );
-        assert!(report.to_string().contains("10 more after a second crash"));
+        assert!(report.to_string().contains("8 more after a second crash"));
         for left in ["outage-base.img", "outage-state.img", "outage-second.img"] {
             assert!(!dir.join(left).exists(), "{left} was left behind");
         }
@@ -1572,11 +1640,13 @@ mod tests {
         assert_eq!(report.recovery_states_checked, 2);
         assert!((1..=2).contains(&logged), "{logged}");
         assert_eq!(plain, 2 + (3 - logged));
-        // One subset or tear at most per entry of recovery.
+        // One subset or tear at most per entry of recovery. The one subset
+        // is the first cached write alone, which the log entry by entry
+        // has, so each state has the three entries and no more.
         let report = explore(&replayer, &log, &[()], Some(Budget::new(1, 1_000)))
             .run(&mut |_, _| Ok(()), &mut |_, _| Ok(Ok(rlog.clone())))
             .unwrap();
-        assert_eq!(report.recovery_states_checked, 3 * 4);
+        assert_eq!(report.recovery_states_checked, 3 * 3);
         // Off: the check runs once per state.
         let report = explore(&replayer, &log, &[()], None)
             .run(&mut |_, _| Ok(()), &mut |_, _| {

@@ -6,14 +6,14 @@
 
 <br>
 
-0.9 is the beta. This page is the list I would sign at 1.0, and next to it the list of what I have not decided. Nothing here is a promise yet: it is a draft to be read during the beta, and the second half is the part to argue with.
+0.9 is the beta. This page is the list I would sign at 1.0, and next to it the calls that were open when the beta started, each one settled now. Nothing here is a promise yet: it is a draft to be read during the beta, and what 1.0 still waits for is at the end.
 
 - [What 1.0 freezes](#what-10-freezes)
   - [Names and signatures](#names-and-signatures)
   - [Behaviour](#behaviour)
   - [What can still grow](#what-can-still-grow)
 - [What 1.0 does not freeze](#what-10-does-not-freeze)
-- [Still open](#still-open)
+- [The open points](#the-open-points)
 - [Not in 1.0](#not-in-10)
 - [What the beta has to show](#what-the-beta-has-to-show)
 
@@ -56,23 +56,23 @@ Settled does not mean closed. In 1.x a type can gain methods; `Report` can gain 
 - **How many states a bounded run checks.** A run that hits its budget is a sample. A minor release may sample better, skip more duplicates or order states differently, so the counts in a `Report` and the state a `Replay` names can differ between minor releases. Within a patch release they do not.
 - **`survey/`, `cases/`, `examples/`, `benches/` and `fuzz/`.** They are in the repository, not in the API. The survey's page is a dated record of one run and is not rerun for a release unless it says so.
 
-## Still open
+## The open points
 
-These are the calls I have not made. Each has the answer I lean to.
+These were the calls I had not made when the beta started. Each is settled now, one way or the other. What 1.0 still waits for is in [What the beta has to show](#what-the-beta-has-to-show).
 
-1. **Replays across versions.** Above I say a `Replay` is good within a patch release. The stricter promise, that 1.x never changes which state a seed gives, would pin the exploration order for good and block the improvements a sample most needs. I lean to the weaker promise, with the failing state's image (`Failure::image`, `Image::write_to`) as the thing to keep when a failure has to outlive an upgrade.
-2. **`Report` has public fields; every other result type has methods.** The fields are plain counts and the struct is `#[non_exhaustive]`, so nothing is at risk. It is still two styles in one module. Changing it touches every test that reads a count. I lean to leaving it.
-3. **The default for a failed sync.** Dropping the unwritten blocks is what Linux does, and CI saw it do so on ext4 and on XFS. A system that keeps the pages dirty writes them at the next sync. The default follows Linux because that is where most of this code runs and because it is the stricter of the two. `Model::failed_sync_drops(false)` gives the other. If 1.0 should default to the lenient rule instead, this is the moment.
-4. **The kernel backend's budgets.** 16 subsets, 3 tears and 2,000 second crashes were set by what finishes in a CI job on GitHub's runners. They are defaults, so they are behaviour, and they were tuned on one kind of machine.
-5. **How much of `std::fs` the shim has to cover.** Permissions and locks are not there, a simulated disk has no links and keeps no times, and nothing that does not go through `std::fs` at all is seen: memory maps, direct I/O, io_uring, async runtimes. The kernel backend is the answer for those today. Whether 1.0 needs any of them in process is open; I lean to no, with one exception worth a look: file locks, which many stores take on a lock file and which could be recorded as a no-op once the minimum Rust has `File::lock`.
-6. **`Budget::new(per_point, total)` takes two numbers of one type.** Swapped, it compiles and gives a run that plans 20,000 states at a crash point and stops after 64. The report shows it (few crash points reached, a bounded sample), but nothing stops it. Named setters would, at the price of a second way to build a budget. I lean to leaving `new`; its docs say which number comes first and what a run with the two swapped looks like.
-7. **`Replayer::run` takes a check that returns `Result<(), String>`; `Outage::run` takes any error that prints.** The low-level one is mostly given closures that only look at a state and return `Ok(())`, and with a generic error each of those needs a type written out. I lean to leaving the two different.
-8. **A sampled crash point holds at most 65,536 states.** A sample is a list in memory, so it has a limit of its own whatever `per_point` says. Whether that number is the right one is open; nobody has asked for more.
-9. **A thread the workload leaves running.** It keeps reaching the same directory, and what it writes lands in the state being checked. The docs say to join them. Catching it would mean telling a stray thread from one the check started, and I do not see how without false alarms.
-10. **Getters.** `Model` and `Budget` can be asked for everything they were given. `Kernel` answers for its mount point only, and `Fault`, `Replayer` and `Outage` for nothing. Nobody has needed to read a builder back. I lean to adding them only where a caller asks.
-11. **The kernel backend checks some states twice.** Among the subsets of a run of cached writes are the ones that keep the first writes and no others, and each of those is also the state after the last of them. On the kernel backend a state is an image copy and a mount, so this is time. Skipping them changes the counts a run reports, and the numbers in the docs with them. I lean to doing it in a 1.x release with the numbers measured again.
-12. **A read-only handle can sync, and a positioned write through an append handle lands at its offset.** Both are on the list of differences from `std::fs`. Windows refuses the first and Linux appends for the second. Matching either means the simulated disk behaving differently by host, which it does nowhere else. I lean to leaving them as documented differences.
-13. **A work directory under a directory its group can write to is refused, also when the group is yours alone.** On a system that gives every user a group of their own and a umask of 002, a directory made with `mkdir` is group writable and nobody else is in the group. The kernel backend cannot tell that group from a shared one, so it refuses and names the directory. `chmod g-w` on it, or a work directory somewhere else, gets past it. I lean to leaving it strict.
+1. **Replays across versions.** Settled: a `Replay` is good within a patch release and no further. The stricter promise, that 1.x never changes which state a seed gives, would pin the exploration order for good and block the improvements a sample most needs. `tests/same_states.rs` holds a patch release to it, and the failing state's image (`Failure::image`, `Image::write_to`) is the thing to keep when a failure has to outlive an upgrade.
+2. **`Report` has public fields; every other result type has methods.** Settled: it stays. The fields are plain counts and the struct is `#[non_exhaustive]`, so nothing is at risk, and changing it would touch every test that reads a count.
+3. **The default for a failed sync.** Settled: it stays the Linux rule, which drops the blocks the sync could not write. CI saw Linux do so on ext4 and on XFS, it is the stricter of the two rules, and `Model::failed_sync_drops(false)` gives the other.
+4. **The kernel backend's budgets.** Settled: 16 subsets, 3 tears and 2,000 second crashes stay. They were set by what finishes in a CI job on GitHub's runners, which is one kind of machine, and each of them is a setting.
+5. **How much of `std::fs` the shim has to cover.** Settled for 1.0: what it covers now. Permissions and locks are not there, a simulated disk has no links and keeps no times, and nothing that does not go through `std::fs` at all is seen: memory maps, direct I/O, io_uring, async runtimes. The kernel backend is the answer for those. File locks, which many stores take on a lock file, can come as an addition in a minor release after 1.0. Until then a lock taken through `std::fs` is not modelled, and the [API reference](./API.md#outagefs) says how to keep such a call out of a crash test.
+6. **`Budget::new(per_point, total)` takes two numbers of one type.** Settled: `new` stays as it is. Swapped, the two compile and give a run that stops after 64 checks. Its docs say which number comes first and what that run's report shows.
+7. **`Replayer::run` takes a check that returns `Result<(), String>`; `Outage::run` takes any error that prints.** Settled: the two stay different. The low-level one is mostly given closures that only look at a state and return `Ok(())`, and with a generic error each of those would need a type written out.
+8. **A sampled crash point holds at most 65,536 states.** Settled: the number stays. A sample is a list in memory, and a full one is large: about 230 MiB at a crash point with 64 unsynced writes of 4 KiB. It is reached only when `per_point` is set that high, or with `Budget::exhaustive()` at a crash point that has more states than a `usize` counts. Building the list as it is used would take that memory away without changing a state, and can come in a minor release.
+9. **A thread the workload leaves running.** Settled: it is not caught. It keeps reaching the same directory, and what it writes lands in the state being checked. The docs say to join them. Catching it would mean telling a stray thread from one the check started, and I do not see how without false alarms.
+10. **Getters.** Settled: none are added for 1.0. `Model` and `Budget` can be asked for everything they were given. `Kernel` answers for its mount point only, and `Fault`, `Replayer` and `Outage` for nothing. One is added when a caller asks for it.
+11. **The kernel backend checked some subsets twice.** Settled in 0.9.3: those are left out. Among the subsets of a run of cached writes are the ones that keep the first writes and no others, and each of those is the device after the last of them, which is a state of its own. The counts a kernel run reports went down with that, and the numbers in the docs were measured again. One repeat stays: a flush leaves the device as the write before it left it, and the state after a flush is still checked, because every logged entry is a crash point and reports number them that way.
+12. **A read-only handle can sync, and a positioned write through an append handle lands at its offset.** Settled: both stay as documented differences from `std::fs`. Windows refuses the first and Linux appends for the second. Matching either would mean the simulated disk behaving differently by host, which it does nowhere else.
+13. **A work directory under a directory its group can write to is refused, also when the group is yours alone.** Settled: it stays strict. On a system that gives every user a group of their own and a umask of 002, a directory made with `mkdir` is group writable and nobody else is in the group. The kernel backend cannot tell that group from a shared one without the user database, which is not always on the machine. `chmod g-w` on the directory the error names, or a work directory somewhere else, gets past it.
 
 ## Not in 1.0
 
@@ -88,9 +88,9 @@ Each of these can arrive in 1.x as an addition. None needs a break.
 
 ## What the beta has to show
 
-Before I would call it 1.0:
+Before I would call it 1.0, with where each stands:
 
-- outage in the test suites of at least two crates that are not toys, through one release cycle of each, without a change to the API on their account;
-- the kernel backend on a kernel other than the one GitHub's runner ships, and on real hardware at least once;
-- every open point above closed, one way or the other, and written into this page;
-- no report of a false alarm left unexplained: a state outage called possible that the file system in question cannot produce under the rule that was chosen.
+- **outage in the test suites of at least two crates that are not toys, through one release cycle of each, without a change to the API on their account.** Waiting. wal-db runs its crash tests on outage from its 1.8.0, and that is one crate. A second is still to come.
+- **The kernel backend on a kernel other than the one GitHub's runner ships, and on real hardware at least once.** Waiting. Neither has been done.
+- **Every open point above closed, one way or the other, and written into this page.** Done.
+- **No report of a false alarm left unexplained**: a state outage called possible that the file system in question cannot produce under the rule that was chosen. None is open. One thing is still to run to its end: a long seeded search of the name rules, 180 million seeds for each rule. The last search that finished, 8 million seeds for each rule on 0.9.2, raised no alarm.

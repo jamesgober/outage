@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The kernel backend no longer checks a subset of cached writes that is a
+  state it checks anyway. Among the subsets of a run of cached writes are
+  the ones that keep the run's first writes and no others, and each of
+  those is the device after the last of them, which is checked as the
+  state after that entry. With three cached writes before a flush, six
+  proper subsets were checked and two of them twice; now four are. A run
+  reports fewer states for the same log, in `states_checked` and in the
+  count after a second crash. No state that was reached is left out, and
+  the in-process backend is not touched: `tests/same_states.rs` passes
+  unchanged.
+- `Kernel::subsets` and `Replayer::subsets` set the most subsets looked at
+  for one run of cached writes, as before. The ones left out count towards
+  that number, so the states checked for a run can be a few below it.
+- [What 1.0 would freeze](docs/STABILITY-1.0.md) has every open call of
+  the beta settled, each with its reason, and says what 1.0 still waits
+  for.
+
 ## [0.9.2] - 2026-12-14
 
 Faster in five places. No change to the API, and a bounded run checks the

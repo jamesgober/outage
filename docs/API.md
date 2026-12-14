@@ -549,7 +549,7 @@ Replays a log into crash states, with the mount step left to the caller.
 | `block(bytes)` | As on `Kernel`, except that the default (`0`) is the log's sector size: the replayer does not know what file system is on the device |
 | `run(&log, &acks, check_image)` | Calls `check_image(image_path, acked)` for each state |
 
-For each run of cached writes before a flush, the states that keep only some of them are every proper subset when those fit the cap; otherwise each write alone, all but each one, then seeded random subsets.
+For each run of cached writes before a flush, the states that keep only some of them are every proper subset when those fit the cap; otherwise each write alone, all but each one, then seeded random subsets. A subset that keeps the first writes and no others is the device after one of those writes, which is a state already, so it is not checked twice.
 
 The replayer gives the states of one crash. A second crash during recovery and a device that fails are `Kernel`'s: they need the devices it sets up.
 

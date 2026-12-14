@@ -256,7 +256,7 @@ So the log up to a mark holds only what a power cut at that moment would keep.
 From the first acknowledgement's mark on:
 
 - **After every entry.** The device with the log applied up to and including that entry: every write, flush, FUA write and mark.
-- **Subsets of cached writes.** Writes that are not FUA are logged as a run just before the flush that makes them durable. A crash before that flush can keep any of them. For each run, the device with only some of its writes applied, in log order: every proper subset when they fit `Kernel::subsets`, otherwise each write alone, all but each one, then seeded random subsets up to the cap.
+- **Subsets of cached writes.** Writes that are not FUA are logged as a run just before the flush that makes them durable. A crash before that flush can keep any of them. For each run, the device with only some of its writes applied, in log order: every proper subset when they fit `Kernel::subsets`, otherwise each write alone, all but each one, then seeded random subsets up to the cap. A subset that keeps the first writes and no others is the device after one of those writes, which the line above has, so it is not checked a second time.
 - **Tears.** A write longer than one block cut short at a block boundary, with everything before it on the device and nothing after it: at the first, the middle and the last boundary inside the write (`Kernel::tears`, default 3; `0` tears nothing). FUA writes are torn like cached ones. A boundary is a multiple of `Kernel::block` on the device.
 
 Each state is a copy of the device image, mounted with `mount -o loop`. The file system replays its journal as it would after a power cut, and the check runs on the mount.

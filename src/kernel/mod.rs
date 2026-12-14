@@ -337,8 +337,10 @@ impl Kernel {
         self
     }
 
-    /// Sets the most subsets checked for one run of cached writes (default
-    /// 16; `0` checks prefix states only).
+    /// Sets the most subsets looked at for one run of cached writes (default
+    /// 16; `0` checks prefix states only). A subset that keeps the run's
+    /// first writes and no others is the device after the last of them,
+    /// which is checked anyway, so it is not checked a second time.
     ///
     /// # Examples
     ///
