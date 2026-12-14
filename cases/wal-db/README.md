@@ -189,7 +189,7 @@ The runner prints this table from what it measured and exits 1 if any row differ
    - the `cfg` on wal-db's two `sync_dir` functions gains a `windows_path` switch, so the Windows side (which does nothing) can be compiled on any host;
    - the manifest gains the `outage` dependency under `cfg(outage)`.
 
-   Nothing else in wal-db is touched. A simulated disk can only see file calls that are routed to it, so some patch of this kind is needed for any crate that does not have the import swap built in.
+   Nothing else in wal-db is touched. A simulated disk can only see file calls that are routed to it, so some patch of this kind is needed for any crate that does not have the import swap built in. wal-db has it built in from 1.8.0, where `--cfg outage` and `--cfg windows_path` do what these patches do.
 3. **Generates a test crate** that depends on the copy and holds the finding's test. Its manifest points `outage` at this repository.
 4. **Runs the test** with `RUSTFLAGS="--cfg outage --cfg windows_path"`, and on a Unix host once more without `windows_path` under the strict rule. The third finding is run the second way only.
 

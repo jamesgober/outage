@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-14
+
+No change to the library. A third finding in `cases/wal-db`, one more
+store in the planted-bugs example, and a README in the package that says
+what the repository says.
+
 ### Added
 
 - A third finding in `cases/wal-db`, rerun by the same command against
@@ -24,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `examples/planted_bugs.rs` also runs the log that ignores a failed sync,
   so the example shows all nine planted bugs the tests have. The README
   said eight in one place and listed nine in another; both say nine now.
+- The README says that wal-db, from 1.8.0, runs its own crash tests on
+  outage's simulated disk, and names the two bugs its release notes say
+  those tests found. Both rest on the in-process model, with no power cut
+  to a real disk.
 
 ## [0.9.0] - 2026-12-10
 
@@ -470,7 +480,8 @@ The API was read again next to two real uses, `cases/wal-db` and the new
   operation.
 - Examples `quick_start` and `planted_bugs`.
 
-[Unreleased]: https://github.com/jamesgober/outage/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/jamesgober/outage/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/jamesgober/outage/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/jamesgober/outage/compare/v0.4.0...v0.9.0
 [0.4.0]: https://github.com/jamesgober/outage/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jamesgober/outage/compare/v0.2.0...v0.3.0
