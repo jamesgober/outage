@@ -50,14 +50,14 @@ The writable open writes: it is the store's recovery. Those writes are logged an
 
 ## The result
 
-One run, on GitHub's `ubuntu-26.04` runner, kernel 7.0, Rust 1.100.1: [run 49271712169](https://github.com/jamesgober/outage/actions/runs/49271712169), 2026-12-14, on the code that is outage 0.9.3. store-io chose io_uring there.
+One run, on GitHub's `ubuntu-26.04` runner, kernel 7.0, Rust 1.100.1: [run 49291445814](https://github.com/jamesgober/outage/actions/runs/49291445814), 2026-12-14, on the code that is outage 0.9.4. store-io chose io_uring there.
 
 A power cut, writes torn at 4,096-byte boundaries:
 
 | File system | Crash states checked | Crash points | Log entries | More after a second crash | Outcome |
 |---|---|---|---|---|---|
-| ext4 | 711 | 336 | 957 | 4,000 at 3,361 points inside recovery | passes |
-| XFS | 488 | 296 | 872 | 4,000 at 3,790 points inside recovery | passes |
+| ext4 | 703 | 325 | 951 | 4,000 at 3,348 points inside recovery | passes |
+| XFS | 486 | 296 | 874 | 4,000 at 3,787 points inside recovery | passes |
 
 A device that fails, one run for every fourth of the 109 pushes:
 
@@ -65,10 +65,10 @@ A device that fails, one run for every fourth of the 109 pushes:
 |---|---|---|---|---|---|
 | ext4 | every write and flush | 28 | 99 | 1,120 | passes |
 | ext4 | every request | 28 | 106 | 1,120 | passes |
-| XFS | every write and flush | 28 | 99 | 1,120 | passes |
-| XFS | every request | 28 | 106 | 1,120 | passes |
+| XFS | every write and flush | 28 | 99 | 1,111 | passes |
+| XFS | every request | 28 | 106 | 1,111 | passes |
 
-Every state passed both opens. The second crashes are a bounded sample: 4,000 states in the first table, 40 for each run in the second. The counts depend on when the file system wrote things back, so another run will not match them exactly. They are also a little lower than a run before outage 0.9.3 gave for the same log: since then a choice of cached writes that is the device after one of those writes is checked once, not twice. A run of 2026-12-09 had 739 states on ext4 and 493 on XFS, and the same outcome in every row.
+Every state passed both opens. The second crashes are a bounded sample: 4,000 states in the first table, up to 40 for each run in the second. The counts depend on when the file system wrote things back, so another run will not match them exactly. They are also a little lower than a run before outage 0.9.3 gave for the same log: since then a choice of cached writes that is the device after one of those writes is checked once, not twice. A run of 2026-12-09 had 739 states on ext4 and 493 on XFS, and the same outcome in every row.
 
 In the same run `dry` passed on Linux (io_uring), on macOS (one system call per operation) and on Windows (I/O completion ports).
 

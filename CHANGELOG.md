@@ -31,9 +31,31 @@ on the in-process backend.
   says what was lost.
 
   `sync` was already among the commands the backend runs as root, so
-  nothing new has to be allowed. A run's log has a few more entries before
-  the first acknowledgement. Crash states are counted from the first
-  acknowledgement on.
+  nothing new has to be allowed.
+
+### Changed
+
+- A run on the kernel backend has a few more log entries before the first
+  acknowledgement: the flush of the setup. On XFS the crash points from
+  there on are the ones 0.9.3 had. On ext4 a run has about two more crash
+  points and a few more states. No outcome changed: CI's kernel runs, the
+  store-io case and every row of the survey pass or fail as before.
+- The numbers in the docs that come from the kernel backend were measured
+  once more on this code, in [one CI run](https://github.com/jamesgober/outage/actions/runs/49291445814)
+  and [one run of the survey](https://github.com/jamesgober/outage/actions/runs/49282569390):
+  - README, the careful log: 107 states on ext4 and 963 more after a
+    second crash (0.9.3: 105 and 945), 69 on XFS (68). The careful
+    recovery passed 3,106 second crashes on ext4 and 2,361 on XFS (2,994
+    and 2,379).
+  - [cases/store-io](cases/store-io/README.md): 703 states at 325 crash
+    points on ext4 and 486 at 296 on XFS (711 at 336 and 488 at 296). With
+    a device that fails, the XFS rows have 1,111 states after a second
+    crash, where they had 1,120: that budget is up to 40 for each run.
+  - [docs/SURVEY.md](docs/SURVEY.md): both tables. On XFS all but three
+    cells are the ones 0.9.3 had; on ext4 every cell moved, most of them
+    by a few crash points.
+  - [docs/PERFORMANCE.md](docs/PERFORMANCE.md): 7.5 states a second on
+    ext4 and 7.7 on XFS in that CI run.
 
 ## [0.9.3] - 2026-12-14
 

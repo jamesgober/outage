@@ -93,10 +93,10 @@ One measurement, from CI on GitHub's hosted Ubuntu runner with a 512 MiB device,
 
 | File system | States checked | Time | States a second |
 |---|---|---|---|
-| ext4 | 4,711 | 9 min 47 s | 8.0 |
-| XFS | 4,488 | 14 min 33 s | 5.1 |
+| ext4 | 4,703 | 10 min 31 s | 7.5 |
+| XFS | 4,486 | 9 min 42 s | 7.7 |
 
-The times are for the whole step, the workload included, in [one run](https://github.com/jamesgober/outage/actions/runs/49271712169) on the code that is outage 0.9.3. They move with the runner as much as with anything: an earlier run had ext4 at 6.5 states a second and XFS at 7.0. Plan a kernel-backend test by its budget: a thousand states are between two and three and a half minutes.
+The times are for the whole step, the workload included, in [one run](https://github.com/jamesgober/outage/actions/runs/49291445814) on the code that is outage 0.9.4. They move with the runner as much as with anything: two earlier runs had ext4 at 6.5 and 8.0 states a second, and XFS at 7.0 and 5.1. Plan a kernel-backend test by its budget: a thousand states are between two and three and a half minutes.
 
 ## What to do with a slow test
 
