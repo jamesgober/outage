@@ -196,6 +196,11 @@ impl Budget {
     /// all of them checked. One with more is sampled: `per_point` states,
     /// and never more than 65,536, since a sample is held in memory.
     ///
+    /// The small number comes first. Both are of one type, so the two the
+    /// wrong way round compile as well: `Budget::new(20_000, 64)` is a run
+    /// that stops after 64 checks. The report shows it: `states_checked`
+    /// stops at 64 and `exhaustive` is `false`.
+    ///
     /// # Examples
     ///
     /// ```
@@ -2600,10 +2605,21 @@ impl Outage {
                 if !cuts_something(event) {
                     continue;
                 }
-                let slots = pending.slots(&self.model);
-                let plan = plan_at(&pending, &slots, q);
-                complete &= plan.complete;
-                sizes.push(plan.len());
+                // A recovery that writes thousands of times without a sync
+                // has as many points, and building the choices at each one
+                // from everything pending is the square of that. Past the
+                // first few writes the number is known without them.
+                let (size, all) = match explore::plan_size_if_known(&pending, cuts.budget.per_point)
+                {
+                    Some(known) => known,
+                    None => {
+                        let slots = pending.slots(&self.model);
+                        let plan = plan_at(&pending, &slots, q);
+                        (plan.len(), plan.complete)
+                    }
+                };
+                complete &= all;
+                sizes.push(size);
             }
         }
         if sizes.is_empty() {
@@ -2939,11 +2955,15 @@ fn planned(events: &[Event], model: &Model, budget: Budget) -> Vec<usize> {
     for (point, event) in events.iter().enumerate() {
         pending.advance(point, event, model);
         acknowledged |= matches!(event.op, Op::Ack);
-        planned.push(if acknowledged {
+        planned.push(if !acknowledged {
+            0
+        } else if budget.per_point > 0 && pending.writes_at_least(budget.per_point) {
+            // More states than the budget takes at one point, without
+            // building the choices to count them.
+            budget.per_point
+        } else {
             let here = explore::count(&pending.slots(model)).min(budget.per_point as u128);
             usize::try_from(here).unwrap_or(usize::MAX)
-        } else {
-            0
         });
     }
     planned

@@ -125,6 +125,9 @@ struct Point {
 
 /// Points armed anywhere in the process. Zero is the fast path of [`hit`].
 static ARMED: AtomicUsize = AtomicUsize::new(0);
+/// How many of the armed points are global ones. While it is zero a hit
+/// stays on its own thread and takes no lock.
+static GLOBAL_ARMED: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Points every thread sees.
 static GLOBAL: Mutex<Vec<Point>> = Mutex::new(Vec::new());
@@ -220,8 +223,15 @@ fn hit_armed(name: &str) -> io::Result<()> {
         .try_with(|l| count(&mut l.borrow_mut(), name))
         .ok()
         .flatten();
-    // Both tables count the hit, whichever fires.
-    let global = count(&mut global(), name);
+    // Both tables count the hit, whichever fires. The global one is behind
+    // a lock every thread shares, so it is looked at only while it holds a
+    // point: tests that each arm points of their own do not wait on each
+    // other.
+    let global = if GLOBAL_ARMED.load(Ordering::Relaxed) == 0 {
+        None
+    } else {
+        count(&mut global(), name)
+    };
     match local.or(global) {
         None => Ok(()),
         Some(Action::Error(kind)) => Err(io::Error::new(kind, format!("failpoint `{name}` fired"))),
@@ -361,6 +371,7 @@ impl Scope {
         };
         if self.turn.is_some() {
             global().push(point);
+            let _ = GLOBAL_ARMED.fetch_add(1, Ordering::Relaxed);
         } else {
             LOCAL.with(|l| l.borrow_mut().push(point));
         }
@@ -437,6 +448,7 @@ impl Drop for Scope {
         let ids = std::mem::take(&mut self.ids);
         if self.turn.is_some() {
             global().retain(|p| !ids.contains(&p.id));
+            let _ = GLOBAL_ARMED.fetch_sub(ids.len(), Ordering::Relaxed);
             // The scope cannot move to another thread, so this is the
             // thread that took the turn.
             let _ = HOLDS_TURN.try_with(|h| h.set(false));
@@ -507,6 +519,41 @@ mod tests {
         assert_eq!(s.hits(name), 1);
         drop(s);
         assert!(hit(name).is_ok());
+    }
+
+    /// The table every thread shares is looked at only while it holds a
+    /// point. A thread with points of its own sees a global point that is
+    /// armed later, stops seeing it when its scope ends, and sees the next.
+    #[test]
+    fn test_a_global_point_armed_later_reaches_a_thread_with_points_of_its_own() {
+        use std::sync::mpsc::channel;
+
+        let name = "failpoint.tests.later";
+        let mut own = scope();
+        let _ = own.arm(
+            "failpoint.tests.later.own",
+            When::Always,
+            Action::Error(ErrorKind::Other),
+        );
+        assert!(hit(name).is_ok());
+        for _ in 0..2 {
+            let (armed, is_armed) = channel();
+            let (done, is_done) = channel::<()>();
+            let other = std::thread::spawn(move || {
+                let mut s = global_scope();
+                let _ = s.arm(name, When::Always, Action::Error(ErrorKind::Other));
+                armed.send(()).unwrap();
+                is_done.recv().unwrap();
+                s.hits(name)
+            });
+            is_armed.recv().unwrap();
+            assert!(hit(name).is_err());
+            assert!(hit("failpoint.tests.later.own").is_err());
+            done.send(()).unwrap();
+            assert_eq!(other.join().unwrap(), 1);
+            assert!(hit(name).is_ok());
+        }
+        assert_eq!(own.hits("failpoint.tests.later.own"), 2);
     }
 
     #[test]

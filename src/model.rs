@@ -434,6 +434,14 @@ pub(crate) enum Slot {
 }
 
 impl Slot {
+    /// The file whose length, block or stale bytes this is a choice about.
+    fn file(&self) -> Option<Ino> {
+        match self {
+            Slot::Block { file, .. } | Slot::Len { file, .. } | Slot::Stale { file } => Some(*file),
+            Slot::Names { .. } => None,
+        }
+    }
+
     /// The digit that keeps everything.
     pub(crate) fn full(&self) -> u32 {
         match self {
@@ -622,18 +630,29 @@ impl Pending {
         if full.len() != base.len() {
             list.push((index, FileOp::SetLen { len: full.len() }));
         }
+        // One block of zeroes stands for every whole block that holds
+        // nothing else: a large file that was cut and grown back without
+        // being written has as many of those as it has blocks.
+        let mut zeroes: Option<Arc<[u8]>> = None;
+        let mut scratch = Vec::new();
         for b in touched {
             let start = b * block;
             if start >= full.len() {
                 continue;
             }
-            let mut data = vec![0u8; (full.len() - start).min(block) as usize];
-            let _ = full.read_at(start, &mut data);
+            scratch.clear();
+            scratch.resize((full.len() - start).min(block) as usize, 0u8);
+            let _ = full.read_at(start, &mut scratch);
+            let data = if scratch.len() as u64 == block && scratch.iter().all(|byte| *byte == 0) {
+                Arc::clone(zeroes.get_or_insert_with(|| Arc::from(scratch.as_slice())))
+            } else {
+                Arc::from(scratch.as_slice())
+            };
             list.push((
                 index,
                 FileOp::Write {
                     offset: start,
-                    data: Arc::from(data),
+                    data,
                 },
             ));
         }
@@ -739,7 +758,10 @@ impl Pending {
     /// Makes durable the pending name changes owned by `dir`, or all of
     /// them, and with each the earlier changes of the node it names.
     fn settle_names(&mut self, dir: Option<Ino>) {
-        self.in_reach = None;
+        // Whether every change made durable here was a new name. Then
+        // nothing left the tree: each file a crash could show before, it
+        // can show still, and none has to be looked for.
+        let mut only_new_names = true;
         // Directories whose removal became durable on the way. Each was
         // empty when it was removed, so what it owns had happened, and no
         // sync of it can come any more.
@@ -760,8 +782,12 @@ impl Pending {
                 })
                 .collect();
             // With what has to be durable with them: a move out of a
-            // directory whose removal is, and the like.
-            if !self.names.is_empty() {
+            // directory whose removal is, and the like. Only a removal or a
+            // rename asks for anything of the kind, so a sync that makes
+            // nothing but new names durable is spared the copy of the
+            // durable tree that working it out takes.
+            if !self.only_new_names(&picked) {
+                only_new_names = false;
                 let _ = self.named(&mut picked, false);
             }
             let kept = self.with_earlier(&picked);
@@ -792,7 +818,31 @@ impl Pending {
         let names = &self.names;
         self.gone
             .retain(|dir| names.iter().any(|(_, op)| op.owner() == *dir));
-        self.forget_removed_files();
+        if !only_new_names {
+            self.in_reach = None;
+            self.forget_removed_files();
+        }
+    }
+
+    /// The files and directories a crash can still show, worked out anew.
+    #[cfg(test)]
+    fn reach(&self) -> BTreeSet<Ino> {
+        let mut held = self.durable.held();
+        held.extend(self.names.iter().filter_map(|(_, op)| op.node()));
+        held
+    }
+
+    /// Whether the `picked` pending name changes are all new names, with no
+    /// removed directory still owning changes. Then they hold together as
+    /// they are, and [`Self::named`] has nothing to add to them or take
+    /// from them.
+    fn only_new_names(&self, picked: &[bool]) -> bool {
+        self.gone.is_empty()
+            && self
+                .names
+                .iter()
+                .zip(picked)
+                .all(|((_, op), picked)| !picked || matches!(op, NameOp::Link { .. }))
     }
 
     /// Drops what is pending for files that no directory durably holds and
@@ -908,7 +958,9 @@ impl Pending {
         // Changes this function kept itself. They are not dropped again, so
         // the passes below end.
         let mut forced: BTreeSet<usize> = BTreeSet::new();
-        let mut tree = self.durable.clone();
+        // Every pass starts from the durable tree, so nothing is copied
+        // here.
+        let mut tree = Tree::empty();
         for _ in 0..=2 * self.names.len() + 1 {
             tree = self.durable.clone();
             // Directories this state has removed, with the ones that were
@@ -1056,6 +1108,22 @@ impl Pending {
         tree
     }
 
+    /// Whether at least `n` of the pending file operations write bytes.
+    /// Stops counting at `n`.
+    ///
+    /// Each such write is in the list of at least one block, so the states
+    /// a crash has here number more than `n`: their count is the product,
+    /// over the blocks, of one more than the writes in the block's list.
+    pub(crate) fn writes_at_least(&self, n: usize) -> bool {
+        self.files
+            .values()
+            .flatten()
+            .filter(|(_, op)| matches!(op, FileOp::Write { data, .. } if !data.is_empty()))
+            .nth(n.saturating_sub(1))
+            .is_some()
+            || n == 0
+    }
+
     /// The choices a crash has right now.
     pub(crate) fn slots(&self, model: &Model) -> Vec<Slot> {
         let block = u64::from(model.block);
@@ -1177,8 +1245,10 @@ impl Pending {
     }
 
     /// [`Self::image`]. With `runs`, neighbouring blocks that kept the same
-    /// operations are built in one piece; without, each block on its own.
-    /// The disk is the same either way, and a test holds the two together.
+    /// operations are built in one piece, and each file's slots are found
+    /// where [`Self::slots`] put them; without, each block is built on its
+    /// own and every slot is looked at for every file. The disk is the same
+    /// either way, and a test holds the two together.
     fn image_built(&self, model: &Model, slots: &[Slot], digits: &[u32], runs: bool) -> Tree {
         let block = model.block as usize;
         let mut tree = self.durable.clone();
@@ -1199,7 +1269,29 @@ impl Pending {
         }
 
         // Then each file with pending operations: its length and its blocks.
+        // The slots of one file stand together, and the files come in the
+        // order of the pending list, so a file's slots are found by walking
+        // on from the last file's and not by a search through all of them.
+        let mut at = 0usize;
         for (file, ops) in &self.files {
+            while slots
+                .get(at)
+                .is_some_and(|s| s.file().is_some_and(|f| f < *file))
+            {
+                at += 1;
+            }
+            let first = at;
+            while slots.get(at).is_some_and(|s| s.file() == Some(*file)) {
+                at += 1;
+            }
+            let (slots, digits) = if runs {
+                (
+                    slots.get(first..at).unwrap_or(&[]),
+                    digits.get(first..).unwrap_or(&[]),
+                )
+            } else {
+                (slots, digits)
+            };
             // A copy that shares every chunk no pending block changes.
             let base = self.durable.file(*file).cloned().unwrap_or_default();
             let mut len = base.len();
@@ -2029,6 +2121,300 @@ mod tests {
                     "round {round}, digits {digits:?}"
                 );
                 assert_eq!(in_runs.digest(), by_block.digest());
+            }
+        }
+    }
+
+    /// A sync that makes only new names durable skips the working out of
+    /// what has to be durable with them. Wherever it does, the working out
+    /// changes nothing: random creates, removals, renames and syncs over a
+    /// few directories, and at every step each directory's own changes and
+    /// all of them.
+    #[test]
+    fn test_a_sync_of_only_new_names_is_complete_as_it_is() {
+        let mut rng = crate::rng::Rng::new(0x0005_E771);
+        let rounds = if cfg!(miri) { 3 } else { 600 };
+        let (mut skipped, mut worked_out) = (0u32, 0u32);
+        for round in 0..rounds {
+            let m = if round % 2 == 0 {
+                Model::strict()
+            } else {
+                Model::unordered()
+            };
+            // Directories 2 and 3 under the root, durable from the start.
+            let mut p = run(
+                &m,
+                &[
+                    ev(Op::Name(NameOp::Link {
+                        dir: ROOT,
+                        name: "d2".into(),
+                        node: 2,
+                        is_dir: true,
+                    })),
+                    ev(Op::Name(NameOp::Link {
+                        dir: ROOT,
+                        name: "d3".into(),
+                        node: 3,
+                        is_dir: true,
+                    })),
+                    ev(Op::SyncDir { dir: ROOT }),
+                ],
+            );
+            let dirs = [ROOT, 2, 3];
+            let pick = |rng: &mut crate::rng::Rng| dirs[rng.below(3) as usize];
+            let mut next: Ino = 10;
+            for step in 0..rng.below(14) + 2 {
+                let name = format!("n{}", rng.below(4));
+                let op = match rng.below(10) {
+                    0 => Op::SyncDir {
+                        dir: pick(&mut rng),
+                    },
+                    1 => Op::Name(NameOp::Unlink {
+                        dir: pick(&mut rng),
+                        name,
+                    }),
+                    2 | 3 => {
+                        next += 1;
+                        Op::Name(NameOp::Rename {
+                            from_dir: pick(&mut rng),
+                            from: name,
+                            to_dir: pick(&mut rng),
+                            to: format!("n{}", rng.below(4)),
+                            node: 10 + rng.below(next - 10) + 1,
+                            replaced: None,
+                        })
+                    }
+                    _ => {
+                        next += 1;
+                        Op::Name(NameOp::Link {
+                            dir: pick(&mut rng),
+                            name,
+                            node: next,
+                            is_dir: rng.below(5) == 0,
+                        })
+                    }
+                };
+                p.advance(3 + step as usize, &ev(op), &m);
+                for owner in [None, Some(ROOT), Some(2), Some(3)] {
+                    let picked: Vec<bool> = p
+                        .names
+                        .iter()
+                        .map(|(_, op)| owner.is_none_or(|d| op.owner() == d))
+                        .collect();
+                    if !p.only_new_names(&picked) {
+                        worked_out += 1;
+                        continue;
+                    }
+                    skipped += 1;
+                    let mut completed = picked.clone();
+                    let _ = p.named(&mut completed, false);
+                    assert_eq!(completed, picked, "round {round}, step {step}");
+                }
+            }
+        }
+        assert!(
+            cfg!(miri) || (skipped > rounds && worked_out > rounds),
+            "{skipped} {worked_out}"
+        );
+    }
+
+    /// A sync that makes only new names durable does not look for files
+    /// that left the tree, and keeps what it knew about which files a crash
+    /// can show. Both hold after every step of random creates, hard links,
+    /// writes, removals, renames and syncs: looking would have found
+    /// nothing, and what was kept is what working it out anew gives.
+    #[test]
+    fn test_a_sync_of_only_new_names_takes_no_file_out_of_reach() {
+        let mut rng = crate::rng::Rng::new(0x00F0_26E7);
+        let rounds = if cfg!(miri) { 3 } else { 1500 };
+        let mut kept_through_a_sync = 0u32;
+        for round in 0..rounds {
+            let m = match round % 3 {
+                0 => Model::strict(),
+                1 => Model::ordered(),
+                _ => Model::unordered(),
+            };
+            let mut p = run(
+                &m,
+                &[
+                    ev(Op::Name(NameOp::Link {
+                        dir: ROOT,
+                        name: "d2".into(),
+                        node: 2,
+                        is_dir: true,
+                    })),
+                    ev(Op::SyncDir { dir: ROOT }),
+                ],
+            );
+            let dirs = [ROOT, 2];
+            // The live tree, so that the record is one a file system makes:
+            // a name is given only where none is, and taken only where one
+            // is.
+            let mut live: BTreeMap<(Ino, String), Ino> = BTreeMap::new();
+            let mut next: Ino = 10;
+            for step in 0..rng.below(24) + 4 {
+                let dir = dirs[rng.below(2) as usize];
+                let name = format!("n{}", rng.below(3));
+                let at = (dir, name.clone());
+                let op = match rng.below(12) {
+                    0 | 1 => Op::SyncDir { dir },
+                    2 => match live.remove(&at) {
+                        Some(_) => Op::Name(NameOp::Unlink { dir, name }),
+                        None => continue,
+                    },
+                    3 | 4 => {
+                        let to = (dirs[rng.below(2) as usize], format!("n{}", rng.below(3)));
+                        let Some(node) = live.remove(&at) else {
+                            continue;
+                        };
+                        let replaced = live.insert(to.clone(), node);
+                        Op::Name(NameOp::Rename {
+                            from_dir: dir,
+                            from: name,
+                            to_dir: to.0,
+                            to: to.1,
+                            node,
+                            replaced,
+                        })
+                    }
+                    // A second name for a file that has one.
+                    5 => {
+                        let Some(node) = live.values().nth(rng.below(4) as usize).copied() else {
+                            continue;
+                        };
+                        if live.contains_key(&at) {
+                            continue;
+                        }
+                        let _ = live.insert(at, node);
+                        Op::Name(NameOp::Link {
+                            dir,
+                            name,
+                            node,
+                            is_dir: false,
+                        })
+                    }
+                    6..=8 => {
+                        // A write to a file that has a name, or to one that
+                        // was removed while it was open.
+                        if next == 10 {
+                            continue;
+                        }
+                        let file = match live.values().nth(rng.below(4) as usize) {
+                            Some(node) if rng.below(5) > 0 => *node,
+                            _ => 11 + rng.below(next - 10),
+                        };
+                        Op::File {
+                            file,
+                            op: FileOp::Write {
+                                offset: rng.below(40),
+                                data: Arc::from(vec![step as u8; 9]),
+                            },
+                        }
+                    }
+                    9 if next > 10 => Op::SyncFile {
+                        file: 11 + rng.below(next - 10),
+                    },
+                    9 => continue,
+                    _ => {
+                        if live.contains_key(&at) {
+                            continue;
+                        }
+                        next += 1;
+                        let _ = live.insert(at, next);
+                        Op::Name(NameOp::Link {
+                            dir,
+                            name,
+                            node: next,
+                            is_dir: false,
+                        })
+                    }
+                };
+                let knew = p.in_reach.is_some();
+                let is_sync = matches!(op, Op::SyncDir { .. } | Op::SyncFile { .. });
+                p.advance(2 + step as usize, &ev(op), &m);
+                if let Some(kept) = &p.in_reach {
+                    assert_eq!(*kept, p.reach(), "round {round}, step {step}");
+                    kept_through_a_sync += u32::from(knew && is_sync);
+                }
+                let mut looked = p.clone();
+                looked.forget_removed_files();
+                assert_eq!(
+                    looked.files.keys().collect::<Vec<_>>(),
+                    p.files.keys().collect::<Vec<_>>(),
+                    "round {round}, step {step}"
+                );
+            }
+        }
+        assert!(
+            cfg!(miri) || kept_through_a_sync > rounds / 4,
+            "{kept_through_a_sync}"
+        );
+    }
+
+    /// The same with several files, some of them with nothing a crash can
+    /// choose about, under each name rule and with stale bytes: the builder
+    /// that walks each file's own slots gives the disk that the one looking
+    /// at every slot for every file gives.
+    #[test]
+    fn test_image_built_from_each_files_own_slots_is_the_image_built_from_all() {
+        let mut rng = crate::rng::Rng::new(0x0510_75E7);
+        let rounds = if cfg!(miri) { 2 } else { 400 };
+        let names = ["a", "b", "c", "d", "e"];
+        for round in 0..rounds {
+            let m = match round % 4 {
+                0 => Model::strict(),
+                1 => Model::ordered(),
+                2 => Model::unordered(),
+                _ => Model::strict().stale(true),
+            }
+            .block([8, 16][(round % 2) as usize]);
+            let mut events: Vec<Event> = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| link(name, 2 + i as Ino))
+                .collect();
+            for _ in 0..rng.below(14) + 2 {
+                let file = 2 + rng.below(names.len() as u64);
+                let event = match rng.below(10) {
+                    0 => ev(Op::File {
+                        file,
+                        op: FileOp::SetLen {
+                            len: rng.below(100),
+                        },
+                    }),
+                    1 => ev(Op::SyncFile { file }),
+                    // A write of nothing: pending, and no choice for a crash.
+                    2 => write(file, rng.below(60), &[]),
+                    _ => {
+                        let len = rng.below(40) as usize + 1;
+                        let fill = rng.below(250) as u8 + 1;
+                        write(file, rng.below(60), &vec![fill; len])
+                    }
+                };
+                events.push(event);
+            }
+            let p = run(&m, &events);
+            let slots = p.slots(&m);
+            for _ in 0..30 {
+                let pick = rng.below(4);
+                let digits: Vec<u32> = slots
+                    .iter()
+                    .map(|s| match pick {
+                        0 => s.full(),
+                        1 if rng.below(8) > 0 => s.full(),
+                        _ => rng.below(u64::from(s.radix())) as u32,
+                    })
+                    .collect();
+                let own = p.image_built(&m, &slots, &digits, true);
+                let all = p.image_built(&m, &slots, &digits, false);
+                for name in names {
+                    assert_eq!(
+                        content(&own, name),
+                        content(&all, name),
+                        "round {round}, file {name}, digits {digits:?}"
+                    );
+                }
+                assert_eq!(own.digest(), all.digest(), "round {round}");
             }
         }
     }

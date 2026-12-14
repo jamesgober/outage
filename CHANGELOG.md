@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-14
+
+Faster in five places. No change to the API, and a bounded run checks the
+same states in the same order as in 0.9.1.
+
+The numbers are from one Windows machine that was doing other work at the
+time, so the ratios mean more than the figures.
+
+### Changed
+
+- A directory sync that makes only new names durable costs what is pending
+  and no longer a copy of everything durable. Recording a workload that
+  creates 16,000 files and syncs the directory after each one took 1.7
+  seconds; 0.9.1 took between 105 and 244 seconds over four runs. A sync
+  that makes a rename or a removal durable still copies the durable tree
+  once, about 3 ms in a directory of 16,000 files.
+- The states a second crash has at a point of recovery are counted without
+  being built, once recovery has as many unsynced writes as the budget for
+  one crash point. A recovery that makes 256 writes of 4 KiB before it
+  syncs: 4.9 seconds for the run, was 20.7, with the same 18,227 states
+  after a second crash. What is left is the states themselves: each one is
+  as large as what recovery wrote.
+- `failpoint::hit` takes the lock only while a point of a `global_scope` is
+  armed. With 16 threads that each have a point of their own armed, a hit
+  of another name costs about 10 ns; it was about 1,000.
+- A crash state is built from each file's own choices, not from a search
+  through every file's. With 6,400 files that have unsynced writes at one
+  crash point, a state takes about 100 ms; it took about 240.
+- A failed sync of a file that was cut and grown back keeps one block of
+  zeroes for all the blocks that hold nothing else. For a file of 128 MiB
+  the run's peak memory went from 554 MiB to 438 MiB.
+- The docs of `Budget::new` say which number comes first and what a run
+  with the two swapped looks like.
+
+### Added
+
+- `tests/same_states.rs`: thirty bounded runs, five workloads under six
+  models, whose reports and states are written down. Each check takes a
+  fingerprint of every state it is shown, in order. The lines in the test
+  were printed by 0.9.1 and this release prints the same ones; a patch
+  release that changes which states a seed gives fails here.
+
 ## [0.9.1] - 2026-12-14
 
 No change to the library. A third finding in `cases/wal-db`, one more
@@ -480,7 +522,8 @@ The API was read again next to two real uses, `cases/wal-db` and the new
   operation.
 - Examples `quick_start` and `planted_bugs`.
 
-[Unreleased]: https://github.com/jamesgober/outage/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/jamesgober/outage/compare/v0.9.2...HEAD
+[0.9.2]: https://github.com/jamesgober/outage/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/jamesgober/outage/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/jamesgober/outage/compare/v0.4.0...v0.9.0
 [0.4.0]: https://github.com/jamesgober/outage/compare/v0.3.0...v0.4.0

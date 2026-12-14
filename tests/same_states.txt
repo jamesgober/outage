@@ -1,0 +1,30 @@
+burst | strict | 169 operations, 166 crash points, 299 states, 166 duplicates | 372 recovery crash points, 199 states | 499 checks, fingerprint 2b4eb2de5d168fd9
+burst | ordered | 169 operations, 166 crash points, 299 states, 166 duplicates | 372 recovery crash points, 199 states | 499 checks, fingerprint 2b4eb2de5d168fd9
+burst | unordered | 169 operations, 166 crash points, 299 states, 166 duplicates | 372 recovery crash points, 199 states | 499 checks, fingerprint 2b4eb2de5d168fd9
+burst | strict, stale bytes | 169 operations, 166 crash points, 299 states, 323 duplicates | 377 recovery crash points, 199 states | 499 checks, fingerprint e7467f52ccd4c0ee
+burst | strict, blocks of 512 | 169 operations, 166 crash points, 299 states, 166 duplicates | 372 recovery crash points, 199 states | 499 checks, fingerprint 2b4eb2de5d168fd9
+burst | strict, a failed sync keeps | 169 operations, 166 crash points, 299 states, 166 duplicates | 372 recovery crash points, 199 states | 499 checks, fingerprint 2b4eb2de5d168fd9
+recovery | strict | 8 operations, 4 crash points, 15 states, 4 duplicates | 281 recovery crash points, 200 states | 216 checks, fingerprint 69d870056c57a66f
+recovery | ordered | 8 operations, 4 crash points, 15 states, 4 duplicates | 281 recovery crash points, 200 states | 216 checks, fingerprint 69d870056c57a66f
+recovery | unordered | 8 operations, 4 crash points, 15 states, 4 duplicates | 281 recovery crash points, 200 states | 216 checks, fingerprint 02b156ce4c11ebad
+recovery | strict, stale bytes | 8 operations, 4 crash points, 16 states, 3 duplicates | 289 recovery crash points, 200 states | 217 checks, fingerprint 1895523191ef6aa2
+recovery | strict, blocks of 512 | 8 operations, 4 crash points, 15 states, 4 duplicates | 281 recovery crash points, 200 states | 216 checks, fingerprint 69d870056c57a66f
+recovery | strict, a failed sync keeps | 8 operations, 4 crash points, 15 states, 4 duplicates | 281 recovery crash points, 200 states | 216 checks, fingerprint 69d870056c57a66f
+names | strict | 61 operations, 55 crash points, 300 states, 257 duplicates | 371 recovery crash points, 200 states | 501 checks, fingerprint a44e9a9fddfb3996
+names | ordered | 61 operations, 55 crash points, 300 states, 210 duplicates | 372 recovery crash points, 200 states | 501 checks, fingerprint 131449c06002fe7e
+names | unordered | 61 operations, 55 crash points, 300 states, 254 duplicates | 369 recovery crash points, 200 states | 501 checks, fingerprint b20279961079062d
+names | strict, stale bytes | 61 operations, 55 crash points, 300 states, 253 duplicates | 373 recovery crash points, 200 states | 501 checks, fingerprint ed324a9c5c8e646a
+names | strict, blocks of 512 | 61 operations, 55 crash points, 300 states, 257 duplicates | 371 recovery crash points, 200 states | 501 checks, fingerprint a44e9a9fddfb3996
+names | strict, a failed sync keeps | 61 operations, 55 crash points, 300 states, 257 duplicates | 371 recovery crash points, 200 states | 501 checks, fingerprint a44e9a9fddfb3996
+failed | strict | 19 operations, 15 crash points, 152 states, 73 duplicates | 284 recovery crash points, 200 states | 353 checks, fingerprint 2c204d17354704b7
+failed | ordered | 19 operations, 15 crash points, 152 states, 73 duplicates | 284 recovery crash points, 200 states | 353 checks, fingerprint 2c204d17354704b7
+failed | unordered | 19 operations, 15 crash points, 152 states, 73 duplicates | 284 recovery crash points, 200 states | 353 checks, fingerprint 2c204d17354704b7
+failed | strict, stale bytes | 19 operations, 15 crash points, 138 states, 87 duplicates | 261 recovery crash points, 200 states | 339 checks, fingerprint aefb23bc2f6e57cd
+failed | strict, blocks of 512 | 19 operations, 15 crash points, 152 states, 73 duplicates | 284 recovery crash points, 200 states | 353 checks, fingerprint 2c204d17354704b7
+failed | strict, a failed sync keeps | 19 operations, 15 crash points, 83 states, 82 duplicates | 175 recovery crash points, 200 states | 284 checks, fingerprint 1fd83b296e5ea948
+mix | strict | 48 operations, 47 crash points, 300 states, 185 duplicates | 379 recovery crash points, 200 states | 501 checks, fingerprint 48ecb1bd75a11833
+mix | ordered | 48 operations, 47 crash points, 300 states, 161 duplicates | 379 recovery crash points, 200 states | 501 checks, fingerprint 10cac9c1756f782f
+mix | unordered | 48 operations, 47 crash points, 300 states, 192 duplicates | 380 recovery crash points, 200 states | 501 checks, fingerprint 9f54d068654a8b4e
+mix | strict, stale bytes | 48 operations, 47 crash points, 300 states, 184 duplicates | 377 recovery crash points, 200 states | 501 checks, fingerprint ac6334bb57c56ebb
+mix | strict, blocks of 512 | 48 operations, 47 crash points, 300 states, 185 duplicates | 379 recovery crash points, 200 states | 501 checks, fingerprint 48ecb1bd75a11833
+mix | strict, a failed sync keeps | 48 operations, 47 crash points, 300 states, 185 duplicates | 379 recovery crash points, 200 states | 501 checks, fingerprint 48ecb1bd75a11833

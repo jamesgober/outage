@@ -143,6 +143,23 @@ impl Shuffle {
     }
 }
 
+/// How many states [`plan`] gives for `pending` within `cap`, and whether
+/// they are all of them, when that can be said without building the plan:
+/// with `cap` or more pending writes of bytes it is a sample of `cap`
+/// states, [`SAMPLED_MOST`] at most.
+///
+/// Why it is exactly that many. Each of those writes is in the list of at
+/// least one block, so the states number more than `cap` and the plan is a
+/// sample. For each write the sample takes, among others, the state that
+/// loses that write and what came after it in its blocks, and keeps the
+/// rest. Two writes give two different such states: in a block both are
+/// in, they keep different numbers of its operations, and in a block only
+/// one is in, the other keeps all of them. So the sample is full before the
+/// writes run out, and nothing is left to the seed.
+pub(crate) fn plan_size_if_known(pending: &Pending, cap: usize) -> Option<(usize, bool)> {
+    (cap > 0 && pending.writes_at_least(cap)).then(|| (cap.min(SAMPLED_MOST), false))
+}
+
 /// Every state when they fit `cap`; otherwise a fixed list followed by
 /// seeded random states, `cap` in all and at most [`SAMPLED_MOST`]. Depends
 /// only on its arguments.
@@ -571,5 +588,90 @@ mod tests {
                 assert!(seen.insert(place), "total {total}, place {index}");
             }
         }
+    }
+
+    /// Where the size of a plan is said without building it, the plan that
+    /// is built has that size: random writes, cuts, syncs and failed syncs
+    /// over a few files, under each rule, for small and large budgets.
+    #[test]
+    fn test_a_plan_size_known_without_the_plan_is_the_size_of_the_plan() {
+        let mut rng = Rng::new(0x00C0_FFEE);
+        // Miri gets two rounds: a plan is slow to build there.
+        let rounds = if cfg!(miri) { 2 } else { 1500 };
+        let (mut known, mut unknown) = (0u32, 0u32);
+        for round in 0..rounds {
+            let m = match round % 4 {
+                0 => Model::strict(),
+                1 => Model::ordered(),
+                2 => Model::unordered(),
+                _ => Model::strict().stale(true),
+            }
+            .block([4, 16, 64][(round % 3) as usize]);
+            let mut p = Pending::new(Tree::empty());
+            for i in 0..rng.below(40) as usize + 1 {
+                let file = 2 + rng.below(3);
+                let op = match rng.below(12) {
+                    0 => Op::SyncFile { file },
+                    1 => Op::SyncFailed { file },
+                    2 => Op::File {
+                        file,
+                        op: FileOp::SetLen {
+                            len: rng.below(200),
+                        },
+                    },
+                    // A write of nothing is pending and is no choice.
+                    3 => Op::File {
+                        file,
+                        op: FileOp::Write {
+                            offset: rng.below(200),
+                            data: Arc::from(Vec::new()),
+                        },
+                    },
+                    _ => Op::File {
+                        file,
+                        op: FileOp::Write {
+                            offset: rng.below(200),
+                            data: Arc::from(vec![round as u8; rng.below(90) as usize + 1]),
+                        },
+                    },
+                };
+                let event = Event {
+                    op,
+                    what: String::new(),
+                };
+                p.advance(i, &event, &m);
+                for cap in [1usize, 2, 3, 5, 16, 64] {
+                    let Some((size, complete)) = plan_size_if_known(&p, cap) else {
+                        unknown += 1;
+                        continue;
+                    };
+                    known += 1;
+                    let slots = p.slots(&m);
+                    assert!(count(&slots) > cap as u128, "round {round}, cap {cap}");
+                    let built = plan(&p, &slots, cap, u64::from(round) ^ i as u64);
+                    assert_eq!(built.len(), size, "round {round}, cap {cap}");
+                    assert_eq!(built.complete, complete, "round {round}, cap {cap}");
+                }
+            }
+        }
+        // Both happen often enough for the test to mean something.
+        assert!(
+            cfg!(miri) || (known > rounds * 5 && unknown > rounds * 5),
+            "{known} {unknown}"
+        );
+    }
+
+    #[test]
+    fn test_no_plan_size_is_known_for_a_budget_the_writes_do_not_reach() {
+        let m = Model::strict().block(4);
+        let p = pending(&m, &[(0, 4), (4, 4), (8, 4)]);
+        assert_eq!(plan_size_if_known(&p, 3), Some((3, false)));
+        assert_eq!(plan_size_if_known(&p, 4), None);
+        assert_eq!(plan_size_if_known(&p, 0), None);
+        assert_eq!(plan_size_if_known(&Pending::new(Tree::empty()), 1), None);
+        assert_eq!(
+            plan_size_if_known(&p, 3).map(|(n, _)| n),
+            Some(plan(&p, &p.slots(&m), 3, 9).len())
+        );
     }
 }

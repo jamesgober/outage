@@ -17,7 +17,7 @@
 
 <br>
 
-Version 0.9.1, the beta. The names on this page were read again for 0.9 and are meant to stay: see [What is settled](#what-is-settled).
+Version 0.9.2, the beta. The names on this page were read again for 0.9 and are meant to stay: see [What is settled](#what-is-settled).
 
 ## Table of Contents
 
