@@ -82,6 +82,44 @@ fn test_kernel_careful_log_passes() {
     assert!(report.states_checked >= 8, "{report}");
 }
 
+/// The backend's own setup is on the device before the workload starts. A
+/// workload that acknowledges before it has made anything durable gets a
+/// first crash state with nothing of its own in it, and that state is still
+/// the directory the workload was given: the caller's, so a check can make
+/// its store there.
+#[test]
+#[ignore = "needs root and dm-log-writes"]
+fn test_kernel_every_state_is_a_directory_the_check_can_write_to() {
+    use std::os::unix::fs::MetadataExt;
+    let report = Outage::new()
+        .kernel(kernel("setup"))
+        .run(
+            |dir, acks: &mut Acks<u64>| {
+                acks.push(0);
+                std::fs::write(dir.join("unsynced"), b"never synced")?;
+                acks.push(0);
+                Ok::<(), std::io::Error>(())
+            },
+            |dir, _acked| {
+                let (owner, me) = match (std::fs::metadata(dir), std::fs::metadata("/proc/self")) {
+                    (Ok(dir), Ok(me)) => (dir.uid(), me.uid()),
+                    (dir, me) => return Err(format!("no metadata: {dir:?}, {me:?}")),
+                };
+                if owner != me {
+                    return Err(format!(
+                        "the directory belongs to user {owner} and the check runs as user {me}"
+                    ));
+                }
+                std::fs::write(dir.join("probe"), b"made by the check")
+                    .map_err(|e| format!("the check cannot make a file in the directory: {e}"))
+            },
+        )
+        .unwrap();
+    eprintln!("the directory in every state: {report}");
+    assert_eq!(report.acknowledgements, 2);
+    assert!(report.states_checked >= 2, "{report}");
+}
+
 #[test]
 #[ignore = "needs root and dm-log-writes"]
 fn test_kernel_missing_fsync_is_caught() {

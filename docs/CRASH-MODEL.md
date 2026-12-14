@@ -251,6 +251,8 @@ The `log-writes` target records, in order:
 
 So the log up to a mark holds only what a power cut at that moment would keep.
 
+What the backend sets up itself is flushed to the device before the workload starts: the file system, its mount, and the directory handed to the workload with the caller as its owner. Every state has it, also one from before the workload made anything durable.
+
 ### States
 
 From the first acknowledgement's mark on:

@@ -507,6 +507,12 @@ impl Device {
         let (user, group) =
             ids().ok_or_else(|| io::Error::other("outage: `id` did not say who this is"))?;
         let _ = root("chown", &[&format!("{user}:{group}"), &at])?;
+        // The mount and the directory's owner are this backend's doing, not
+        // the workload's, so they are on the device before the workload
+        // starts. Without this, a state cut before the file system's first
+        // commit is the file system as mkfs left it, its root directory
+        // root's: a directory the workload was never given.
+        let _ = root("sync", &["-f", &at])?;
         Ok(Self { mapped, log_image })
     }
 

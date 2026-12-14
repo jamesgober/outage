@@ -3,7 +3,7 @@
 # =============================================================================
 [package]
 name    = "outage"
-version = "0.9.3"
+version = "0.9.4"
 
 # Minimum Supported Rust Version (MSRV)
 rust-version = "1.85"

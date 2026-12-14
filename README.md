@@ -331,7 +331,7 @@ Whatever the kernel and the file system did. The states are the device after eve
 
 ## **Status**
 
-**Current Version:** `0.9.3`, the beta. Every public name was read again for 0.9, and the ones that changed are in the [0.9.0 release notes](docs/release/v0.9.0.md). From here to `1.0.0` the API changes only for a defect: the [API reference](docs/API.md#what-is-settled) says which, and [what 1.0 would freeze](docs/STABILITY-1.0.md) says how each open call was settled and what 1.0 still waits for.
+**Current Version:** `0.9.4`, the beta. Every public name was read again for 0.9, and the ones that changed are in the [0.9.0 release notes](docs/release/v0.9.0.md). From here to `1.0.0` the API changes only for a defect: the [API reference](docs/API.md#what-is-settled) says which, and [what 1.0 would freeze](docs/STABILITY-1.0.md) says how each open call was settled and what 1.0 still waits for.
 
 **What has been run, and where** (as of this version):
 - **In-process backend, failpoints, `outage::fs`**: CI runs the test suite on Linux, macOS and Windows, each with stable Rust (1.100 when this was written) and with 1.85, and runs the in-process tests under Miri on Linux.

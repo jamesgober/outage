@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-14
+
+One fix on the kernel backend. No change to the API, and nothing changes
+on the in-process backend.
+
+### Fixed
+
+- The kernel backend flushes its own setup to the device before the
+  workload starts: the file system, its mount, and the directory given to
+  the workload with the caller as its owner. It did not, so that setup was
+  only as durable as the workload's first sync made it. A workload that
+  acknowledged something before anything of its own was durable could get
+  a first crash state that was the file system as `mkfs` left it, with its
+  root directory still root's. A check that had to make a file or a
+  directory there was refused, and the run reported that refusal in place
+  of what the check had to say about the state.
+
+  On ext4 and XFS a sync of the workload's own files commits the journal,
+  and the owner change with it, so a store whose first acknowledgement
+  follows a sync was not affected. A store that acknowledges with nothing
+  durable fails either way; what changes for it is that the report now
+  says what was lost.
+
+  `sync` was already among the commands the backend runs as root, so
+  nothing new has to be allowed. A run's log has a few more entries before
+  the first acknowledgement. Crash states are counted from the first
+  acknowledgement on.
+
 ## [0.9.3] - 2026-12-14
 
 The kernel backend stops checking some crash states twice, so a run on it
@@ -575,7 +603,8 @@ The API was read again next to two real uses, `cases/wal-db` and the new
   operation.
 - Examples `quick_start` and `planted_bugs`.
 
-[Unreleased]: https://github.com/jamesgober/outage/compare/v0.9.3...HEAD
+[Unreleased]: https://github.com/jamesgober/outage/compare/v0.9.4...HEAD
+[0.9.4]: https://github.com/jamesgober/outage/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/jamesgober/outage/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/jamesgober/outage/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/jamesgober/outage/compare/v0.9.0...v0.9.1

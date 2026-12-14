@@ -33,7 +33,7 @@ Nine configurations pass. One fails, and reproduces a report that has been open 
 
 ## Results
 
-One run, on GitHub's `ubuntu-26.04` runner, kernel `7.0.0-1020-azure`, Rust 1.100.1, on the code that is outage 0.9.3: [run 49271724341](https://github.com/jamesgober/outage/actions/runs/49271724341), 2026-12-14. The numbers are that run's, and its log prints them. A cell reads: crash states checked, at how many crash points. The counts move a little from run to run with the timing of the file system's own writeback; the outcomes have been the same in every run of these workloads so far. This table was first filled from [run 47751541989](https://github.com/jamesgober/outage/actions/runs/47751541989) of 2026-12-07, and the survey ran again on outage 0.4.0 in [run 48412798558](https://github.com/jamesgober/outage/actions/runs/48412798558) of 2026-12-09; every outcome was the same each time. The counts here are lower than in those runs, at about the same crash points: since 0.9.3 a choice of cached writes that is the device after one of those writes is checked once, not twice. The [section on sled](#sled-0347) was written with the run of 2026-12-07, and where it says "this run" it means that one.
+One run, on GitHub's `ubuntu-26.04` runner, kernel `7.0.0-1020-azure`, Rust 1.100.1, on the code that is outage 0.9.3: [run 49271724341](https://github.com/jamesgober/outage/actions/runs/49271724341), 2026-12-14. The numbers are that run's, and its log prints them. A cell reads: crash states checked, at how many crash points. The counts move a little from run to run with the timing of the file system's own writeback; the outcomes have been the same in every run of these workloads so far. This table was first filled from [run 47751541989](https://github.com/jamesgober/outage/actions/runs/47751541989) of 2026-12-07, and the survey ran again on outage 0.4.0 in [run 48412798558](https://github.com/jamesgober/outage/actions/runs/48412798558) of 2026-12-09; every outcome was the same each time. The counts here are lower than in those runs, at about the same crash points: since 0.9.3 a choice of cached writes that is the device after one of those writes is checked once, not twice.
 
 | Crate | Version | A record is durable after | ext4 | XFS |
 |---|---|---|---|---|
@@ -56,7 +56,7 @@ wal-db, lsm-db, page-db and emdb are my own crates. They are in the table on the
 
 This is sled 0.34.7, released in 2021 and still the newest stable release on crates.io. sled's main branch is a rewrite (the 1.0 alphas); it was not run, and nothing here is about it.
 
-**What was observed.** The workload opens a database, inserts one record, calls `Db::flush()`, and acknowledges the record when `flush()` returns. In the device state the kernel backend rebuilt for that moment, the record is absent: sled 0.34.7 opens, and its tree is empty. The same on ext4 and on XFS, at the first acknowledgement, in every run: two earlier runs and this one, six device logs in all. The report below is this run's, on ext4.
+**What was observed.** The workload opens a database, inserts one record, calls `Db::flush()`, and acknowledges the record when `flush()` returns. In the device state the kernel backend rebuilt for that moment, the record is absent. That is so on ext4 and on XFS, at the first acknowledgement. The report below is from [run 47751541989](https://github.com/jamesgober/outage/actions/runs/47751541989) of 2026-12-07, on ext4.
 
 ```text
 outage: a crash state fails the check
