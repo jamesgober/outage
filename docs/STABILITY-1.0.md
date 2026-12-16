@@ -90,7 +90,7 @@ Each of these can arrive in 1.x as an addition. None needs a break.
 
 Before I would call it 1.0, with where each stands:
 
-- **outage in the test suites of at least two crates that are not toys, through one release cycle of each, without a change to the API on their account.** Waiting. wal-db runs its crash tests on outage from its 1.8.0, and that is one crate. A second is still to come.
+- **outage in the test suites of at least two crates that are not toys, through one release cycle of each, without a change to the API on their account.** The crates are there, the cycles were short. wal-db runs its crash tests on outage from its 1.8.0, and lsm-db from its 1.13.1. Each has had a release since, wal-db 1.8.1 and lsm-db 1.13.2, and the API did not change for either. nex-db is public too, and its CI has run outage's crash points since 0.9.1 and power-cut tests of its directory handling since 0.9.35, through 0.9.39.
 - **The kernel backend on a kernel other than the one GitHub's runner ships, and on real hardware at least once.** Waiting. Neither has been done.
 - **Every open point above closed, one way or the other, and written into this page.** Done.
 - **No report of a false alarm left unexplained**: a state outage called possible that the file system in question cannot produce under the rule that was chosen. None is open. A long seeded search of the name rules ran to its end on the code that is outage 0.9.4 and raised no alarm: 180 million seeds for each of the strict, ordered and unordered rules, once with syncs in the middle of the workload and once without, and 90 million for the strict rule with stale bytes on.
