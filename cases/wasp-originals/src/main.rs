@@ -232,12 +232,15 @@ fn kernel(options: &Options) -> Result<(), String> {
 
 // ----- the workload ------------------------------------------------------------
 
-/// The originals the workload keeps, by number: A, B, C, D and E with
+/// The originals the workload keeps, by number: A, B, C, D, E and G with
 /// records, F as a file no record names.
-const NAMES: [&str; 6] = ["A", "B", "C", "D", "E", "F"];
+const NAMES: [&str; N] = ["A", "B", "C", "D", "E", "F", "G"];
+
+/// How many.
+const N: usize = 7;
 
 /// Their sizes: from one block to many, so a torn write can land inside.
-const SIZES: [usize; 6] = [3_000, 70_000, 300_000, 9_000, 150_000, 40_000];
+const SIZES: [usize; N] = [3_000, 70_000, 300_000, 9_000, 150_000, 40_000, 20_000];
 
 const A: usize = 0;
 const B: usize = 1;
@@ -245,6 +248,7 @@ const C: usize = 2;
 const D: usize = 3;
 const E: usize = 4;
 const F: usize = 5;
+const G: usize = 6;
 
 /// Original `i`'s bytes: a JPEG's first bytes, then a pattern of its own.
 fn image(i: usize) -> Vec<u8> {
@@ -430,7 +434,7 @@ fn workload(
     let site = Site::open(dir, sealed, &clock)?;
     acks.push(Ack::Ready);
 
-    for i in [A, B, C] {
+    for i in [A, B, C, G] {
         put(&site, acks, i, true)?;
     }
     put(&site, acks, A, false)?;
@@ -444,6 +448,9 @@ fn workload(
     }
     acks.push(Ack::Restored(B));
     delete(&site, acks, C)?;
+    // G: deleted before the first backup, swept before the second, and
+    // never put again.
+    delete(&site, acks, G)?;
     // A file no record names, as a put cut short after its file leaves it.
     acks.push(Ack::OrphanTry(F));
     let stored = site
@@ -463,13 +470,13 @@ fn workload(
         put(&site, acks, i, true)?;
     }
 
-    // Past the delete grace and the orphan grace: the sweep removes C (its
-    // record, then its file) and F.
+    // Past the delete grace and the orphan grace: the sweep removes C and G
+    // (each its record, then its file) and F.
     clock.set(DELETE_GRACE + ORPHAN_GRACE + Duration::from_secs(24 * 60 * 60));
     acks.push(Ack::SweepTry);
     let swept = site.originals.sweep()?;
-    if (swept.removed, swept.orphans) != (1, 1) {
-        return Err(format!("the sweep removed {swept:?}, not C and F"));
+    if (swept.removed, swept.orphans) != (2, 1) {
+        return Err(format!("the sweep removed {swept:?}, not C, G and F"));
     }
     acks.push(Ack::Swept);
     // C again, after the sweep removed it: a new record and a new file.
@@ -555,7 +562,7 @@ fn states(set: u8) -> String {
 /// What the acknowledgements allow for each original's record, and the
 /// mark the crash came after.
 struct Allowed {
-    record: [u8; 6],
+    record: [u8; N],
     /// The put cut short by the crash, when there is one.
     putting: Option<usize>,
     /// Backups attempted, and the last one acknowledged.
@@ -563,13 +570,13 @@ struct Allowed {
     backup_done: u32,
     /// What each original's record had to be when the last acknowledged
     /// backup began.
-    at_backup: [u8; 6],
+    at_backup: [u8; N],
 }
 
 fn allowed(acked: &[Ack]) -> Allowed {
-    let mut record = [ABSENT; 6];
+    let mut record = [ABSENT; N];
     let (mut putting, mut backup_tried, mut backup_done) = (None, 0, 0);
-    let (mut at_backup, mut at_try) = ([ABSENT; 6], [ABSENT; 6]);
+    let (mut at_backup, mut at_try) = ([ABSENT; N], [ABSENT; N]);
     let mut sweeping = Vec::new();
     for ack in acked {
         match *ack {
@@ -587,7 +594,7 @@ fn allowed(acked: &[Ack]) -> Allowed {
             Ack::RestoreTry(i) => record[i] |= LIVE,
             Ack::Restored(i) => record[i] = LIVE,
             Ack::SweepTry => {
-                sweeping = (0..6).filter(|&i| record[i] == DELETED).collect();
+                sweeping = (0..N).filter(|&i| record[i] == DELETED).collect();
                 for &i in &sweeping {
                     record[i] |= ABSENT;
                 }
@@ -685,7 +692,7 @@ fn holds(site: &Site, allowed: &Allowed, tmp_before: usize, acked: &[Ack]) -> Re
     let o = &site.originals;
     let mut label = phase(acked);
     let all = o.records()?;
-    for i in 0..6 {
+    for i in 0..N {
         let found = all.iter().find(|r| r.key == key(i)).cloned();
         let state = match &found {
             None => ABSENT,
@@ -742,7 +749,7 @@ fn holds(site: &Site, allowed: &Allowed, tmp_before: usize, acked: &[Ack]) -> Re
         ));
     }
     for id in &ids {
-        let Some(i) = (0..6).find(|&i| blob_id(i) == *id) else {
+        let Some(i) = (0..N).find(|&i| blob_id(i) == *id) else {
             return Err(format!(
                 "a file under a final name is no original put: {id}"
             ));
@@ -814,6 +821,10 @@ static BACKUPS_CUT_SHORT: AtomicUsize = AtomicUsize::new(0);
 static FIRST_CUT_SHORT: Mutex<Option<String>> = Mutex::new(None);
 static SCRATCH: AtomicUsize = AtomicUsize::new(0);
 
+/// The mark a site's backup leaves in the folder while it runs, in gateway-io
+/// from the commit that added it.
+const RUNNING: &str = "BACKUP-RUNNING";
+
 /// The backup folder as the state left it, restored into a new folder off
 /// the device the way `wasp restore` does it.
 fn check_backup(dir: &Path, allowed: &Allowed, sealed: bool) -> Result<(), Backup> {
@@ -848,8 +859,14 @@ fn check_backup(dir: &Path, allowed: &Allowed, sealed: bool) -> Result<(), Backu
     let _ = std::fs::remove_dir_all(&scratch);
     let secret = sealed.then(|| dir.join("gate.key"));
     let result = (|| {
-        wasp::backup::restore(&to, &scratch, secret.as_deref())
-            .map_err(|e| fail(format!("it does not restore: {e}")))?;
+        if let Err(e) = wasp::backup::restore(&to, &scratch, secret.as_deref()) {
+            // A folder marked as holding a backup being made, with no
+            // backup before it finished, refused: plainly not done.
+            if to.join(RUNNING).exists() && allowed.backup_done == 0 {
+                return Ok(());
+            }
+            return Err(fail(format!("it does not restore: {e}")));
+        }
         // A restore with the secret given copies it into the new folder.
         let clock = Clock::default();
         let site = Site::open(&scratch, sealed, &clock)
@@ -867,7 +884,7 @@ fn check_backup(dir: &Path, allowed: &Allowed, sealed: bool) -> Result<(), Backu
             )));
         }
         // What the last finished backup held, and nothing since changed.
-        for i in 0..6 {
+        for i in 0..N {
             let then = allowed.at_backup[i];
             let now = allowed.record[i];
             if then & ABSENT == 0 && now & ABSENT == 0 && !records.iter().any(|r| r.key == key(i)) {
