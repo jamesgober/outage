@@ -2,16 +2,13 @@
 //! backend.
 //!
 //! ```text
-//! wasp-originals-case dry [--sealed] [--cut-backup N] [DIR]
+//! wasp-originals-case dry [--sealed] [DIR]
 //! wasp-originals-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed]
 //!                            [--subsets N] [--block BYTES] [--second N] [--failures FILE]
 //! ```
 //!
 //! `dry` runs the workload in a plain directory and the check once on what
-//! it left: no power cut. With `--cut-backup N` the workload stops right
-//! after backup N has copied the database and before it copies the files,
-//! as a power cut there leaves it when every write before it reached the
-//! disk, and the check runs on that.
+//! it left: no power cut.
 //!
 //! `kernel` runs the workload on a real file system over `dm-log-writes`
 //! and the check on every state a power cut could have left the device in:
@@ -51,15 +48,16 @@ use outage::{
     kernel::{FileSystem, Kernel},
 };
 use wasp::{
+    backup::Blobs,
     blob::{self, BlobId, BlobKeys, BlobStore, LocalFiles, Objects},
     nex::{NexAuth, NexDb},
     originals::{
         DELETE_GRACE, DiskGuard, ORPHAN_GRACE, Original, OriginalKey, OriginalRecords,
-        OriginalType, Originals,
+        OriginalStores, OriginalType, Originals,
     },
 };
 
-const USAGE: &str = "usage: wasp-originals-case dry [--sealed] [--cut-backup N] [DIR]
+const USAGE: &str = "usage: wasp-originals-case dry [--sealed] [DIR]
        wasp-originals-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] \
 [--subsets N] [--block BYTES] [--second N] [--failures FILE]";
 
@@ -82,21 +80,7 @@ fn main() -> ExitCode {
 /// The workload and the check once, with no power cut.
 fn dry(args: &[String]) -> Result<(), String> {
     let sealed = args.iter().any(|a| a == "--sealed");
-    let at = args.iter().position(|a| a == "--cut-backup");
-    let cut = match at {
-        Some(at) => Some(
-            args.get(at + 1)
-                .ok_or("--cut-backup needs a value")?
-                .parse::<u32>()
-                .map_err(text)?,
-        ),
-        None => None,
-    };
-    let dir = args
-        .iter()
-        .enumerate()
-        .find(|(k, a)| !a.starts_with("--") && at.is_none_or(|at| *k != at + 1))
-        .map(|(_, a)| a);
+    let dir = args.iter().find(|a| !a.starts_with("--"));
     let (dir, ours) = match dir {
         Some(dir) => (PathBuf::from(dir), false),
         None => (
@@ -106,7 +90,7 @@ fn dry(args: &[String]) -> Result<(), String> {
     };
     let result = outage::dry_run(
         &dir,
-        |dir: &Path, acks: &mut Acks<Ack>| workload(dir, acks, sealed, cut),
+        |dir: &Path, acks: &mut Acks<Ack>| workload(dir, acks, sealed),
         |dir: &Path, acked: &[Ack]| check(dir, acked, sealed),
     );
     if ours {
@@ -203,7 +187,7 @@ fn kernel(options: &Options) -> Result<(), String> {
     };
     let sealed = options.sealed;
     let result = outage.run(
-        |dir: &Path, acks: &mut Acks<Ack>| workload(dir, acks, sealed, None),
+        |dir: &Path, acks: &mut Acks<Ack>| workload(dir, acks, sealed),
         |dir: &Path, acked: &[Ack]| check(dir, acked, sealed),
     );
     let report = match result {
@@ -416,14 +400,8 @@ fn sync_dir(dir: &Path) {
 /// Puts, the same bytes again, deletes, a delete undone by the same bytes
 /// put again, a restore, a file no record names, a backup, two more puts,
 /// the sweep past both graces, one original put again after the sweep
-/// removed it, and a second backup. With `cut`, it stops inside that
-/// backup, after its database copy.
-fn workload(
-    dir: &Path,
-    acks: &mut Acks<Ack>,
-    sealed: bool,
-    cut: Option<u32>,
-) -> Result<(), String> {
+/// removed it, and a second backup.
+fn workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(), String> {
     if sealed {
         new_secret(&dir.join("gate.key"))?;
     }
@@ -462,9 +440,7 @@ fn workload(
     }
     acks.push(Ack::Orphan(F));
 
-    if !backup(dir, &site, acks, 1, cut)? {
-        return Ok(());
-    }
+    backup(dir, &site, acks, 1)?;
 
     for i in [D, E] {
         put(&site, acks, i, true)?;
@@ -482,9 +458,7 @@ fn workload(
     // C again, after the sweep removed it: a new record and a new file.
     put(&site, acks, C, true)?;
 
-    if !backup(dir, &site, acks, 2, cut)? {
-        return Ok(());
-    }
+    backup(dir, &site, acks, 2)?;
 
     site.close()?;
     acks.push(Ack::Closed);
@@ -513,33 +487,27 @@ fn delete(site: &Site, acks: &mut Acks<Ack>, i: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// One backup, in the order a site's backup runs it (`Backups::once` in
-/// crates/wasp/src/backup.rs): the database first, then the records read,
-/// then the files copied, then each original checked in the copy against
-/// its SHA-256. `false` when `cut` stopped it after the database.
-fn backup(
-    dir: &Path,
-    site: &Site,
-    acks: &mut Acks<Ack>,
-    n: u32,
-    cut: Option<u32>,
-) -> Result<bool, String> {
+/// One backup pass, the site's own (`back_up_once` in
+/// crates/wasp/src/backup.rs, which the site's backups call): the folder
+/// marked, the database, the records, the new files copied, each original
+/// checked in the copy, the folder marked finished, then the files gone
+/// from the site dropped from the copy.
+fn backup(dir: &Path, site: &Site, acks: &mut Acks<Ack>, n: u32) -> Result<(), String> {
     let to = dir.join("backup");
+    let stores: OriginalStores = Arc::new(Mutex::new(vec![(
+        "users".to_owned(),
+        site.originals.clone(),
+    )]));
+    let files: Arc<dyn Objects> = site.files.clone();
+    let blobs: Blobs = vec![("users.originals".to_owned(), files)];
     acks.push(Ack::BackupTry(n));
-    wasp::backup::make(&site.db, &to).map_err(|e| format!("backup {n}: {e}"))?;
-    if cut == Some(n) {
-        return Ok(false);
-    }
-    let records = site.originals.records()?;
-    let copy = Arc::new(LocalFiles::open(&to.join("blobs").join("users.originals")).map_err(text)?);
-    blob::mirror_files(site.files.as_ref(), copy.as_ref()).map_err(text)?;
-    for o in &records {
-        site.originals
-            .verify_copy(copy.clone(), o)
-            .map_err(|e| format!("backup {n}: {e}"))?;
+    let pass = wasp::backup::back_up_once(&site.db, &to, None, &blobs, &stores);
+    pass.made.map_err(|e| format!("backup {n}: {e}"))?;
+    if let Some((realm, why)) = pass.blobs.first() {
+        return Err(format!("backup {n}: the files of {realm}: {why}"));
     }
     acks.push(Ack::Backup(n));
-    Ok(true)
+    Ok(())
 }
 
 // ----- the check ---------------------------------------------------------------
@@ -883,6 +851,12 @@ fn check_backup(dir: &Path, allowed: &Allowed, sealed: bool) -> Result<(), Backu
                 checked.line()
             )));
         }
+        // wasp's own check of a backup agrees.
+        wasp::backup::verify(&to, secret.as_deref()).map_err(|e| {
+            fail(format!(
+                "it restores whole, and `wasp backup verify` refuses it: {e}"
+            ))
+        })?;
         // What the last finished backup held, and nothing since changed.
         for i in 0..N {
             let then = allowed.at_backup[i];

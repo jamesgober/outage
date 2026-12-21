@@ -38,7 +38,7 @@ A site's originals as wasp opens them at boot: nex-db for the records, the blob 
 3. B deleted, put again (which brings it back), deleted again, restored.
 4. C and G deleted. G is never put again.
 5. F's bytes kept as a file no record names, as a put cut short after its file leaves one.
-6. A backup, in the order a site runs one: the database, the records, the files copied, each original checked in the copy.
+6. A backup, through the same pass a site's backups run (`wasp::backup::back_up_once`): the folder marked, the database, the new files copied, each original checked in the copy, the folder marked finished, then files the site no longer has dropped from the copy.
 7. D and E put.
 8. The clock moved past both graces, and the sweep: C's and G's records and files removed, and F.
 9. C put again: a new record and a new file.
@@ -54,7 +54,7 @@ On each crash state the site opens again the way wasp opens it at boot, then:
 - Delete marks follow the same rule. A deleted original's file is still there and right.
 - `Originals::check` over every record finds nothing missing or damaged.
 - Every file under a final name is one of the originals put, whole. Nothing is left in `tmp/` or set aside once the store is open.
-- The backup folder restores into a new folder, as `wasp restore` does, and every record in it has its file, whole. A finished backup still holds what it held. A folder still marked as holding a backup being made (`BACKUP-RUNNING`), with no backup before it finished, may refuse to restore instead.
+- The backup folder restores into a new folder, as `wasp restore` does, every record in it has its file, whole, and `wasp backup verify` agrees. A finished backup still holds what it held. A folder still marked as holding a backup being made (`BACKUP-RUNNING`), with no backup before it finished, may refuse to restore instead.
 
 A second power cut during the check's own writes (the database's recovery, the store emptying `tmp/`) is tried too, up to `--second` states.
 
@@ -63,6 +63,6 @@ Each run prints how many checks ran after each mark the workload pushed, and ins
 ## What it does not cover
 
 - Several puts, deletes or sweeps at once. The workload is one thread.
-- The audit file the sweep writes to. wasp writes it from a thread of its own, which this workload does not start.
+- The audit file the sweep writes to. wasp writes it from a thread of its own, which this workload does not start. For the same reason the backup copies no audit files.
 - A disk that loses flushed writes, or reorders them past a flush.
 - Remote blob stores. Only the files on disk.
