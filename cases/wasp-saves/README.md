@@ -81,17 +81,21 @@ at the same commit:
 cargo test --release -p wasp --features store-nex --test nex --no-run
 ```
 
-The child saves from eight threads, each post first as `One` and every
-other one again as `Two`, and prints each save once it returned. The
-workload marks each line it reads, then kills the child after `--acks`
-of them (default 200) while saves are still under way. CI runs it with
-`--acks 100`, so the ext4 run fits in a job. After each crash state:
+The child saves from eight threads, one post at a time: each post first
+as `One`, every other one again as `Two`, and every third one renamed
+from `c<thread>-<k>` to `r<thread>-<k>` as `Moved`. It prints each save
+once it returned. The workload marks each line it reads, then kills the
+child after `--acks` of them (default 200) while saves are still under
+way. CI runs it with `--acks 100`, so the ext4 run fits in a job. After
+each crash state:
 
-- Every post is one save whole: `One` or `Two`, title and body together.
-- Every save the child printed is there, and an edit it printed is there as
-  the edit.
-- Each thread's posts run from 0 with no gap, and every even post below
-  the last holds its edit, since a thread saves one post at a time.
+- Every post is one save whole: `One`, `Two` or `Moved`, title and body
+  together.
+- A renamed post is under its new slug or its old one, never both.
+- Each thread's posts are exactly what its first saves leave, in order,
+  and at least as many saves as it printed. So every save it printed is
+  there, an edit it printed is there as the edit, a rename it printed
+  leaves only the new slug, and nothing is missing in between.
 - A save there that the child never printed is allowed: the cut can fall
   between the commit and the print.
 - The site opens on what is there and takes another save.

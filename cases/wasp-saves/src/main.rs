@@ -436,9 +436,9 @@ enum Ack {
     },
     /// Commit `n` returned `Ok`: every save in it is stored.
     Batch { n: usize },
-    /// The child printed that its save of `slug` returned: the first save
-    /// of it, or (`two`) the edit.
-    Child { two: bool, slug: String },
+    /// The child printed that a save of its post `slug` returned: the
+    /// first save (`One`), the edit (`Two`), or the rename (`Moved`).
+    Child { save: Version, slug: String },
     /// The child was killed.
     Killed,
     /// The database is closed.
@@ -513,7 +513,7 @@ impl Drop for Finished {
     }
 }
 
-/// The commits of several saves the workload saw: their sizes, and a
+/// The batch commits the workload saw: their sizes, and a
 /// commit that failed, if one did.
 #[derive(Default)]
 struct Seen {
@@ -532,9 +532,12 @@ fn batches_said() -> String {
     for &k in &seen.sizes {
         *by_size.entry(k).or_default() += 1;
     }
-    let sizes: Vec<String> = by_size.iter().map(|(k, n)| format!("{n} of {k}")).collect();
+    let sizes: Vec<String> = by_size
+        .iter()
+        .map(|(k, n)| format!("{n} holding {k}"))
+        .collect();
     format!(
-        "commits of several saves in the workload: {} ({})",
+        "batch commits in the workload, by saves held: {} ({})",
         seen.sizes.len(),
         if sizes.is_empty() {
             "none".to_owned()
@@ -544,8 +547,8 @@ fn batches_said() -> String {
     )
 }
 
-/// wasp's nex-db content store, unchanged, with each commit of several
-/// saves noted: which saves it holds before it starts, and that it
+/// wasp's nex-db content store, unchanged, with each batch commit
+/// noted: which saves it holds before it starts, and that it
 /// returned.
 struct Watched {
     inner: NexStore,
@@ -728,7 +731,7 @@ struct Model {
     batches: Vec<Shared>,
 }
 
-/// A commit of several saves.
+/// A batch commit.
 struct Shared {
     n: usize,
     /// Its saves: (writer, save).
@@ -998,16 +1001,24 @@ fn child_workload(
                 let Some(rest) = line.strip_prefix("acked ") else {
                     continue;
                 };
-                let ack = match rest.split_once(' ') {
-                    Some(("1", slug)) => Ack::Child {
-                        two: false,
-                        slug: slug.to_owned(),
-                    },
-                    Some(("2", slug)) => Ack::Child {
-                        two: true,
-                        slug: slug.to_owned(),
-                    },
-                    _ => break Err(format!("the child printed {line:?}")),
+                let words: Vec<&str> = rest.split(' ').collect();
+                let save = match words[..] {
+                    ["1", slug] if child_post(slug).is_some() => Some((Version::One, slug)),
+                    ["2", slug] if child_post(slug).is_some() => Some((Version::Two, slug)),
+                    ["3", old, new]
+                        if child_post(old).is_some()
+                            && new.strip_prefix('r') == old.strip_prefix('c') =>
+                    {
+                        Some((Version::Moved, old))
+                    }
+                    _ => None,
+                };
+                let Some((save, slug)) = save else {
+                    break Err(format!("the child printed {line:?}"));
+                };
+                let ack = Ack::Child {
+                    save,
+                    slug: slug.to_owned(),
                 };
                 acks.push(ack);
                 seen += 1;
@@ -1038,6 +1049,24 @@ fn child_post(slug: &str) -> Option<(usize, usize)> {
     Some((t.parse().ok()?, k.parse().ok()?))
 }
 
+/// What a post of the child holds: its first save, its edit, or the
+/// renamed post.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Version {
+    One,
+    Two,
+    Moved,
+}
+
+/// The saves the child makes of its post `k`, in order: the first save,
+/// the edit for every even `k`, and the rename to `r<thread>-<k>` when
+/// `k % 3 == 1`.
+fn child_saves(k: usize) -> impl Iterator<Item = Version> {
+    std::iter::once(Version::One)
+        .chain((k % 2 == 0).then_some(Version::Two))
+        .chain((k % 3 == 1).then_some(Version::Moved))
+}
+
 fn child_check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
     let db = open_db(dir, sealed)?;
     let outcome = child_holds(&db, acked);
@@ -1047,71 +1076,109 @@ fn child_check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
 
 /// What gateway-io's own test checks after a kill, and what follows from
 /// each thread saving one post at a time: a post is one save whole, never
-/// a mix; every save printed is there; and each thread's posts are a run
-/// from 0 with no gap, every even one below the last holding its edit.
-/// A save there but never printed is allowed: the cut can fall between
-/// the commit and the print.
+/// a mix; a renamed post is under its new slug or its old one, never
+/// both; and each thread's posts are what the first `n` of its saves
+/// leave, for an `n` no smaller than the saves it printed. A save there
+/// but never printed is allowed: the cut can fall between the commit and
+/// the print.
 fn child_holds(db: &NexDb, acked: &[Ack]) -> Result<(), String> {
     let store = NexStore::new(db.clone());
     let stored = store
         .load()
         .map_err(|e| format!("the content does not load: {e:?}"))?;
-    // (thread, k) -> holds the edit.
-    let mut held: BTreeMap<(usize, usize), bool> = BTreeMap::new();
+    // thread -> k -> what its post holds.
+    let mut held: BTreeMap<usize, BTreeMap<usize, Version>> = BTreeMap::new();
     for s in &stored {
         if s.slug == "after" {
             continue;
         }
-        let Some(at) = child_post(&s.slug) else {
+        let slug = &s.slug;
+        let is = |title: &str, body: &str| s.title == title && s.body == body;
+        let found = if let Some(at) = child_post(slug) {
+            if is(&format!("One {slug}"), &format!("Body one {slug}")) {
+                Some((at, Version::One))
+            } else if is(&format!("Two {slug}"), &format!("Body two {slug}")) {
+                Some((at, Version::Two))
+            } else {
+                None
+            }
+        } else if let Some(at) = child_post(&format!("c{}", slug.strip_prefix('r').unwrap_or(""))) {
+            is(&format!("Moved {slug}"), &format!("Body moved {slug}"))
+                .then_some((at, Version::Moved))
+        } else {
             return Err(format!(
-                "the store holds a post the child never made: {:?}",
-                s.slug
+                "the store holds a post the child never made: {slug:?}"
             ));
         };
-        let slug = &s.slug;
-        let one = s.title == format!("One {slug}") && s.body == format!("Body one {slug}");
-        let two = s.title == format!("Two {slug}") && s.body == format!("Body two {slug}");
-        if !one && !two {
+        let Some(((t, k), version)) = found else {
             return Err(format!(
                 "post {slug} is part of a save: title {:?}, body {:?}",
                 s.title,
                 s.body.get(..s.body.len().min(64))
             ));
+        };
+        if held.entry(t).or_default().insert(k, version).is_some() {
+            return Err(format!(
+                "post {k} of thread {t} is there under its old slug and its new one"
+            ));
         }
-        held.insert(at, two);
     }
-    let mut printed = 0usize;
+    // thread -> saves printed, and the highest post they name.
+    let mut printed: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
     for ack in acked {
-        let Ack::Child { two, slug } = ack else {
+        let Ack::Child { slug, .. } = ack else {
             continue;
         };
-        printed += 1;
-        let at = child_post(slug).ok_or(format!("the child printed post {slug:?}"))?;
-        match held.get(&at) {
-            None => return Err(format!("the save of {slug} returned and is not there")),
-            Some(false) if *two => {
-                return Err(format!("the edit of {slug} returned and is not there"));
+        let (t, k) = child_post(slug).ok_or(format!("the child printed post {slug:?}"))?;
+        let entry = printed.entry(t).or_default();
+        entry.0 += 1;
+        entry.1 = entry.1.max(k);
+    }
+    let mut unprinted = false;
+    let threads: std::collections::BTreeSet<usize> =
+        held.keys().chain(printed.keys()).copied().collect();
+    for t in threads {
+        let none = BTreeMap::new();
+        let posts = held.get(&t).unwrap_or(&none);
+        let (said, said_k) = printed.get(&t).copied().unwrap_or_default();
+        let last = posts.keys().copied().max().unwrap_or(0).max(said_k) + 1;
+        let mut state: BTreeMap<usize, Version> = BTreeMap::new();
+        let mut applied = 0usize;
+        let mut at_said = (applied >= said).then(|| state.clone());
+        let mut matched = applied >= said && state == *posts;
+        'saves: for k in 0..=last {
+            for save in child_saves(k) {
+                if matched {
+                    break 'saves;
+                }
+                state.insert(k, save);
+                applied += 1;
+                if applied == said {
+                    at_said = Some(state.clone());
+                }
+                matched = applied >= said && state == *posts;
+                if matched {
+                    unprinted |= applied > said;
+                }
             }
-            Some(_) => {}
         }
-    }
-    let mut threads: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
-    for (&(t, k), &two) in &held {
-        threads.entry(t).or_default().push((k, two));
-    }
-    for (t, posts) in &threads {
-        let last = posts.len() - 1;
-        for (i, &(k, two)) in posts.iter().enumerate() {
-            if k != i {
-                return Err(format!(
-                    "thread {t}: post {k} is there and post {i} is not, though {i} returned first"
-                ));
-            }
-            if i < last && k % 2 == 0 && !two {
-                return Err(format!(
-                    "thread {t}: post {k} lacks its edit, though the next post was saved after it"
-                ));
-            }
+        if !matched {
+            let expected = at_said.unwrap_or_default();
+            let k = posts
+                .keys()
+                .chain(expected.keys())
+                .copied()
+                .find(|k| posts.get(k) != expected.get(k));
+            return Err(match k {
+                Some(k) => format!(
+                    "thread {t}: post {k} holds {:?}, but the {said} saves it printed leave {:?}, and no later save of the thread leaves the store as it is",
+                    posts.get(&k),
+                    expected.get(&k)
+                ),
+                None => format!(
+                    "thread {t}: the store is what its {said} printed saves leave, yet no run of its saves matched"
+                ),
+            });
         }
     }
     let label = match acked.last() {
@@ -1119,7 +1186,6 @@ fn child_holds(db: &NexDb, acked: &[Ack]) -> Result<(), String> {
         Some(Ack::Child { .. }) => "while the child saved",
         _ => "before the child printed a save",
     };
-    let unprinted = held.len() + held.values().filter(|two| **two).count() > printed;
     count(format!(
         "{label}, {}",
         if unprinted {
