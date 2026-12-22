@@ -86,7 +86,7 @@ jobs:
   kernel:
     name: Power cuts (${{ matrix.fs }}, ${{ matrix.store }}, ${{ matrix.writer }})
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 330
     strategy:
       fail-fast: false
       matrix:
@@ -138,7 +138,7 @@ jobs:
           sealed=""
           [ "${{ matrix.store }}" = sealed ] && sealed="--sealed"
           writer=()
-          [ "${{ matrix.writer }}" = child ] && writer=(--child "$CHILD")
+          [ "${{ matrix.writer }}" = child ] && writer=(--child "$CHILD" --acks 100)
           cases/wasp-saves/target/release/wasp-saves-case kernel $sealed "${writer[@]}" \
             --fs "${{ matrix.fs }}" \
             --work "$RUNNER_TEMP/wasp" \

@@ -84,8 +84,8 @@ cargo test --release -p wasp --features store-nex --test nex --no-run
 The child saves from eight threads, each post first as `One` and every
 other one again as `Two`, and prints each save once it returned. The
 workload marks each line it reads, then kills the child after `--acks`
-of them (default 200) while saves are still under way. After each crash
-state:
+of them (default 200) while saves are still under way. CI runs it with
+`--acks 100`, so the ext4 run fits in a job. After each crash state:
 
 - Every post is one save whole: `One` or `Two`, title and body together.
 - Every save the child printed is there, and an edit it printed is there as
