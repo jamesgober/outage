@@ -1,0 +1,81 @@
+# wasp content saves, several writers at once
+
+A crash case for the way wasp stores content saves. When several editors
+save at the same moment, wasp gathers the saves that are waiting into one
+nex-db commit (up to 64 saves or about 4 MiB) and tells each editor the save
+is done only after that commit returns. This case cuts the power at every
+point of that and checks what a restart finds.
+
+The code under test is `Content::save` and the nex-db content store in
+[gateway-io](https://github.com/jamesgober/gateway-io), at the commit
+`Cargo.lock` pins.
+
+## Running it
+
+With no power cut, anywhere:
+
+```sh
+cargo run --manifest-path cases/wasp-saves/Cargo.toml -- dry
+cargo run --manifest-path cases/wasp-saves/Cargo.toml -- dry --sealed
+```
+
+On a real file system over `dm-log-writes` (Linux, root or passwordless
+`sudo`):
+
+```sh
+cargo build --release --manifest-path cases/wasp-saves/Cargo.toml
+cases/wasp-saves/target/release/wasp-saves-case kernel --fs ext4 \
+  --work /tmp/wasp-saves --mount /mnt/outage
+```
+
+`--writers N` sets how many write at once (default 8). `--sealed` keys the
+database from a master secret made for the run. The workflow
+`.github/workflows/wasp-saves.yml` runs both file systems, plain and sealed.
+
+To run it against another gateway-io commit:
+
+```sh
+cargo update --manifest-path cases/wasp-saves/Cargo.toml -p wasp --precise <commit>
+```
+
+## The workload
+
+Eight writers, each with its own posts, make six saves each in step:
+
+1. a new post `a`
+2. a new post `b`
+3. an edit of `a`
+4. `b` renamed to `c`: in the store that is a new entry and a removal, and
+   both belong to one save
+5. a new post `d`, 200 KB for half the writers and 60 KB for the rest, so a
+   commit spans many blocks
+6. an edit of `d`
+
+Every save of a round is marked as tried before any of them starts, so they
+reach wasp together and share commits. A thin layer over the store notes
+which saves each shared commit holds, then passes the commit on unchanged.
+The workload fails if no commit held two saves.
+
+## The check
+
+After each crash state the database is opened again, which recovers it, and
+the content is loaded:
+
+- Every post is whole: its title, summary, body and date are exactly those
+  of one save its writer made, and that save went to that post.
+- Every save that returned is there.
+- The save a writer had under way is there whole or not at all. For the
+  rename that means `c` there and `b` gone, or `b` still there and no `c`.
+- A shared commit is all there or none of it is, and all of it once it
+  returned.
+- The site opens on what is there and takes another save.
+
+## What it does not cover
+
+- Saves of the same post by two writers at once. Each writer here has its
+  own posts.
+- A commit that fails and is retried one save at a time. The workload stops
+  if one fails.
+- Publishing at a set time, the search index, and the pages built from the
+  content. Only what the store holds is checked.
+- Disks that drop flushes. The device here keeps what it was told to flush.
