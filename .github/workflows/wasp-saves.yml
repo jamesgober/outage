@@ -60,13 +60,31 @@ jobs:
         run: |
           cargo fmt --manifest-path "$CASE" -- --check
           cargo clippy --manifest-path "$CASE" -- -D warnings
-      - name: The workload and its check, plain and sealed
+      # gateway-io's own writer: the `nex` test binary of the wasp crate at
+      # the same commit, run as `kill_mid_batch_child`.
+      - name: gateway-io's test binary
+        if: true
+        run: |
+          set -euo pipefail
+          rev=$(grep -A2 'name = "wasp"' cases/wasp-saves/Cargo.lock | grep -o '#[0-9a-f]*' | head -1 | tr -d '#')
+          git init -q "$RUNNER_TEMP/gateway-io"
+          cd "$RUNNER_TEMP/gateway-io"
+          git remote add origin https://github.com/jamesgober/gateway-io
+          git fetch -q --depth 1 origin "$rev"
+          git checkout -q FETCH_HEAD
+          exe=$(cargo test --release -p wasp --features store-nex --test nex --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "nex") | .executable' | tail -1)
+          test -x "$exe"
+          echo "CHILD=$exe" >> "$GITHUB_ENV"
+      - name: The workload and its check, plain and sealed, both writers
         run: |
           cargo run --manifest-path "$CASE" -- dry
           cargo run --manifest-path "$CASE" -- dry --sealed
+          cargo run --manifest-path "$CASE" -- dry --child "$CHILD"
+          cargo run --manifest-path "$CASE" -- dry --sealed --child "$CHILD"
 
   kernel:
-    name: Power cuts (${{ matrix.fs }}, ${{ matrix.store }})
+    name: Power cuts (${{ matrix.fs }}, ${{ matrix.store }}, ${{ matrix.writer }})
     runs-on: ubuntu-latest
     timeout-minutes: 240
     strategy:
@@ -74,6 +92,9 @@ jobs:
       matrix:
         fs: [ext4, xfs]
         store: [plain, sealed]
+        # threads: the case's eight writers, each commit's saves known.
+        # child: gateway-io's kill_mid_batch_child, killed mid-batch.
+        writer: [threads, child]
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -85,6 +106,22 @@ jobs:
         run: cargo update --manifest-path "$CASE" -p wasp --precise "${{ inputs.rev }}"
       - name: Build
         run: cargo build --release --manifest-path "$CASE"
+      # gateway-io's own writer: the `nex` test binary of the wasp crate at
+      # the same commit, run as `kill_mid_batch_child`.
+      - name: gateway-io's test binary
+        if: matrix.writer == 'child'
+        run: |
+          set -euo pipefail
+          rev=$(grep -A2 'name = "wasp"' cases/wasp-saves/Cargo.lock | grep -o '#[0-9a-f]*' | head -1 | tr -d '#')
+          git init -q "$RUNNER_TEMP/gateway-io"
+          cd "$RUNNER_TEMP/gateway-io"
+          git remote add origin https://github.com/jamesgober/gateway-io
+          git fetch -q --depth 1 origin "$rev"
+          git checkout -q FETCH_HEAD
+          exe=$(cargo test --release -p wasp --features store-nex --test nex --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "nex") | .executable' | tail -1)
+          test -x "$exe"
+          echo "CHILD=$exe" >> "$GITHUB_ENV"
       # Without the module there is nothing to run, and the job says so and
       # fails: it must never pass by skipping.
       - name: The device-mapper modules
@@ -100,7 +137,9 @@ jobs:
           sudo mkdir -p /mnt/outage
           sealed=""
           [ "${{ matrix.store }}" = sealed ] && sealed="--sealed"
-          cases/wasp-saves/target/release/wasp-saves-case kernel $sealed \
+          writer=()
+          [ "${{ matrix.writer }}" = child ] && writer=(--child "$CHILD")
+          cases/wasp-saves/target/release/wasp-saves-case kernel $sealed "${writer[@]}" \
             --fs "${{ matrix.fs }}" \
             --work "$RUNNER_TEMP/wasp" \
             --mount /mnt/outage \
@@ -109,7 +148,7 @@ jobs:
             --failures "$RUNNER_TEMP/failures.txt" | tee "$RUNNER_TEMP/result.txt"
           status=${PIPESTATUS[0]}
           {
-            echo "### wasp saves, ${{ matrix.store }}, on ${{ matrix.fs }}, kernel $(uname -r)"
+            echo "### wasp saves, ${{ matrix.store }}, ${{ matrix.writer }} writer, on ${{ matrix.fs }}, kernel $(uname -r)"
             echo
             echo "gateway-io $(grep -A2 'name = "wasp"' cases/wasp-saves/Cargo.lock | grep -o '#[0-9a-f]*' | head -1)"
             echo
@@ -138,7 +177,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sealed-report-wasp-saves-${{ matrix.fs }}-${{ matrix.store }}
+          name: sealed-report-wasp-saves-${{ matrix.fs }}-${{ matrix.store }}-${{ matrix.writer }}
           path: |
             ${{ runner.temp }}/report.enc
             ${{ runner.temp }}/report.key.enc

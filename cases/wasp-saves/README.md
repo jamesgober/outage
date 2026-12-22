@@ -30,7 +30,8 @@ cases/wasp-saves/target/release/wasp-saves-case kernel --fs ext4 \
 
 `--writers N` sets how many write at once (default 8). `--sealed` keys the
 database from a master secret made for the run. The workflow
-`.github/workflows/wasp-saves.yml` runs both file systems, plain and sealed.
+`.github/workflows/wasp-saves.yml` runs both file systems, plain and sealed,
+with each writer.
 
 To run it against another gateway-io commit:
 
@@ -69,6 +70,34 @@ the content is loaded:
 - A shared commit is all there or none of it is, and all of it once it
   returned.
 - The site opens on what is there and takes another save.
+
+## gateway-io's own writer
+
+`--child EXE` runs a second workload: gateway-io's own test
+`kill_mid_batch_child`. `EXE` is the `nex` test binary of the `wasp` crate
+at the same commit:
+
+```sh
+cargo test --release -p wasp --features store-nex --test nex --no-run
+```
+
+The child saves from eight threads, each post first as `One` and every
+other one again as `Two`, and prints each save once it returned. The
+workload marks each line it reads, then kills the child after `--acks`
+of them (default 200) while saves are still under way. After each crash
+state:
+
+- Every post is one save whole: `One` or `Two`, title and body together.
+- Every save the child printed is there, and an edit it printed is there as
+  the edit.
+- Each thread's posts run from 0 with no gap, and every even post below
+  the last holds its edit, since a thread saves one post at a time.
+- A save there that the child never printed is allowed: the cut can fall
+  between the commit and the print.
+- The site opens on what is there and takes another save.
+
+This workload can't see which saves shared a commit, so the case's own
+writers are the ones that check that.
 
 ## What it does not cover
 

@@ -2,8 +2,9 @@
 //! run on outage's kernel backend.
 //!
 //! ```text
-//! wasp-saves-case dry [--sealed] [--writers N] [DIR]
-//! wasp-saves-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] [--writers N]
+//! wasp-saves-case dry [--sealed] [--writers N | --child EXE [--acks N]] [DIR]
+//! wasp-saves-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed]
+//!                        [--writers N | --child EXE [--acks N]]
 //!                        [--subsets N] [--block BYTES] [--second N] [--failures FILE]
 //! ```
 //!
@@ -24,6 +25,12 @@
 //! commit. `--sealed` keys the database from a master secret made for the
 //! run, as a site with one does.
 //!
+//! `--child EXE` writes with gateway-io's own test instead: `EXE` is the
+//! `nex` test binary of the `wasp` crate, run as `kill_mid_batch_child`. It
+//! saves from eight threads and prints each save once it returned; the
+//! workload marks each line it reads and kills the child after `--acks`
+//! (default 200) of them, with saves still under way.
+//!
 //! With `--failures FILE`, the report of a crash state that fails goes to
 //! that file and only the fact is printed. The CI jobs encrypt the file.
 //!
@@ -38,10 +45,11 @@ use std::{
     collections::BTreeMap,
     env,
     fmt::Write as _,
+    io::BufRead as _,
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{Command, ExitCode, Stdio},
     sync::{Arc, Barrier, Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use outage::{
@@ -57,9 +65,66 @@ use wasp::{
 };
 use wasp_core::provider::{Provider, ProviderError};
 
-const USAGE: &str = "usage: wasp-saves-case dry [--sealed] [--writers N] [DIR]
-       wasp-saves-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] [--writers N] \
-[--subsets N] [--block BYTES] [--second N] [--failures FILE]";
+const USAGE: &str = "usage: wasp-saves-case dry [--sealed] [--writers N | --child EXE [--acks N]] [DIR]
+       wasp-saves-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] \
+[--writers N | --child EXE [--acks N]] [--subsets N] [--block BYTES] [--second N] [--failures FILE]";
+
+/// Who writes: the case's own threads, or gateway-io's test as a child
+/// process.
+#[derive(Clone)]
+enum Writer {
+    Threads(usize),
+    Child { exe: PathBuf, acks: usize },
+}
+
+impl Writer {
+    /// From `--writers`, `--child` and `--acks`.
+    fn from(
+        writers: Option<usize>,
+        child: Option<String>,
+        acks: Option<usize>,
+    ) -> Result<Self, String> {
+        match (writers, child) {
+            (Some(_), Some(_)) => Err("--writers or --child, not both".to_owned()),
+            (_, Some(exe)) => Ok(Writer::Child {
+                exe: exe.into(),
+                acks: acks.unwrap_or(200),
+            }),
+            (writers, None) => match writers.unwrap_or(8) {
+                0 | 1 => Err("--writers: at least 2".to_owned()),
+                n => Ok(Writer::Threads(n)),
+            },
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Writer::Threads(n) => format!("{n} writers"),
+            Writer::Child { acks, .. } => {
+                format!("gateway-io's kill_mid_batch_child, killed after {acks} saves")
+            }
+        }
+    }
+}
+
+fn run_workload(
+    dir: &Path,
+    acks: &mut Acks<Ack>,
+    sealed: bool,
+    writer: &Writer,
+) -> Result<(), String> {
+    match writer {
+        Writer::Threads(n) => workload(dir, acks, sealed, *n),
+        Writer::Child { exe, acks: stop } => child_workload(dir, acks, sealed, exe, *stop),
+    }
+}
+
+fn run_check(dir: &Path, acked: &[Ack], sealed: bool, writer: &Writer) -> Result<(), String> {
+    match writer {
+        Writer::Threads(n) => check(dir, acked, sealed, *n),
+        Writer::Child { .. } => child_check(dir, acked, sealed),
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -80,25 +145,20 @@ fn main() -> ExitCode {
 /// The workload and the check once, with no power cut.
 fn dry(args: &[String]) -> Result<(), String> {
     let mut sealed = false;
-    let mut writers = 8;
+    let (mut writers, mut child, mut stop) = (None, None, None);
     let mut dir = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
             "--sealed" => sealed = true,
-            "--writers" => {
-                writers = args
-                    .next()
-                    .ok_or("--writers needs a value")?
-                    .parse()
-                    .map_err(text)?;
-            }
+            "--writers" => writers = Some(value()?.parse().map_err(text)?),
+            "--child" => child = Some(value()?.clone()),
+            "--acks" => stop = Some(value()?.parse().map_err(text)?),
             other => dir = Some(PathBuf::from(other)),
         }
     }
-    if writers < 2 {
-        return Err("--writers: at least 2".to_owned());
-    }
+    let writer = Writer::from(writers, child, stop)?;
     let (dir, ours) = match dir {
         Some(dir) => (dir, false),
         None => (
@@ -108,19 +168,22 @@ fn dry(args: &[String]) -> Result<(), String> {
     };
     let result = outage::dry_run(
         &dir,
-        |dir: &Path, acks: &mut Acks<Ack>| workload(dir, acks, sealed, writers),
-        |dir: &Path, acked: &[Ack]| check(dir, acked, sealed, writers),
+        |dir: &Path, acks: &mut Acks<Ack>| run_workload(dir, acks, sealed, &writer),
+        |dir: &Path, acked: &[Ack]| run_check(dir, acked, sealed, &writer),
     );
     if ours {
         let _ = std::fs::remove_dir_all(&dir);
     }
     let pushed = result.map_err(text)?;
     println!(
-        "no power cut ({}, {writers} writers): the workload pushed {pushed} acknowledgements \
+        "no power cut ({}, {}): the workload pushed {pushed} acknowledgements \
          and attempts, and the check accepts what it left",
-        if sealed { "sealed" } else { "plain" }
+        if sealed { "sealed" } else { "plain" },
+        writer.label()
     );
-    println!("{}", batches_said());
+    if let Writer::Threads(_) = writer {
+        println!("{}", batches_said());
+    }
     Ok(())
 }
 
@@ -130,7 +193,7 @@ struct Options {
     work: PathBuf,
     mount: PathBuf,
     sealed: bool,
-    writers: usize,
+    writer: Writer,
     subsets: usize,
     block: u64,
     second: usize,
@@ -141,7 +204,7 @@ impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
         let (mut fs, mut work, mut mount, mut failures) = (None, None, None, None);
         let (mut subsets, mut block, mut second, mut sealed) = (32usize, 4096u64, 2000usize, false);
-        let mut writers = 8usize;
+        let (mut writers, mut child, mut stop) = (None, None, None);
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -150,7 +213,9 @@ impl Options {
                 "--work" => work = Some(value()?.clone()),
                 "--mount" => mount = Some(value()?.clone()),
                 "--sealed" => sealed = true,
-                "--writers" => writers = value()?.parse().map_err(text)?,
+                "--writers" => writers = Some(value()?.parse().map_err(text)?),
+                "--child" => child = Some(value()?.clone()),
+                "--acks" => stop = Some(value()?.parse().map_err(text)?),
                 "--subsets" => subsets = value()?.parse().map_err(text)?,
                 "--block" => block = value()?.parse().map_err(text)?,
                 "--second" => second = value()?.parse().map_err(text)?,
@@ -158,9 +223,7 @@ impl Options {
                 other => return Err(format!("unknown argument {other}\n{USAGE}")),
             }
         }
-        if writers < 2 {
-            return Err("--writers: at least 2".to_owned());
-        }
+        let writer = Writer::from(writers, child, stop)?;
         Ok(Self {
             fs: match fs.as_deref() {
                 Some("ext4") => FileSystem::Ext4,
@@ -170,7 +233,7 @@ impl Options {
             work: work.ok_or("--work DIR is missing")?.into(),
             mount: mount.ok_or("--mount DIR is missing")?.into(),
             sealed,
-            writers,
+            writer,
             subsets,
             block,
             second,
@@ -211,10 +274,10 @@ fn kernel(options: &Options) -> Result<(), String> {
         0 => outage.without_recovery_crashes(),
         states => outage.recovery(Budget::new(8, states)),
     };
-    let (sealed, writers) = (options.sealed, options.writers);
+    let (sealed, writer) = (options.sealed, &options.writer);
     let result = outage.run(
-        |dir: &Path, acks: &mut Acks<Ack>| workload(dir, acks, sealed, writers),
-        |dir: &Path, acked: &[Ack]| check(dir, acked, sealed, writers),
+        |dir: &Path, acks: &mut Acks<Ack>| run_workload(dir, acks, sealed, writer),
+        |dir: &Path, acked: &[Ack]| run_check(dir, acked, sealed, writer),
     );
     let report = match result {
         Ok(report) => report,
@@ -224,9 +287,10 @@ fn kernel(options: &Options) -> Result<(), String> {
         Err(other) => return Err(text(other)),
     };
     println!(
-        "{} ({}, {writers} writers)",
+        "{} ({}, {})",
         report,
-        if sealed { "sealed" } else { "plain" }
+        if sealed { "sealed" } else { "plain" },
+        writer.label()
     );
     println!(
         "{} crash states checked, {} more after a second crash during recovery \
@@ -237,7 +301,9 @@ fn kernel(options: &Options) -> Result<(), String> {
         report.exhaustive,
         report.recovery_exhaustive
     );
-    println!("{}", batches_said());
+    if let Writer::Threads(_) = writer {
+        println!("{}", batches_said());
+    }
     println!("checks run, by where the crash fell:");
     for (phase, n) in PHASES.lock().unwrap_or_else(|p| p.into_inner()).iter() {
         println!("  {n:>7}  {phase}");
@@ -370,6 +436,11 @@ enum Ack {
     },
     /// Commit `n` returned `Ok`: every save in it is stored.
     Batch { n: usize },
+    /// The child printed that its save of `slug` returned: the first save
+    /// of it, or (`two`) the edit.
+    Child { two: bool, slug: String },
+    /// The child was killed.
+    Killed,
     /// The database is closed.
     Closed,
 }
@@ -689,7 +760,7 @@ fn model(acked: &[Ack], writers: usize) -> Model {
                     b.done = true;
                 }
             }
-            Ack::Ready | Ack::Closed => {}
+            Ack::Ready | Ack::Closed | Ack::Child { .. } | Ack::Killed => {}
         }
     }
     m
@@ -725,6 +796,7 @@ fn phase(acked: &[Ack], m: &Model, applied: &[bool]) -> String {
         Some(Ack::SaveTry { r, .. }) => format!("save {r} tried, not stored by a shared commit"),
         Some(Ack::Saved { r, .. }) => format!("after a save {r} returned"),
         Some(Ack::Closed) => "after close".to_owned(),
+        Some(Ack::Child { .. } | Ack::Killed) => "not this writer's".to_owned(),
     }
 }
 
@@ -846,8 +918,11 @@ fn holds(db: &NexDb, acked: &[Ack], m: &Model, writers: usize) -> Result<(), Str
         }
     }
     count(phase(acked, m, &applied));
+    saves_again(store)
+}
 
-    // The site opens on what is there and saves again.
+/// The site opens on what is there and takes another save.
+fn saves_again(store: NexStore) -> Result<(), String> {
     let manifest = Manifest::open(Arc::new(store), "", false)
         .map_err(|e| format!("the site does not open on what is there: {e:?}"))?;
     let content = Content::new(manifest);
@@ -866,6 +941,194 @@ fn holds(db: &NexDb, acked: &[Ack], m: &Model, writers: usize) -> Result<(), Str
         .save(&draft, Some("after"))
         .map_err(|e| format!("a save after the crash fails: {e:?}"))?;
     Ok(())
+}
+
+// ----- gateway-io's test as the writer ----------------------------------------
+
+/// How long the child may take to print the saves it is waited for.
+const CHILD_TIME: Duration = Duration::from_secs(300);
+
+/// Runs gateway-io's `kill_mid_batch_child` on the database in `dir/nex`,
+/// marks each save it prints as returned, and kills it after `stop` of
+/// them, with saves still under way: no close, no flush.
+fn child_workload(
+    dir: &Path,
+    acks: &mut Acks<Ack>,
+    sealed: bool,
+    exe: &Path,
+    stop: usize,
+) -> Result<(), String> {
+    if sealed {
+        // The child keys its database from `gate.key` beside it.
+        new_secret(&dir.join("gate.key"))?;
+    }
+    // Before the child makes the database: a crash while it does must
+    // leave one that opens.
+    acks.push(Ack::Ready);
+    let mut child = Command::new(exe)
+        .args([
+            "kill_mid_batch_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("WASP_KILL_CHILD_DIR", dir.join("nex"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{}: {e}", exe.display()))?;
+    let stdout = child.stdout.take().ok_or("the child has no output")?;
+    let (tx, rx) = mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let until = Instant::now() + CHILD_TIME;
+    let mut seen = 0;
+    let outcome = loop {
+        if seen >= stop {
+            break Ok(());
+        }
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(line) => {
+                let Some(rest) = line.strip_prefix("acked ") else {
+                    continue;
+                };
+                let ack = match rest.split_once(' ') {
+                    Some(("1", slug)) => Ack::Child {
+                        two: false,
+                        slug: slug.to_owned(),
+                    },
+                    Some(("2", slug)) => Ack::Child {
+                        two: true,
+                        slug: slug.to_owned(),
+                    },
+                    _ => break Err(format!("the child printed {line:?}")),
+                };
+                acks.push(ack);
+                seen += 1;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                break Err(format!(
+                    "the child printed {seen} saves in {} s, not {stop}",
+                    CHILD_TIME.as_secs()
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break Err(format!("the child ended after {seen} saves"));
+            }
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(rx);
+    let _ = reader.join();
+    outcome?;
+    acks.push(Ack::Killed);
+    Ok(())
+}
+
+/// The child's post `c<thread>-<k>`.
+fn child_post(slug: &str) -> Option<(usize, usize)> {
+    let (t, k) = slug.strip_prefix('c')?.split_once('-')?;
+    Some((t.parse().ok()?, k.parse().ok()?))
+}
+
+fn child_check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
+    let db = open_db(dir, sealed)?;
+    let outcome = child_holds(&db, acked);
+    close_db(db)?;
+    outcome
+}
+
+/// What gateway-io's own test checks after a kill, and what follows from
+/// each thread saving one post at a time: a post is one save whole, never
+/// a mix; every save printed is there; and each thread's posts are a run
+/// from 0 with no gap, every even one below the last holding its edit.
+/// A save there but never printed is allowed: the cut can fall between
+/// the commit and the print.
+fn child_holds(db: &NexDb, acked: &[Ack]) -> Result<(), String> {
+    let store = NexStore::new(db.clone());
+    let stored = store
+        .load()
+        .map_err(|e| format!("the content does not load: {e:?}"))?;
+    // (thread, k) -> holds the edit.
+    let mut held: BTreeMap<(usize, usize), bool> = BTreeMap::new();
+    for s in &stored {
+        if s.slug == "after" {
+            continue;
+        }
+        let Some(at) = child_post(&s.slug) else {
+            return Err(format!(
+                "the store holds a post the child never made: {:?}",
+                s.slug
+            ));
+        };
+        let slug = &s.slug;
+        let one = s.title == format!("One {slug}") && s.body == format!("Body one {slug}");
+        let two = s.title == format!("Two {slug}") && s.body == format!("Body two {slug}");
+        if !one && !two {
+            return Err(format!(
+                "post {slug} is part of a save: title {:?}, body {:?}",
+                s.title,
+                s.body.get(..s.body.len().min(64))
+            ));
+        }
+        held.insert(at, two);
+    }
+    let mut printed = 0usize;
+    for ack in acked {
+        let Ack::Child { two, slug } = ack else {
+            continue;
+        };
+        printed += 1;
+        let at = child_post(slug).ok_or(format!("the child printed post {slug:?}"))?;
+        match held.get(&at) {
+            None => return Err(format!("the save of {slug} returned and is not there")),
+            Some(false) if *two => {
+                return Err(format!("the edit of {slug} returned and is not there"));
+            }
+            Some(_) => {}
+        }
+    }
+    let mut threads: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
+    for (&(t, k), &two) in &held {
+        threads.entry(t).or_default().push((k, two));
+    }
+    for (t, posts) in &threads {
+        let last = posts.len() - 1;
+        for (i, &(k, two)) in posts.iter().enumerate() {
+            if k != i {
+                return Err(format!(
+                    "thread {t}: post {k} is there and post {i} is not, though {i} returned first"
+                ));
+            }
+            if i < last && k % 2 == 0 && !two {
+                return Err(format!(
+                    "thread {t}: post {k} lacks its edit, though the next post was saved after it"
+                ));
+            }
+        }
+    }
+    let label = match acked.last() {
+        Some(Ack::Killed) => "after the child was killed",
+        Some(Ack::Child { .. }) => "while the child saved",
+        _ => "before the child printed a save",
+    };
+    let unprinted = held.len() + held.values().filter(|two| **two).count() > printed;
+    count(format!(
+        "{label}, {}",
+        if unprinted {
+            "with saves there that it never printed"
+        } else {
+            "every save there printed"
+        }
+    ));
+    saves_again(store)
 }
 
 fn text(e: impl std::fmt::Display) -> String {
