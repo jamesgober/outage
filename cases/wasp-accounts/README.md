@@ -92,11 +92,13 @@ After each crash state, the site opens on what is there, and:
   it showed works.
 - **The held sign-up.** Before it returned: no account, and the email can
   sign up again; or an account that is held or holds no role, so it can't
-  post, and that removing removes. Once it returned: held, with the member
-  role.
+  post. One with no role yet is tried again: with another password it is
+  refused as taken and nothing changes; with the same password it is
+  finished, the same account, held, with the member role. Once it
+  returned: held, with the member role.
 - The site takes another write.
 
-The check's own writes (the second add or sign-up, a remove, a code used)
+The check's own writes (an add or sign-up tried again, a remove, a code used)
 are where a second power cut falls, and the check is run again on what that
 leaves.
 

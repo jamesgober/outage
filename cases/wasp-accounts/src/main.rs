@@ -869,19 +869,49 @@ fn held_sign_up(auth: &NexAuth, acked: &[Ack]) -> Result<String, String> {
         (None, Some(two)) => {
             let held = auth.is_held(two).map_err(store)?;
             let roles = auth.role_names(two).map_err(store)?;
-            if !held && roles.iter().any(|r| r == "member") {
+            let member = roles.iter().any(|r| r == "member");
+            if !held && member {
                 return Err("a sign-up can post before it is confirmed".into());
             }
-            auth.remove(two).map_err(store)?;
-            again(auth)?;
-            Ok(format!(
-                "sign-up there, {}",
-                match (held, roles.is_empty()) {
-                    (true, true) => "held, no role yet",
-                    (true, false) => "held",
-                    (false, _) => "not held, no role",
-                }
-            ))
+            let was = match (held, roles.is_empty()) {
+                (true, true) => "held, no role yet",
+                (true, false) => "held",
+                (false, _) => "not held, no role",
+            };
+            if member {
+                return Ok(format!("sign-up there, {was}"));
+            }
+            // Tried again by someone else: taken, and nothing changes.
+            match auth
+                .register_held(EMAIL_TWO, "Two", "someone else's long password 5")
+                .map_err(store)?
+            {
+                Registered::Taken => {}
+                other => return Err(format!("another password signing up again: {other:?}")),
+            }
+            if auth.is_held(two).map_err(store)? != held
+                || auth.role_names(two).map_err(store)? != roles
+            {
+                return Err("a refused sign-up changed the account".into());
+            }
+            // Tried again by the same person: finished, held, a member.
+            match auth
+                .register_held(EMAIL_TWO, "Two", PASSWORD_TWO)
+                .map_err(store)?
+            {
+                Registered::Made(again) if again == two => {}
+                other => return Err(format!("signing up again: {other:?}")),
+            }
+            if !auth.is_held(two).map_err(store)?
+                || !auth
+                    .role_names(two)
+                    .map_err(store)?
+                    .iter()
+                    .any(|r| r == "member")
+            {
+                return Err("the sign-up tried again is not held with the member role".into());
+            }
+            Ok(format!("sign-up there, {was}, finished when tried again"))
         }
         (Some(_), None) => Err("the sign-up returned and its account is not there".into()),
         (Some(a), Some(two)) => {
