@@ -590,7 +590,7 @@ dependencies = [
 [[package]]
 name = "gateway-io"
 version = "0.1.0"
-source = "git+https://github.com/jamesgober/gateway-io?branch=main#58b0ce72e3ff6272ccccb363781cd0ad0ffc32dc"
+source = "git+https://github.com/jamesgober/gateway-io?branch=main#98361394d7536fc30eb0aa5bb8c0dd74c756383e"
 dependencies = [
  "bouncer-io",
  "net-io",
@@ -826,8 +826,8 @@ checksum = "c1ce6aeaf581c70ed93b6fbecf728d84a75be3442a41a9be6e002cef15423a61"
 
 [[package]]
 name = "nex-db"
-version = "0.9.51"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.51#688e1a00e06d3b6d7c7e29f59f2c0c9bf939b9d9"
+version = "0.9.52"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.52#91abd6c0ab0350ebf778480d45e81ba5a5645dcf"
 dependencies = [
  "audit-trail",
  "crypt-io",
@@ -1449,7 +1449,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 [[package]]
 name = "wasp"
 version = "0.1.0"
-source = "git+https://github.com/jamesgober/gateway-io?branch=main#58b0ce72e3ff6272ccccb363781cd0ad0ffc32dc"
+source = "git+https://github.com/jamesgober/gateway-io?branch=main#98361394d7536fc30eb0aa5bb8c0dd74c756383e"
 dependencies = [
  "bison-db",
  "crypt-io",
@@ -1468,7 +1468,7 @@ dependencies = [
 [[package]]
 name = "wasp-core"
 version = "0.1.0"
-source = "git+https://github.com/jamesgober/gateway-io?branch=main#58b0ce72e3ff6272ccccb363781cd0ad0ffc32dc"
+source = "git+https://github.com/jamesgober/gateway-io?branch=main#98361394d7536fc30eb0aa5bb8c0dd74c756383e"
 dependencies = [
  "id-forge",
  "system-suite",
