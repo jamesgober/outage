@@ -748,6 +748,18 @@ fn secrets(auth: &NexAuth, acked: &[Ack], user: UserId) -> Result<usize, String>
             if third { "is there" } else { "is not" }
         ));
     }
+    // A sign-in cut off part-way may leave its session listed with no
+    // address; its token never left the call.
+    let half_session =
+        [1u8, 2].iter().any(|&n| {
+            usize::from(n) == generation
+                && pushed(acked, &Ack::SessionTry(n))
+                && !pushed(acked, &Ack::Session(n))
+        }) || (generation == 3 && pushed(acked, &Ack::ChangeTry) && !pushed(acked, &Ack::Changed));
+    let unnamed = sessions.iter().filter(|a| a.is_empty()).count();
+    if half_session && unnamed == 1 {
+        seen_sessions += 1;
+    }
     if seen_sessions != sessions.len() {
         return Err(format!("sessions the workload never made: {sessions:?}"));
     }
