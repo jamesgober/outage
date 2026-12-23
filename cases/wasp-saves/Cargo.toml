@@ -1,0 +1,21 @@
+# The crash scenario of wasp's content saves (crates/wasp/src/content.rs and
+# crates/wasp/src/nex.rs in jamesgober/gateway-io): several writers at once,
+# their saves stored in shared nex-db commits. On outage's kernel backend.
+# Not part of the outage crate:
+# `cargo run --manifest-path cases/wasp-saves/Cargo.toml -- dry`.
+[package]
+name = "wasp-saves-case"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+outage = { path = "../.." }
+# The code this case is about. Cargo.lock pins the commit; to run it against
+# another: `cargo update -p wasp --precise <commit>`.
+wasp = { git = "https://github.com/jamesgober/gateway-io", branch = "main", default-features = false, features = ["store-nex"] }
+# For the `Provider` half of the store the case wraps.
+wasp-core = { git = "https://github.com/jamesgober/gateway-io", branch = "main" }
+
+[workspace]
