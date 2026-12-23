@@ -11,14 +11,17 @@ With no power cut, on any system:
 ```sh
 cargo run --manifest-path cases/wasp-originals/Cargo.toml -- dry
 cargo run --manifest-path cases/wasp-originals/Cargo.toml -- dry --sealed
+cargo run --manifest-path cases/wasp-originals/Cargo.toml -- dry --passes
 ```
+
+`--passes` runs the second workload, about backup passes that don't finish whole. `--stop-after N` stops the workload once it has pushed `N` marks, and checks what that left.
 
 On outage's kernel backend (Linux, root or passwordless `sudo`, the `dm-log-writes` module):
 
 ```sh
 cargo build --release --manifest-path cases/wasp-originals/Cargo.toml
 cases/wasp-originals/target/release/wasp-originals-case kernel --fs ext4 \
-  --work /tmp/wasp --mount /mnt/outage [--sealed] [--subsets 32] [--second 2000]
+  --work /tmp/wasp --mount /mnt/outage [--sealed] [--passes] [--subsets 32] [--second 2000]
 ```
 
 Against another gateway-io commit:
@@ -27,7 +30,7 @@ Against another gateway-io commit:
 cargo update --manifest-path cases/wasp-originals/Cargo.toml -p wasp --precise <commit>
 ```
 
-The workflow `.github/workflows/wasp-originals.yml` runs both, on ext4 and XFS, plain and sealed, and takes the commit as an input.
+The workflow `.github/workflows/wasp-originals.yml` runs both workloads, with no power cut and on ext4 and XFS, plain and sealed, and takes the commit as an input.
 
 ## The workload
 
@@ -46,6 +49,16 @@ A site's originals as wasp opens them at boot: nex-db for the records, the blob 
 
 The originals are 3 KB to 300 KB, so a write torn at a block boundary can land inside one.
 
+## The backup passes workload
+
+1. A and B put, and a backup that finishes whole.
+2. H put, and a pass that can't read H's file, as a permission or a bad sector would stop it: it runs to its end, notes its last commit and H's file in `nex.ended`, and `backup_failures` counts it.
+3. A pass that finishes whole, which takes the counter back to 0.
+4. Three times: the backup put aside as `nex.<n>.old`, with its finished point beside it as `.old.good`, then a pass that can't list the files at all, so it never finishes.
+5. Once more the backup put aside, and a pass that finishes whole, after which old backups set aside are pruned. The one with a finished point must still be there.
+
+wasp puts a backup aside when the database's log has moved past it. A database this small never trims its log, so the workload makes the same moves itself; pruning and restoring are wasp's. The files are read for the backup through a thin layer over the site's folder that refuses the one file, or the listing, on the passes that need it.
+
 ## The check
 
 On each crash state the site opens again the way wasp opens it at boot, then:
@@ -54,7 +67,9 @@ On each crash state the site opens again the way wasp opens it at boot, then:
 - Delete marks follow the same rule. A deleted original's file is still there and right.
 - `Originals::check` over every record finds nothing missing or damaged.
 - Every file under a final name is one of the originals put, whole. Nothing is left in `tmp/` or set aside once the store is open.
-- The backup folder restores into a new folder, as `wasp restore` does, every record in it has its file, whole, and `wasp backup verify` agrees. A finished backup still holds what it held. A folder still marked as holding a backup being made (`BACKUP-RUNNING`), with no backup before it finished, may refuse to restore instead.
+- Where the backup folder holds a database, the position `wasp db log-cut` compares with is the last commit it holds, restored apart to check, and never older than the finished or ended point the folder names.
+- The backup folder restores into a new folder, as `wasp restore` does, to the point its marks name. Every record there has its file, whole, but the files the backup says it lacks, and `wasp backup verify` agrees and says what it lacks. A finished backup still holds what it held. A folder still marked as holding a backup being made (`BACKUP-RUNNING`), with no backup before it finished, may refuse to restore instead.
+- Once a backup has finished, one always restores: the folder, or when it refuses, the newest backup set aside with a finished point of its own.
 
 A second power cut during the check's own writes (the database's recovery, the store emptying `tmp/`) is tried too, up to `--second` states.
 

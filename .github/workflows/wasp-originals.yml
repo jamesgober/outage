@@ -60,20 +60,25 @@ jobs:
         run: |
           cargo fmt --manifest-path "$CASE" -- --check
           cargo clippy --manifest-path "$CASE" -- -D warnings
-      - name: The workload and its check, plain and sealed
+      - name: The workload and its check, plain and sealed, both workloads
         run: |
           cargo run --manifest-path "$CASE" -- dry
           cargo run --manifest-path "$CASE" -- dry --sealed
+          cargo run --manifest-path "$CASE" -- dry --passes
+          cargo run --manifest-path "$CASE" -- dry --passes --sealed
 
   kernel:
-    name: Power cuts (${{ matrix.fs }}, ${{ matrix.store }})
+    name: Power cuts (${{ matrix.fs }}, ${{ matrix.store }}, ${{ matrix.workload }})
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 330
     strategy:
       fail-fast: false
       matrix:
         fs: [ext4, xfs]
         store: [plain, sealed]
+        # originals: puts, deletes, the sweep and two backups.
+        # passes: backup passes that don't finish whole.
+        workload: [originals, passes]
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -100,7 +105,9 @@ jobs:
           sudo mkdir -p /mnt/outage
           sealed=""
           [ "${{ matrix.store }}" = sealed ] && sealed="--sealed"
-          cases/wasp-originals/target/release/wasp-originals-case kernel $sealed \
+          passes=""
+          [ "${{ matrix.workload }}" = passes ] && passes="--passes"
+          cases/wasp-originals/target/release/wasp-originals-case kernel $sealed $passes \
             --fs "${{ matrix.fs }}" \
             --work "$RUNNER_TEMP/wasp" \
             --mount /mnt/outage \
@@ -109,7 +116,7 @@ jobs:
             --failures "$RUNNER_TEMP/failures.txt" | tee "$RUNNER_TEMP/result.txt"
           status=${PIPESTATUS[0]}
           {
-            echo "### wasp originals, ${{ matrix.store }}, on ${{ matrix.fs }}, kernel $(uname -r)"
+            echo "### wasp originals, ${{ matrix.workload }}, ${{ matrix.store }}, on ${{ matrix.fs }}, kernel $(uname -r)"
             echo
             echo "gateway-io $(grep -A2 'name = "wasp"' cases/wasp-originals/Cargo.lock | grep -o '#[0-9a-f]*' | head -1)"
             echo
@@ -138,7 +145,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sealed-report-wasp-originals-${{ matrix.fs }}-${{ matrix.store }}
+          name: sealed-report-wasp-originals-${{ matrix.fs }}-${{ matrix.store }}-${{ matrix.workload }}
           path: |
             ${{ runner.temp }}/report.enc
             ${{ runner.temp }}/report.key.enc

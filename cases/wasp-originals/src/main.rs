@@ -2,8 +2,8 @@
 //! backend.
 //!
 //! ```text
-//! wasp-originals-case dry [--sealed] [DIR]
-//! wasp-originals-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed]
+//! wasp-originals-case dry [--sealed] [--passes] [--stop-after N] [DIR]
+//! wasp-originals-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] [--passes]
 //!                            [--subsets N] [--block BYTES] [--second N] [--failures FILE]
 //! ```
 //!
@@ -23,6 +23,11 @@
 //! originals: the files sealed, the database keyed from the same secret
 //! (a new one, made for the run). Without it the files are plain.
 //!
+//! `--passes` runs the second workload, about backup passes that don't
+//! finish whole: one with a file it can't read, then passes that can't
+//! list the files at all after restarts, each putting the backup before it
+//! aside. The folder's README says what each workload does.
+//!
 //! With `--failures FILE`, the report of a crash state that fails goes to
 //! that file and only the fact is printed. The CI jobs encrypt the file.
 //!
@@ -32,7 +37,7 @@
 //! folder's README says what is covered and what is not.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     env,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -48,8 +53,11 @@ use outage::{
     kernel::{FileSystem, Kernel},
 };
 use wasp::{
-    backup::Blobs,
-    blob::{self, BlobId, BlobKeys, BlobStore, LocalFiles, Objects},
+    backup::{Blobs, RestorePoint},
+    blob::{
+        self, BlobError, BlobId, BlobKeys, BlobStore, BlobUsage, LocalFiles, Name, Objects,
+        Pending, ReadSeek,
+    },
     nex::{NexAuth, NexDb},
     originals::{
         DELETE_GRACE, DiskGuard, ORPHAN_GRACE, Original, OriginalKey, OriginalRecords,
@@ -57,8 +65,8 @@ use wasp::{
     },
 };
 
-const USAGE: &str = "usage: wasp-originals-case dry [--sealed] [DIR]
-       wasp-originals-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] \
+const USAGE: &str = "usage: wasp-originals-case dry [--sealed] [--passes] [--stop-after N] [DIR]
+       wasp-originals-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] [--passes] \
 [--subsets N] [--block BYTES] [--second N] [--failures FILE]";
 
 fn main() -> ExitCode {
@@ -80,7 +88,19 @@ fn main() -> ExitCode {
 /// The workload and the check once, with no power cut.
 fn dry(args: &[String]) -> Result<(), String> {
     let sealed = args.iter().any(|a| a == "--sealed");
-    let dir = args.iter().find(|a| !a.starts_with("--"));
+    let passes = args.iter().any(|a| a == "--passes");
+    if let Some(at) = args.iter().position(|a| a == "--stop-after") {
+        let n = args
+            .get(at + 1)
+            .and_then(|n| n.parse().ok())
+            .ok_or("--stop-after N")?;
+        STOP_AFTER.store(n, Ordering::Relaxed);
+    }
+    let dir = args
+        .iter()
+        .enumerate()
+        .find(|(i, a)| !a.starts_with("--") && (*i == 0 || args[i - 1] != "--stop-after"))
+        .map(|(_, a)| a);
     let (dir, ours) = match dir {
         Some(dir) => (PathBuf::from(dir), false),
         None => (
@@ -90,7 +110,7 @@ fn dry(args: &[String]) -> Result<(), String> {
     };
     let result = outage::dry_run(
         &dir,
-        |dir: &Path, acks: &mut Acks<Ack>| workload(dir, acks, sealed),
+        |dir: &Path, acks: &mut Acks<Ack>| run_workload(dir, acks, sealed, passes),
         |dir: &Path, acked: &[Ack]| check(dir, acked, sealed),
     );
     if ours {
@@ -98,9 +118,10 @@ fn dry(args: &[String]) -> Result<(), String> {
     }
     let pushed = result.map_err(text)?;
     println!(
-        "no power cut ({}): the workload pushed {pushed} acknowledgements and attempts, \
+        "no power cut ({}, {}): the workload pushed {pushed} acknowledgements and attempts, \
          and the check accepts what it left",
-        if sealed { "sealed" } else { "plain" }
+        if sealed { "sealed" } else { "plain" },
+        if passes { "backup passes" } else { "originals" }
     );
     backups_said(None)
 }
@@ -111,6 +132,7 @@ struct Options {
     work: PathBuf,
     mount: PathBuf,
     sealed: bool,
+    passes: bool,
     subsets: usize,
     block: u64,
     second: usize,
@@ -121,6 +143,7 @@ impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
         let (mut fs, mut work, mut mount, mut failures) = (None, None, None, None);
         let (mut subsets, mut block, mut second, mut sealed) = (32usize, 4096u64, 2000usize, false);
+        let mut passes = false;
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -129,6 +152,7 @@ impl Options {
                 "--work" => work = Some(value()?.clone()),
                 "--mount" => mount = Some(value()?.clone()),
                 "--sealed" => sealed = true,
+                "--passes" => passes = true,
                 "--subsets" => subsets = value()?.parse().map_err(text)?,
                 "--block" => block = value()?.parse().map_err(text)?,
                 "--second" => second = value()?.parse().map_err(text)?,
@@ -145,6 +169,7 @@ impl Options {
             work: work.ok_or("--work DIR is missing")?.into(),
             mount: mount.ok_or("--mount DIR is missing")?.into(),
             sealed,
+            passes,
             subsets,
             block,
             second,
@@ -185,9 +210,9 @@ fn kernel(options: &Options) -> Result<(), String> {
         0 => outage.without_recovery_crashes(),
         states => outage.recovery(Budget::new(8, states)),
     };
-    let sealed = options.sealed;
+    let (sealed, passes) = (options.sealed, options.passes);
     let result = outage.run(
-        |dir: &Path, acks: &mut Acks<Ack>| workload(dir, acks, sealed),
+        |dir: &Path, acks: &mut Acks<Ack>| run_workload(dir, acks, sealed, passes),
         |dir: &Path, acked: &[Ack]| check(dir, acked, sealed),
     );
     let report = match result {
@@ -197,7 +222,12 @@ fn kernel(options: &Options) -> Result<(), String> {
         }
         Err(other) => return Err(text(other)),
     };
-    println!("{} ({})", report, if sealed { "sealed" } else { "plain" });
+    println!(
+        "{} ({}, {})",
+        report,
+        if sealed { "sealed" } else { "plain" },
+        if passes { "backup passes" } else { "originals" }
+    );
     println!(
         "{} crash states checked, {} more after a second crash during recovery \
          ({} crash points in recovery), exhaustive at each crash point: {}, in recovery: {}",
@@ -218,13 +248,15 @@ fn kernel(options: &Options) -> Result<(), String> {
 
 /// The originals the workload keeps, by number: A, B, C, D, E and G with
 /// records, F as a file no record names.
-const NAMES: [&str; N] = ["A", "B", "C", "D", "E", "F", "G"];
+const NAMES: [&str; N] = ["A", "B", "C", "D", "E", "F", "G", "H"];
 
 /// How many.
-const N: usize = 7;
+const N: usize = 8;
 
 /// Their sizes: from one block to many, so a torn write can land inside.
-const SIZES: [usize; N] = [3_000, 70_000, 300_000, 9_000, 150_000, 40_000, 20_000];
+const SIZES: [usize; N] = [
+    3_000, 70_000, 300_000, 9_000, 150_000, 40_000, 20_000, 50_000,
+];
 
 const A: usize = 0;
 const B: usize = 1;
@@ -233,6 +265,9 @@ const D: usize = 3;
 const E: usize = 4;
 const F: usize = 5;
 const G: usize = 6;
+/// The original whose file the backup passes workload's second pass can't
+/// read.
+const H: usize = 7;
 
 /// Original `i`'s bytes: a JPEG's first bytes, then a pattern of its own.
 fn image(i: usize) -> Vec<u8> {
@@ -279,6 +314,14 @@ enum Ack {
     /// Backup `n` returned: the database backed up, the files copied, and
     /// every original checked in the copy.
     Backup(u32),
+    /// Backup `n` returned having run to its end without one file it could
+    /// not read: marked as ended, the file named.
+    Ended(u32),
+    /// Backup `n` returned not finished: it could not list the files.
+    Unfinished(u32),
+    /// The backup is about to be put aside before backup `n`, as wasp puts
+    /// it aside when the database's log has moved past it.
+    SetAside(u32),
     /// The site is closed.
     Closed,
 }
@@ -410,7 +453,7 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(), String
     // site where the delete comes later.
     clock.set(Duration::from_secs(60));
     let site = Site::open(dir, sealed, &clock)?;
-    acks.push(Ack::Ready);
+    push(acks, Ack::Ready)?;
 
     for i in [A, B, C, G] {
         put(&site, acks, i, true)?;
@@ -420,17 +463,17 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(), String
     // The same bytes again bring a deleted original back.
     put(&site, acks, B, false)?;
     delete(&site, acks, B)?;
-    acks.push(Ack::RestoreTry(B));
+    push(acks, Ack::RestoreTry(B))?;
     if !site.originals.restore(&key(B)).map_err(text)? {
         return Err("B was not brought back".to_owned());
     }
-    acks.push(Ack::Restored(B));
+    push(acks, Ack::Restored(B))?;
     delete(&site, acks, C)?;
     // G: deleted before the first backup, swept before the second, and
     // never put again.
     delete(&site, acks, G)?;
     // A file no record names, as a put cut short after its file leaves it.
-    acks.push(Ack::OrphanTry(F));
+    push(acks, Ack::OrphanTry(F))?;
     let stored = site
         .store
         .put(&mut image(F).as_slice(), u64::MAX)
@@ -438,7 +481,7 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(), String
     if stored.id != blob_id(F) {
         return Err("F went in under another id".to_owned());
     }
-    acks.push(Ack::Orphan(F));
+    push(acks, Ack::Orphan(F))?;
 
     backup(dir, &site, acks, 1)?;
 
@@ -449,24 +492,24 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(), String
     // Past the delete grace and the orphan grace: the sweep removes C and G
     // (each its record, then its file) and F.
     clock.set(DELETE_GRACE + ORPHAN_GRACE + Duration::from_secs(24 * 60 * 60));
-    acks.push(Ack::SweepTry);
+    push(acks, Ack::SweepTry)?;
     let swept = site.originals.sweep()?;
     if (swept.removed, swept.orphans) != (2, 1) {
         return Err(format!("the sweep removed {swept:?}, not C, G and F"));
     }
-    acks.push(Ack::Swept);
+    push(acks, Ack::Swept)?;
     // C again, after the sweep removed it: a new record and a new file.
     put(&site, acks, C, true)?;
 
     backup(dir, &site, acks, 2)?;
 
     site.close()?;
-    acks.push(Ack::Closed);
+    push(acks, Ack::Closed)?;
     Ok(())
 }
 
 fn put(site: &Site, acks: &mut Acks<Ack>, i: usize, new: bool) -> Result<(), String> {
-    acks.push(Ack::PutTry(i));
+    push(acks, Ack::PutTry(i))?;
     let added = site
         .originals
         .put(&mut image(i).as_slice(), Some(7))
@@ -474,40 +517,319 @@ fn put(site: &Site, acks: &mut Acks<Ack>, i: usize, new: bool) -> Result<(), Str
     if added.new != new || added.original.key != key(i) {
         return Err(format!("put {}: {added:?}", NAMES[i]));
     }
-    acks.push(Ack::Put(i));
+    push(acks, Ack::Put(i))?;
     Ok(())
 }
 
 fn delete(site: &Site, acks: &mut Acks<Ack>, i: usize) -> Result<(), String> {
-    acks.push(Ack::DeleteTry(i));
+    push(acks, Ack::DeleteTry(i))?;
     if !site.originals.delete(&key(i)).map_err(text)? {
         return Err(format!("{} was not deleted", NAMES[i]));
     }
-    acks.push(Ack::Deleted(i));
+    push(acks, Ack::Deleted(i))?;
     Ok(())
+}
+
+fn run_workload(
+    dir: &Path,
+    acks: &mut Acks<Ack>,
+    sealed: bool,
+    passes: bool,
+) -> Result<(), String> {
+    let done = if passes {
+        passes_workload(dir, acks, sealed)
+    } else {
+        workload(dir, acks, sealed)
+    };
+    match done {
+        Err(e) if e == STOPPED => Ok(()),
+        other => other,
+    }
+}
+
+/// `dry --stop-after N`: the workload stops once it has pushed `N`, and the
+/// check runs on what that left.
+static STOP_AFTER: AtomicUsize = AtomicUsize::new(usize::MAX);
+static PUSHED: AtomicUsize = AtomicUsize::new(0);
+const STOPPED: &str = "stopped by --stop-after";
+
+fn push(acks: &mut Acks<Ack>, ack: Ack) -> Result<(), String> {
+    acks.push(ack);
+    if PUSHED.fetch_add(1, Ordering::Relaxed) + 1 >= STOP_AFTER.load(Ordering::Relaxed) {
+        return Err(STOPPED.to_owned());
+    }
+    Ok(())
+}
+
+/// What the backup's view of the site's files refuses, as a permission or
+/// a bad sector would.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refuse {
+    Nothing,
+    /// This file can't be read.
+    Open(Name),
+    /// The folder can't be listed.
+    List,
+}
+
+/// The site's files as a backup pass reads them, through [`Refuse`].
+struct Gate {
+    inner: Arc<LocalFiles>,
+    refuse: Refuse,
+}
+
+impl Objects for Gate {
+    fn create(&self) -> Result<Box<dyn Pending>, BlobError> {
+        Objects::create(&*self.inner)
+    }
+
+    fn open(&self, name: &Name) -> Result<Option<Box<dyn ReadSeek>>, BlobError> {
+        if self.refuse == Refuse::Open(*name) {
+            return Err(BlobError::Store(format!("{name}: permission denied")));
+        }
+        Objects::open(&*self.inner, name)
+    }
+
+    fn size(&self, name: &Name) -> Result<Option<u64>, BlobError> {
+        Objects::size(&*self.inner, name)
+    }
+
+    fn touched(&self, name: &Name) -> Result<Option<SystemTime>, BlobError> {
+        Objects::touched(&*self.inner, name)
+    }
+
+    fn touch(&self, name: &Name) -> Result<bool, BlobError> {
+        Objects::touch(&*self.inner, name)
+    }
+
+    fn delete(&self, name: &Name) -> Result<(), BlobError> {
+        Objects::delete(&*self.inner, name)
+    }
+
+    fn remove_untouched(&self, name: &Name, cutoff: SystemTime) -> Result<bool, BlobError> {
+        Objects::remove_untouched(&*self.inner, name, cutoff)
+    }
+
+    fn list(&self) -> Result<Vec<Name>, BlobError> {
+        if self.refuse == Refuse::List {
+            return Err(BlobError::Store("the folder can't be read".to_owned()));
+        }
+        Objects::list(&*self.inner)
+    }
+
+    fn usage(&self) -> Result<BlobUsage, BlobError> {
+        Objects::usage(&*self.inner)
+    }
+
+    fn sealed(&self) -> Result<bool, BlobError> {
+        Objects::sealed(&*self.inner)
+    }
+
+    fn set_sealed(&self, sealed: bool) -> Result<(), BlobError> {
+        Objects::set_sealed(&*self.inner, sealed)
+    }
+}
+
+/// How a backup pass must end.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Expect {
+    /// Finished whole.
+    Whole,
+    /// Ran to its end without some files, marked as ended.
+    Ended,
+    /// Not finished.
+    Unfinished,
+}
+
+fn backup(dir: &Path, site: &Site, acks: &mut Acks<Ack>, n: u32) -> Result<(), String> {
+    backup_as(dir, site, acks, n, Refuse::Nothing, Expect::Whole)
+}
+
+/// The site's status field `name`.
+fn status(name: &str) -> u64 {
+    wasp::backup::status_fields()
+        .into_iter()
+        .find(|(k, _)| *k == name)
+        .map_or(0, |(_, v)| v)
 }
 
 /// One backup pass, the site's own (`back_up_once` in
 /// crates/wasp/src/backup.rs, which the site's backups call): the folder
 /// marked, the database, the records, the new files copied, each original
-/// checked in the copy, the folder marked finished, then the files gone
-/// from the site dropped from the copy.
-fn backup(dir: &Path, site: &Site, acks: &mut Acks<Ack>, n: u32) -> Result<(), String> {
+/// checked in the copy, the folder marked finished (or ended, naming what
+/// it lacks), then the files gone from the site dropped from the copy and
+/// old set-aside backups pruned. The files are read through `refuse`.
+fn backup_as(
+    dir: &Path,
+    site: &Site,
+    acks: &mut Acks<Ack>,
+    n: u32,
+    refuse: Refuse,
+    expect: Expect,
+) -> Result<(), String> {
     let to = dir.join("backup");
     let stores: OriginalStores = Arc::new(Mutex::new(vec![(
         "users".to_owned(),
         site.originals.clone(),
     )]));
-    let files: Arc<dyn Objects> = site.files.clone();
+    let files: Arc<dyn Objects> = match refuse {
+        Refuse::Nothing => site.files.clone(),
+        _ => Arc::new(Gate {
+            inner: site.files.clone(),
+            refuse,
+        }),
+    };
     let blobs: Blobs = vec![("users.originals".to_owned(), files)];
-    acks.push(Ack::BackupTry(n));
+    push(acks, Ack::BackupTry(n))?;
     let pass = wasp::backup::back_up_once(&site.db, &to, None, &blobs, &stores);
-    pass.made.map_err(|e| format!("backup {n}: {e}"))?;
-    if let Some((realm, why)) = pass.blobs.first() {
-        return Err(format!("backup {n}: the files of {realm}: {why}"));
+    let failures = status("backup_failures");
+    let running = to.join(wasp::backup::RUNNING).exists();
+    let ended = to.join(wasp::backup::ENDED).exists();
+    match expect {
+        Expect::Whole => {
+            pass.made.map_err(|e| format!("backup {n}: {e}"))?;
+            if let Some((realm, why)) = pass.blobs.first() {
+                return Err(format!("backup {n}: the files of {realm}: {why}"));
+            }
+            if !pass.finished || running || ended || failures != 0 {
+                return Err(format!(
+                    "backup {n} ran whole, and finished: {}, running mark: {running}, \
+                     ended mark: {ended}, backup_failures: {failures}",
+                    pass.finished
+                ));
+            }
+            push(acks, Ack::Backup(n))?;
+        }
+        Expect::Ended => {
+            let point = pass.point.map_err(|e| format!("backup {n}: {e}"))?;
+            if pass.finished || running || !ended || failures == 0 {
+                return Err(format!(
+                    "backup {n} could not read one file, and finished: {}, running mark: \
+                     {running}, ended mark: {ended}, backup_failures: {failures}",
+                    pass.finished
+                ));
+            }
+            if point.upto.is_some() || point.missing.is_empty() {
+                return Err(format!(
+                    "backup {n} could not read one file, and a restore goes to {point:?}"
+                ));
+            }
+            push(acks, Ack::Ended(n))?;
+        }
+        Expect::Unfinished => {
+            if pass.finished || !running || failures == 0 || pass.point.is_ok() {
+                return Err(format!(
+                    "backup {n} could not list the files, and finished: {}, running mark: \
+                     {running}, backup_failures: {failures}, restore point: {:?}",
+                    pass.finished, pass.point
+                ));
+            }
+            push(acks, Ack::Unfinished(n))?;
+        }
     }
-    acks.push(Ack::Backup(n));
     Ok(())
+}
+
+/// The backup passes workload: two originals and a backup; H, and a pass
+/// that can't read H's file, so it runs to its end without it; a whole
+/// pass; then three times the backup put aside and a pass that can't list
+/// the files, so none finishes; and once more the backup put aside and a
+/// whole pass, after which old set-aside backups are pruned. The one set
+/// aside with a finished point must survive it all.
+///
+/// wasp puts a backup aside when the database's log has moved past it,
+/// which a database this small never does, so the workload makes the same
+/// moves itself: `nex` to `nex.<n>.old`, with its `nex.good` and
+/// `nex.ended` beside it as `.old.good` and `.old.ended`.
+fn passes_workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(), String> {
+    if sealed {
+        new_secret(&dir.join("gate.key"))?;
+    }
+    let clock = Clock::default();
+    let site = Site::open(dir, sealed, &clock)?;
+    push(acks, Ack::Ready)?;
+    put(&site, acks, A, true)?;
+    put(&site, acks, B, true)?;
+    backup(dir, &site, acks, 1)?;
+
+    let before: HashSet<Name> = Objects::list(&*site.files)
+        .map_err(text)?
+        .into_iter()
+        .collect();
+    put(&site, acks, H, true)?;
+    let new: Vec<Name> = Objects::list(&*site.files)
+        .map_err(text)?
+        .into_iter()
+        .filter(|n| !before.contains(n))
+        .collect();
+    let [h] = new[..] else {
+        return Err(format!("putting H added {} files", new.len()));
+    };
+    backup_as(dir, &site, acks, 2, Refuse::Open(h), Expect::Ended)?;
+    backup(dir, &site, acks, 3)?;
+
+    for n in 4..=6 {
+        put_aside(dir, acks, n)?;
+        backup_as(dir, &site, acks, n, Refuse::List, Expect::Unfinished)?;
+    }
+    put_aside(dir, acks, 7)?;
+    backup(dir, &site, acks, 7)?;
+    let to = dir.join("backup");
+    let aside = set_aside_backups(&to);
+    if !aside.iter().any(|p| p.with_extension("old.good").exists()) {
+        return Err(format!(
+            "after backup 7 the backups set aside are {aside:?}: the finished one is gone"
+        ));
+    }
+    if aside.len() > 3 {
+        return Err(format!(
+            "after backup 7, {} backups are set aside",
+            aside.len()
+        ));
+    }
+    site.close()?;
+    push(acks, Ack::Closed)?;
+    Ok(())
+}
+
+/// Puts the backup aside before backup `n`, as wasp's `make` does when the
+/// database's log has moved past it: `nex` first, then its marks.
+fn put_aside(dir: &Path, acks: &mut Acks<Ack>, n: u32) -> Result<(), String> {
+    let to = dir.join("backup");
+    let old = to.join(format!("nex.{}.old", 1000 + n));
+    push(acks, Ack::SetAside(n))?;
+    std::fs::rename(to.join("nex"), &old).map_err(text)?;
+    for (mark, beside) in [
+        (wasp::backup::GOOD, "old.good"),
+        (wasp::backup::ENDED, "old.ended"),
+    ] {
+        if to.join(mark).exists() {
+            std::fs::rename(to.join(mark), old.with_extension(beside)).map_err(text)?;
+        }
+    }
+    sync_dir(&to);
+    Ok(())
+}
+
+/// The backups set aside in the backup folder `to` (`nex.<time>.old`),
+/// newest first.
+fn set_aside_backups(to: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<(u64, PathBuf)> = std::fs::read_dir(to)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let at = name
+                .strip_prefix("nex.")?
+                .strip_suffix(".old")?
+                .parse()
+                .ok()?;
+            Some((at, e.path()))
+        })
+        .collect();
+    found.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    found.into_iter().map(|(_, p)| p).collect()
 }
 
 // ----- the check ---------------------------------------------------------------
@@ -533,7 +855,8 @@ struct Allowed {
     record: [u8; N],
     /// The put cut short by the crash, when there is one.
     putting: Option<usize>,
-    /// Backups attempted, and the last one acknowledged.
+    /// Backups attempted, and the last one acknowledged as finished or
+    /// ended.
     backup_tried: u32,
     backup_done: u32,
     /// What each original's record had to be when the last acknowledged
@@ -548,7 +871,12 @@ fn allowed(acked: &[Ack]) -> Allowed {
     let mut sweeping = Vec::new();
     for ack in acked {
         match *ack {
-            Ack::Ready | Ack::OrphanTry(_) | Ack::Orphan(_) | Ack::Closed => {}
+            Ack::Ready
+            | Ack::OrphanTry(_)
+            | Ack::Orphan(_)
+            | Ack::Closed
+            | Ack::SetAside(_)
+            | Ack::Unfinished(_) => {}
             Ack::PutTry(i) => {
                 record[i] |= LIVE;
                 putting = Some(i);
@@ -576,7 +904,7 @@ fn allowed(acked: &[Ack]) -> Allowed {
                 backup_tried = n;
                 at_try = record;
             }
-            Ack::Backup(n) => {
+            Ack::Backup(n) | Ack::Ended(n) => {
                 backup_done = n;
                 at_backup = at_try;
             }
@@ -612,6 +940,7 @@ fn phase(acked: &[Ack]) -> String {
         Some(Ack::OrphanTry(i)) => format!("file {} with no record", NAMES[*i]),
         Some(Ack::SweepTry) => "the sweep".to_owned(),
         Some(Ack::BackupTry(n)) => format!("backup {n}"),
+        Some(Ack::SetAside(n)) => format!("setting the backup aside before backup {n}"),
         Some(Ack::Closed) => "after close".to_owned(),
         Some(other) => format!("after {other:?}, before the next attempt"),
     }
@@ -789,12 +1118,20 @@ static BACKUPS_CUT_SHORT: AtomicUsize = AtomicUsize::new(0);
 static FIRST_CUT_SHORT: Mutex<Option<String>> = Mutex::new(None);
 static SCRATCH: AtomicUsize = AtomicUsize::new(0);
 
-/// The mark a site's backup leaves in the folder while it runs, in gateway-io
-/// from the commit that added it.
-const RUNNING: &str = "BACKUP-RUNNING";
-
 /// The backup folder as the state left it, restored into a new folder off
-/// the device the way `wasp restore` does it.
+/// the device the way `wasp restore` does it:
+///
+/// - where the folder holds a database, the position the log cut's guard
+///   compares with (`newest_position`) is the last commit it holds, and
+///   never older than a finished or ended point it names;
+/// - the folder restores to the point `restore_point` names, and every
+///   record there has its file, whole, but the files that point says the
+///   backup lacks;
+/// - when the folder is refused (its newest backup cut short, and no point
+///   left in it), a backup was finished before: the newest one set aside
+///   beside it restores the same way.
+///
+/// In each, what the last finished backup held is there.
 fn check_backup(dir: &Path, allowed: &Allowed, sealed: bool) -> Result<(), Backup> {
     if allowed.backup_tried == 0 {
         return Ok(());
@@ -808,67 +1145,200 @@ fn check_backup(dir: &Path, allowed: &Allowed, sealed: bool) -> Result<(), Backu
         }
     };
     let to = dir.join("backup");
-    if !to.join("nex").join("BACKUP").exists() {
-        return if allowed.backup_done > 0 {
-            Err(Backup::Acknowledged(format!(
-                "backup {} was made, and the backup folder holds none",
-                allowed.backup_done
-            )))
-        } else {
-            // Nothing there: plainly not done.
+    let secret = sealed.then(|| dir.join("gate.key"));
+    let holds_db = to.join("nex").join("BACKUP").exists();
+    if holds_db {
+        log_cut_position(&to, secret.as_deref()).map_err(Backup::Acknowledged)?;
+    }
+    let refused = match wasp::backup::restore_point(&to) {
+        Ok(point) if holds_db => {
+            return restored(&to, &point, allowed, secret.as_deref(), sealed, &fail);
+        }
+        Ok(point) => format!("it holds no database, and its marks say {point:?}"),
+        Err(e) => e,
+    };
+    if allowed.backup_done == 0 {
+        // Nothing finished yet: plainly not done, where the folder says so.
+        return if to.join(wasp::backup::RUNNING).exists() || !holds_db {
             Ok(())
+        } else {
+            Err(fail(format!("it does not restore: {refused}")))
         };
     }
+    // A backup finished before: the newest one set aside with a finished
+    // or ended point restores. Only while it is being put aside, its point
+    // still in the folder, may it be one with no point of its own.
+    let aside = set_aside_backups(&to);
+    let marked = aside
+        .iter()
+        .find(|p| p.with_extension("old.good").exists() || p.with_extension("old.ended").exists());
+    let moving = to.join(wasp::backup::GOOD).exists() || to.join(wasp::backup::ENDED).exists();
+    let Some(old) = marked.or(if moving { aside.first() } else { None }) else {
+        return Err(Backup::Acknowledged(format!(
+            "backup {} finished, and no backup with a finished point is left to restore: \
+             the folder refuses ({refused}), and those set aside are {aside:?}",
+            allowed.backup_done
+        )));
+    };
+    let point = RestorePoint {
+        upto: None,
+        cut_short: false,
+        missing: Vec::new(),
+        made_at: None,
+    };
+    restored(old, &point, allowed, secret.as_deref(), sealed, &|why| {
+        Backup::Acknowledged(format!(
+            "the backup folder refuses a restore ({refused}), and {} {why}",
+            old.display()
+        ))
+    })
+}
+
+/// `wasp restore` of `backup` into a new folder off the device, and what it
+/// holds checked against `point` and the last finished backup.
+fn restored(
+    backup: &Path,
+    point: &RestorePoint,
+    allowed: &Allowed,
+    secret: Option<&Path>,
+    sealed: bool,
+    fail: &dyn Fn(String) -> Backup,
+) -> Result<(), Backup> {
     let scratch = env::temp_dir().join(format!(
         "outage-wasp-restore-{}-{}",
         std::process::id(),
         SCRATCH.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&scratch);
-    let secret = sealed.then(|| dir.join("gate.key"));
     let result = (|| {
-        if let Err(e) = wasp::backup::restore(&to, &scratch, secret.as_deref()) {
-            // A folder marked as holding a backup being made, with no
-            // backup before it finished, refused: plainly not done.
-            if to.join(RUNNING).exists() && allowed.backup_done == 0 {
-                return Ok(());
-            }
-            return Err(fail(format!("it does not restore: {e}")));
-        }
+        wasp::backup::restore(backup, &scratch, secret)
+            .map_err(|e| fail(format!("it does not restore: {e}")))?;
         // A restore with the secret given copies it into the new folder.
         let clock = Clock::default();
         let site = Site::open(&scratch, sealed, &clock)
             .map_err(|e| fail(format!("the restored site: {e}")))?;
-        let checked = site.originals.check(usize::MAX, None).map_err(&fail);
-        let records = site.originals.records().map_err(&fail);
+        let records = site.originals.records().map_err(fail);
+        let lacking: Vec<(String, String)> = match &records {
+            Ok(records) => records
+                .iter()
+                .filter_map(|r| {
+                    site.originals
+                        .verify_copy(site.files.clone(), r)
+                        .err()
+                        .map(|why| (r.key.to_string(), why.to_string()))
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
         let closed = site.close();
-        let checked = checked?;
         let records = records?;
-        closed.map_err(&fail)?;
-        if !checked.clean() {
-            return Err(fail(format!(
-                "restored, its records name files it does not hold: {}",
-                checked.line()
-            )));
+        closed.map_err(fail)?;
+        for (key, why) in &lacking {
+            if !point.missing.contains(&format!("users.originals/{key}")) {
+                return Err(fail(format!(
+                    "restored, a record names a file it does not hold whole, and the \
+                     backup does not say it lacks it: {why}"
+                )));
+            }
         }
-        // wasp's own check of a backup agrees.
-        wasp::backup::verify(&to, secret.as_deref()).map_err(|e| {
+        // wasp's own check of a backup agrees, and says what it lacks.
+        let said = wasp::backup::verify(backup, secret).map_err(|e| {
             fail(format!(
                 "it restores whole, and `wasp backup verify` refuses it: {e}"
             ))
         })?;
+        if !point.missing.is_empty() && !said.contains("without") {
+            return Err(fail(format!(
+                "it lacks {:?}, and `wasp backup verify` says: {said}",
+                point.missing
+            )));
+        }
         // What the last finished backup held, and nothing since changed.
         for i in 0..N {
             let then = allowed.at_backup[i];
             let now = allowed.record[i];
             if then & ABSENT == 0 && now & ABSENT == 0 && !records.iter().any(|r| r.key == key(i)) {
                 return Err(Backup::Acknowledged(format!(
-                    "backup {} held original {}, and the backup folder no longer does",
-                    allowed.backup_done, NAMES[i]
+                    "backup {} held original {}, and {} no longer does",
+                    allowed.backup_done,
+                    NAMES[i],
+                    backup.display()
                 )));
             }
         }
         Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+/// The position `wasp db log-cut` compares with is the last commit the
+/// backup folder `to` holds, restored here apart, and no older than the
+/// finished or ended point the folder names. A guard that can't read the
+/// backup refuses the cut, which is safe only when the backup does not
+/// restore either.
+fn log_cut_position(to: &Path, secret: Option<&Path>) -> Result<(), String> {
+    let said = wasp::backup::newest_position(to, secret);
+    let last = last_commit(to, secret);
+    let p = match (said, last) {
+        (Ok(p), Ok(q)) if p == q => p,
+        (Ok(p), Ok(q)) => {
+            return Err(format!(
+                "the log cut's guard reads commit {p}, and the backup holds commits up to {q}"
+            ));
+        }
+        (Ok(p), Err(e)) => {
+            return Err(format!(
+                "the log cut's guard reads commit {p}, and the backup does not restore to its last commit: {e}"
+            ));
+        }
+        (Err(e), Ok(q)) => {
+            return Err(format!(
+                "the backup holds commits up to {q}, and the log cut's guard fails: {e}"
+            ));
+        }
+        (Err(_), Err(_)) => return Ok(()),
+    };
+    for mark in [wasp::backup::GOOD, wasp::backup::ENDED] {
+        let named = std::fs::read_to_string(to.join(mark))
+            .ok()
+            .and_then(|t| t.lines().next()?.trim().parse::<u64>().ok());
+        if let Some(at) = named
+            && p < at
+        {
+            return Err(format!(
+                "the log cut's guard reads commit {p}, older than the {mark} point {at}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The last commit of the database backup in `to`: restored to it in a new
+/// folder off the device, opened, and its position read.
+fn last_commit(to: &Path, secret: Option<&Path>) -> Result<u64, String> {
+    let scratch = env::temp_dir().join(format!(
+        "outage-wasp-last-{}-{}",
+        std::process::id(),
+        SCRATCH.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let result = (|| {
+        std::fs::create_dir_all(&scratch).map_err(text)?;
+        let key = match secret {
+            Some(path) => {
+                let master = wasp::secret::read(path)?;
+                Some(wasp::secret::derive(&master, wasp::secret::DATABASE_KEY)?)
+            }
+            None => None,
+        };
+        wasp::nex::restore_at(&to.join("nex"), &scratch.join("nex"), None).map_err(text)?;
+        let db = NexDb::open_keyed(&scratch.join("nex"), Duration::ZERO, key.as_deref())
+            .map_err(text)?;
+        let at = db.position();
+        db.close(Duration::from_secs(30))
+            .map_err(|held| format!("{held} handle(s) held"))?;
+        Ok(at)
     })();
     let _ = std::fs::remove_dir_all(&scratch);
     result
