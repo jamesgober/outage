@@ -6,6 +6,8 @@
 //! wasp-saves-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed]
 //!                        [--writers N | --child EXE [--acks N]]
 //!                        [--subsets N] [--block BYTES] [--second N] [--failures FILE]
+//! wasp-saves-case record (the options of kernel, without --second) --out DIR
+//! wasp-saves-case shard --index K --of N --from DIR (the options of kernel)
 //! ```
 //!
 //! `dry` runs the workload in a plain directory and the check once on what
@@ -30,6 +32,12 @@
 //! saves from eight threads and prints each save once it returned; the
 //! workload marks each line it reads and kills the child after `--acks`
 //! (default 200) of them, with saves still under way.
+//!
+//! `record` and `shard` split one `kernel` run across jobs: `record` runs
+//! the workload on the logged device and keeps the log in `DIR`, and each
+//! of the N shards checks every N-th of its crash states, so that together
+//! they check every state `kernel` would. With `shard`, `--child -` names
+//! the child writer's check; the child itself does not run. See `shard.rs`.
 //!
 //! With `--failures FILE`, the report of a crash state that fails goes to
 //! that file and only the fact is printed. The CI jobs encrypt the file.
@@ -65,9 +73,14 @@ use wasp::{
 };
 use wasp_core::provider::{Provider, ProviderError};
 
-const USAGE: &str = "usage: wasp-saves-case dry [--sealed] [--writers N | --child EXE [--acks N]] [DIR]
+mod shard;
+
+const USAGE: &str =
+    "usage: wasp-saves-case dry [--sealed] [--writers N | --child EXE [--acks N]] [DIR]
        wasp-saves-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] \
-[--writers N | --child EXE [--acks N]] [--subsets N] [--block BYTES] [--second N] [--failures FILE]";
+[--writers N | --child EXE [--acks N]] [--subsets N] [--block BYTES] [--second N] [--failures FILE]
+       wasp-saves-case record (the options of kernel) --out DIR
+       wasp-saves-case shard --index K --of N --from DIR (the options of kernel)";
 
 /// Who writes: the case's own threads, or gateway-io's test as a child
 /// process.
@@ -131,6 +144,8 @@ fn main() -> ExitCode {
     let outcome = match args.first().map(String::as_str) {
         Some("dry") => dry(&args[1..]),
         Some("kernel") => Options::parse(&args[1..]).and_then(|o| kernel(&o)),
+        Some("record") => Options::parse(&args[1..]).and_then(|o| shard::record(&o)),
+        Some("shard") => Options::parse(&args[1..]).and_then(|o| shard::shard(&o)),
         _ => Err(USAGE.to_owned()),
     };
     match outcome {
@@ -198,6 +213,12 @@ struct Options {
     block: u64,
     second: usize,
     failures: Option<String>,
+    /// `record`: where the log goes.
+    out: Option<PathBuf>,
+    /// `shard`: where the recorded log is, and which share to check.
+    from: Option<PathBuf>,
+    index: Option<usize>,
+    of: Option<usize>,
 }
 
 impl Options {
@@ -205,6 +226,7 @@ impl Options {
         let (mut fs, mut work, mut mount, mut failures) = (None, None, None, None);
         let (mut subsets, mut block, mut second, mut sealed) = (32usize, 4096u64, 2000usize, false);
         let (mut writers, mut child, mut stop) = (None, None, None);
+        let (mut out, mut from, mut index, mut of) = (None, None, None, None);
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -220,6 +242,10 @@ impl Options {
                 "--block" => block = value()?.parse().map_err(text)?,
                 "--second" => second = value()?.parse().map_err(text)?,
                 "--failures" => failures = Some(value()?.clone()),
+                "--out" => out = Some(PathBuf::from(value()?)),
+                "--from" => from = Some(PathBuf::from(value()?)),
+                "--index" => index = Some(value()?.parse().map_err(text)?),
+                "--of" => of = Some(value()?.parse().map_err(text)?),
                 other => return Err(format!("unknown argument {other}\n{USAGE}")),
             }
         }
@@ -238,6 +264,10 @@ impl Options {
             block,
             second,
             failures,
+            out,
+            from,
+            index,
+            of,
         })
     }
 
@@ -631,7 +661,7 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool, writers: usize) -> R
         marks: marks.clone(),
     });
     let content = Content::new(Manifest::open(store, "", false).map_err(text)?);
-    acks.push(Ack::Ready);
+    shard::push(acks, Ack::Ready);
 
     let start = Barrier::new(writers);
     let outcomes: Vec<Result<(), String>> = std::thread::scope(|scope| {
@@ -645,7 +675,7 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool, writers: usize) -> R
         while done < writers {
             match rx.recv() {
                 Ok(Msg::Mark(ack, answer)) => {
-                    acks.push(ack);
+                    shard::push(acks, ack);
                     let _ = answer.send(());
                 }
                 Ok(Msg::Done) => done += 1,
@@ -674,7 +704,7 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool, writers: usize) -> R
         }
     }
     close_db(db)?;
-    acks.push(Ack::Closed);
+    shard::push(acks, Ack::Closed);
     Ok(())
 }
 
@@ -967,7 +997,7 @@ fn child_workload(
     }
     // Before the child makes the database: a crash while it does must
     // leave one that opens.
-    acks.push(Ack::Ready);
+    shard::push(acks, Ack::Ready);
     let mut child = Command::new(exe)
         .args([
             "kill_mid_batch_child",
@@ -1020,7 +1050,7 @@ fn child_workload(
                     save,
                     slug: slug.to_owned(),
                 };
-                acks.push(ack);
+                shard::push(acks, ack);
                 seen += 1;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -1039,7 +1069,7 @@ fn child_workload(
     drop(rx);
     let _ = reader.join();
     outcome?;
-    acks.push(Ack::Killed);
+    shard::push(acks, Ack::Killed);
     Ok(())
 }
 

@@ -33,6 +33,25 @@ database from a master secret made for the run. The workflow
 `.github/workflows/wasp-saves.yml` runs both file systems, plain and sealed,
 with each writer.
 
+A run whose crash states take longer to check than one machine or job has
+can be split. `record` runs the workload on the logged device once and keeps
+the device's log, the acknowledgements and the number of crash states in a
+directory. `shard --index K --of N --from DIR` checks crash state `i` of
+that log when `i % N == K`, each with its share of the `--second` states, so
+the N shards together check every state `kernel` would, each once:
+
+```sh
+wasp-saves-case record --child "$EXE" --acks 100 --fs ext4 \
+  --work /tmp/wasp-saves --mount /mnt/outage --out /tmp/record
+wasp-saves-case shard --child - --index 0 --of 6 --from /tmp/record --fs ext4 \
+  --work /tmp/wasp-saves --mount /mnt/outage
+```
+
+With `shard`, `--child -` picks the child writer's check; the child does not
+run again. CI splits the child writer on ext4 this way into six shards, and
+a last job checks that all six ran over the same states and that the states
+they checked add up to the record's.
+
 To run it against another gateway-io commit:
 
 ```sh
@@ -86,8 +105,7 @@ as `One`, every other one again as `Two`, and every third one renamed
 from `c<thread>-<k>` to `r<thread>-<k>` as `Moved`. It prints each save
 once it returned. The workload marks each line it reads, then kills the
 child after `--acks` of them (default 200) while saves are still under
-way. CI runs it with `--acks 100`, so the ext4 run fits in a job. After
-each crash state:
+way. CI runs it with `--acks 100`. After each crash state:
 
 - Every post is one save whole: `One`, `Two` or `Moved`, title and body
   together.
