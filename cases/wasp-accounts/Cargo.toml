@@ -1,0 +1,25 @@
+# The crash scenario of wasp's account writes (crates/wasp/src/nex.rs and
+# crates/wasp/src/nex/accounts.rs in jamesgober/gateway-io): an account
+# added, a password reset and a password change with a session, an API key,
+# a remembered device and a reset link around each, two-step sign-in turned
+# on and off, and a sign-up held for confirmation. On outage's kernel
+# backend. Not part of the outage crate:
+# `cargo run --manifest-path cases/wasp-accounts/Cargo.toml -- dry`.
+[package]
+name = "wasp-accounts-case"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+outage = { path = "../.." }
+# The code this case is about. Cargo.lock pins the commit; to run it against
+# another: `cargo update -p wasp --precise <commit>`.
+wasp = { git = "https://github.com/jamesgober/gateway-io", rev = "5fb35743de892f03226c70db301f4301b88ef875", default-features = false, features = ["store-nex", "mfa"] }
+wasp-core = { git = "https://github.com/jamesgober/gateway-io", rev = "5fb35743de892f03226c70db301f4301b88ef875" }
+# The codes an authenticator app would show (RFC 6238).
+hmac = "0.12"
+sha1 = "0.10"
+
+[workspace]

@@ -1,0 +1,414 @@
+name: Case (wasp saves)
+
+# The crash scenario of wasp's content saves with several writers at once
+# (cases/wasp-saves): the workload and its check once with no power cut,
+# then every state a power cut could leave on a real ext4 and a real XFS
+# over dm-log-writes, with the database plain and keyed.
+#
+# Started by hand, against the pinned commit of jamesgober/gateway-io or
+# another one (`rev`), and on a pull request that changes the case.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: "The gateway-io commit to run against (empty: the one in Cargo.lock)"
+        required: false
+        default: ""
+      subsets:
+        description: "Subsets of the cached writes tried at each logged entry"
+        required: false
+        default: "32"
+      second:
+        description: "States of a second power cut during recovery (0: none)"
+        required: false
+        default: "2000"
+  pull_request:
+    paths:
+      - "cases/wasp-saves/**"
+      - ".github/workflows/wasp-saves.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wasp-saves-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CASE: cases/wasp-saves/Cargo.toml
+
+jobs:
+  dry:
+    name: No power cut
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cases/wasp-saves
+      - name: The gateway-io commit
+        if: inputs.rev != ''
+        run: cargo update --manifest-path "$CASE" -p wasp --precise "${{ inputs.rev }}"
+      - name: Format and clippy
+        run: |
+          cargo fmt --manifest-path "$CASE" -- --check
+          cargo clippy --manifest-path "$CASE" -- -D warnings
+      # gateway-io's own writer: the `nex` test binary of the wasp crate at
+      # the same commit, run as `kill_mid_batch_child`.
+      - name: gateway-io's test binary
+        if: true
+        run: |
+          set -euo pipefail
+          rev=$(grep -A2 'name = "wasp"' cases/wasp-saves/Cargo.lock | grep -o '#[0-9a-f]*' | head -1 | tr -d '#')
+          git init -q "$RUNNER_TEMP/gateway-io"
+          cd "$RUNNER_TEMP/gateway-io"
+          git remote add origin https://github.com/jamesgober/gateway-io
+          git fetch -q --depth 1 origin "$rev"
+          git checkout -q FETCH_HEAD
+          exe=$(cargo test --release -p wasp --features store-nex --test nex --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "nex") | .executable' | tail -1)
+          test -x "$exe"
+          echo "CHILD=$exe" >> "$GITHUB_ENV"
+      - name: The workload and its check, plain and sealed, both writers
+        run: |
+          cargo run --manifest-path "$CASE" -- dry
+          cargo run --manifest-path "$CASE" -- dry --sealed
+          cargo run --manifest-path "$CASE" -- dry --child "$CHILD"
+          cargo run --manifest-path "$CASE" -- dry --sealed --child "$CHILD"
+
+  kernel:
+    name: Power cuts (${{ matrix.fs }}, ${{ matrix.store }}, ${{ matrix.writer }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ext4, xfs]
+        store: [plain, sealed]
+        # threads: the case's eight writers, each commit's saves known.
+        # child: gateway-io's kill_mid_batch_child, killed mid-batch.
+        writer: [threads, child]
+        # Its states take longer to check than a job may run: the record
+        # and shard jobs below split it.
+        exclude:
+          - fs: ext4
+            writer: child
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cases/wasp-saves
+      - name: The gateway-io commit
+        if: inputs.rev != ''
+        run: cargo update --manifest-path "$CASE" -p wasp --precise "${{ inputs.rev }}"
+      - name: Build
+        run: cargo build --release --manifest-path "$CASE"
+      # gateway-io's own writer: the `nex` test binary of the wasp crate at
+      # the same commit, run as `kill_mid_batch_child`.
+      - name: gateway-io's test binary
+        if: matrix.writer == 'child'
+        run: |
+          set -euo pipefail
+          rev=$(grep -A2 'name = "wasp"' cases/wasp-saves/Cargo.lock | grep -o '#[0-9a-f]*' | head -1 | tr -d '#')
+          git init -q "$RUNNER_TEMP/gateway-io"
+          cd "$RUNNER_TEMP/gateway-io"
+          git remote add origin https://github.com/jamesgober/gateway-io
+          git fetch -q --depth 1 origin "$rev"
+          git checkout -q FETCH_HEAD
+          exe=$(cargo test --release -p wasp --features store-nex --test nex --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "nex") | .executable' | tail -1)
+          test -x "$exe"
+          echo "CHILD=$exe" >> "$GITHUB_ENV"
+      # Without the module there is nothing to run, and the job says so and
+      # fails: it must never pass by skipping.
+      - name: The device-mapper modules
+        run: bash .github/scripts/dm-log-writes.sh "${{ matrix.fs }}"
+      # The report of a state that fails goes to a file the next step
+      # encrypts, and the log says only that one failed.
+      - name: Crash states on a real file system
+        env:
+          SUBSETS: ${{ inputs.subsets || '32' }}
+          SECOND: ${{ inputs.second || '2000' }}
+        run: |
+          set -uo pipefail
+          sudo mkdir -p /mnt/outage
+          sealed=""
+          [ "${{ matrix.store }}" = sealed ] && sealed="--sealed"
+          writer=()
+          [ "${{ matrix.writer }}" = child ] && writer=(--child "$CHILD" --acks 100)
+          cases/wasp-saves/target/release/wasp-saves-case kernel $sealed "${writer[@]}" \
+            --fs "${{ matrix.fs }}" \
+            --work "$RUNNER_TEMP/wasp" \
+            --mount /mnt/outage \
+            --subsets "$SUBSETS" \
+            --second "$SECOND" \
+            --failures "$RUNNER_TEMP/failures.txt" | tee "$RUNNER_TEMP/result.txt"
+          status=${PIPESTATUS[0]}
+          {
+            echo "### wasp saves, ${{ matrix.store }}, ${{ matrix.writer }} writer, on ${{ matrix.fs }}, kernel $(uname -r)"
+            echo
+            echo "gateway-io $(grep -A2 'name = "wasp"' cases/wasp-saves/Cargo.lock | grep -o '#[0-9a-f]*' | head -1)"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/result.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # A pass that checked nothing is not a pass.
+          if [ "$status" = 0 ]; then
+            grep -Eq '^[1-9][0-9]* crash states checked' "$RUNNER_TEMP/result.txt"
+            status=$?
+          fi
+          exit "$status"
+      - name: Seal the report of a failure
+        if: always()
+        run: |
+          set -eu
+          [ -s "$RUNNER_TEMP/failures.txt" ] || exit 0
+          cd "$RUNNER_TEMP"
+          openssl rand -hex 32 > report.key
+          openssl enc -aes-256-cbc -pbkdf2 -pass file:report.key -in failures.txt -out report.enc
+          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/survey/report-key.pem" \
+            -pkeyopt rsa_padding_mode:oaep -in report.key -out report.key.enc
+          rm -f failures.txt report.key
+      - name: Keep the sealed report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-report-wasp-saves-${{ matrix.fs }}-${{ matrix.store }}-${{ matrix.writer }}
+          path: |
+            ${{ runner.temp }}/report.enc
+            ${{ runner.temp }}/report.key.enc
+          if-no-files-found: ignore
+      - name: Nothing left mounted or mapped
+        if: always()
+        run: |
+          findmnt /mnt/outage && { echo "::error::/mnt/outage is still mounted"; exit 1; } || true
+          sudo dmsetup ls
+          sudo losetup -a
+
+  # The child writer on ext4, split: one job runs the workload on the logged
+  # device and keeps the log, six check a sixth of its crash states each
+  # (state i in shard i % 6), and the last one checks that every shard ran
+  # and that the states they checked add up to the record's.
+  record:
+    name: Record (ext4, ${{ matrix.store }}, child)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [plain, sealed]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cases/wasp-saves
+      - name: The gateway-io commit
+        if: inputs.rev != ''
+        run: cargo update --manifest-path "$CASE" -p wasp --precise "${{ inputs.rev }}"
+      - name: Build
+        run: cargo build --release --manifest-path "$CASE"
+      - name: gateway-io's test binary
+        run: |
+          set -euo pipefail
+          rev=$(grep -A2 'name = "wasp"' cases/wasp-saves/Cargo.lock | grep -o '#[0-9a-f]*' | head -1 | tr -d '#')
+          git init -q "$RUNNER_TEMP/gateway-io"
+          cd "$RUNNER_TEMP/gateway-io"
+          git remote add origin https://github.com/jamesgober/gateway-io
+          git fetch -q --depth 1 origin "$rev"
+          git checkout -q FETCH_HEAD
+          exe=$(cargo test --release -p wasp --features store-nex --test nex --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "nex") | .executable' | tail -1)
+          test -x "$exe"
+          echo "CHILD=$exe" >> "$GITHUB_ENV"
+      - name: The device-mapper modules
+        run: bash .github/scripts/dm-log-writes.sh ext4
+      - name: The workload on a logged device
+        env:
+          SUBSETS: ${{ inputs.subsets || '32' }}
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt/outage
+          sealed=""
+          [ "${{ matrix.store }}" = sealed ] && sealed="--sealed"
+          cases/wasp-saves/target/release/wasp-saves-case record $sealed --child "$CHILD" --acks 100 \
+            --fs ext4 \
+            --work "$RUNNER_TEMP/wasp" \
+            --mount /mnt/outage \
+            --subsets "$SUBSETS" \
+            --out "$RUNNER_TEMP/record" | tee "$RUNNER_TEMP/record.txt"
+          {
+            echo "### wasp saves, ${{ matrix.store }}, child writer, on ext4: the record"
+            echo
+            echo "gateway-io $(grep -A2 'name = "wasp"' cases/wasp-saves/Cargo.lock | grep -o '#[0-9a-f]*' | head -1)"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/record.txt"
+            cat "$RUNNER_TEMP/record/info.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cd "$RUNNER_TEMP/record"
+          tar -S --zstd -cf "$RUNNER_TEMP/record.tar.zst" log.img acks.txt info.txt
+          ls -l "$RUNNER_TEMP/record.tar.zst"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasp-saves-record-ext4-${{ matrix.store }}
+          path: ${{ runner.temp }}/record.tar.zst
+          compression-level: 0
+          retention-days: 7
+      - name: Nothing left mounted or mapped
+        if: always()
+        run: |
+          findmnt /mnt/outage && { echo "::error::/mnt/outage is still mounted"; exit 1; } || true
+          sudo dmsetup ls
+          sudo losetup -a
+
+  shard:
+    name: Power cuts (ext4, ${{ matrix.store }}, child, shard ${{ matrix.index }} of 6)
+    needs: record
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [plain, sealed]
+        index: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cases/wasp-saves
+      - name: The gateway-io commit
+        if: inputs.rev != ''
+        run: cargo update --manifest-path "$CASE" -p wasp --precise "${{ inputs.rev }}"
+      - name: Build
+        run: cargo build --release --manifest-path "$CASE"
+      - name: The device-mapper modules
+        run: bash .github/scripts/dm-log-writes.sh ext4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wasp-saves-record-ext4-${{ matrix.store }}
+          path: ${{ runner.temp }}
+      - name: Crash states on a real file system, this shard's
+        env:
+          SUBSETS: ${{ inputs.subsets || '32' }}
+          SECOND: ${{ inputs.second || '2000' }}
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/record"
+          tar -S --zstd -xf "$RUNNER_TEMP/record.tar.zst" -C "$RUNNER_TEMP/record" || exit 1
+          sudo mkdir -p /mnt/outage
+          sealed=""
+          [ "${{ matrix.store }}" = sealed ] && sealed="--sealed"
+          cases/wasp-saves/target/release/wasp-saves-case shard $sealed --child - \
+            --index "${{ matrix.index }}" --of 6 \
+            --from "$RUNNER_TEMP/record" \
+            --fs ext4 \
+            --work "$RUNNER_TEMP/wasp" \
+            --mount /mnt/outage \
+            --subsets "$SUBSETS" \
+            --second "$SECOND" \
+            --failures "$RUNNER_TEMP/failures.txt" | tee "$RUNNER_TEMP/result.txt"
+          status=${PIPESTATUS[0]}
+          {
+            echo "### wasp saves, ${{ matrix.store }}, child writer, on ext4, shard ${{ matrix.index }} of 6, kernel $(uname -r)"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/result.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" = 0 ]; then
+            grep -Eq '^[1-9][0-9]* crash states checked' "$RUNNER_TEMP/result.txt"
+            status=$?
+          fi
+          mkdir -p "$RUNNER_TEMP/shard"
+          grep '^shard-result ' "$RUNNER_TEMP/result.txt" > "$RUNNER_TEMP/shard/${{ matrix.index }}.txt" || true
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wasp-saves-shard-ext4-${{ matrix.store }}-${{ matrix.index }}
+          path: ${{ runner.temp }}/shard/
+          if-no-files-found: ignore
+      - name: Seal the report of a failure
+        if: always()
+        run: |
+          set -eu
+          [ -s "$RUNNER_TEMP/failures.txt" ] || exit 0
+          cd "$RUNNER_TEMP"
+          openssl rand -hex 32 > report.key
+          openssl enc -aes-256-cbc -pbkdf2 -pass file:report.key -in failures.txt -out report.enc
+          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/survey/report-key.pem" \
+            -pkeyopt rsa_padding_mode:oaep -in report.key -out report.key.enc
+          rm -f failures.txt report.key
+      - name: Keep the sealed report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-report-wasp-saves-ext4-${{ matrix.store }}-child-${{ matrix.index }}
+          path: |
+            ${{ runner.temp }}/report.enc
+            ${{ runner.temp }}/report.key.enc
+          if-no-files-found: ignore
+      - name: Nothing left mounted or mapped
+        if: always()
+        run: |
+          findmnt /mnt/outage && { echo "::error::/mnt/outage is still mounted"; exit 1; } || true
+          sudo dmsetup ls
+          sudo losetup -a
+
+  shards:
+    name: Power cuts (ext4, ${{ matrix.store }}, child, all shards)
+    needs: [record, shard]
+    if: always() && needs.record.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [plain, sealed]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wasp-saves-record-ext4-${{ matrix.store }}
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wasp-saves-shard-ext4-${{ matrix.store }}-*
+          path: ${{ runner.temp }}/shards
+          merge-multiple: true
+      - name: Every shard ran and the states add up
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          tar --zstd -xf record.tar.zst info.txt
+          states=$(awk '$1 == "states" { print $2 }' info.txt)
+          total=0
+          second=0
+          for k in 0 1 2 3 4 5; do
+            f="shards/$k.txt"
+            [ -s "$f" ] || { echo "::error::shard $k left no result"; exit 1; }
+            line=$(cat "$f")
+            echo "$line"
+            case "$line" in
+              *" index=$k of=6 states=$states "*) ;;
+              *) echo "::error::shard $k did not walk the record's $states states"; exit 1 ;;
+            esac
+            checked=$(echo "$line" | grep -o 'checked=[0-9]*' | cut -d= -f2)
+            more=$(echo "$line" | grep -o 'second=[0-9]*' | cut -d= -f2)
+            total=$((total + checked))
+            second=$((second + more))
+          done
+          [ "$total" = "$states" ] || { echo "::error::the shards checked $total of $states states"; exit 1; }
+          echo "every shard ran: $total crash states checked of the record's $states, $second more after a second crash during recovery" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
