@@ -1490,6 +1490,7 @@ name = "wasp-accounts-case"
 version = "0.0.0"
 dependencies = [
  "hmac",
+ "nex-db",
  "outage 0.9.4",
  "sha1 0.10.7",
  "wasp",

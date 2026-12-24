@@ -18,6 +18,9 @@ outage = { path = "../.." }
 # another: `cargo update -p wasp --precise <commit>`.
 wasp = { git = "https://github.com/jamesgober/gateway-io", rev = "a4ccc4759574edc368cee5b335122b0ee255e91c", default-features = false, features = ["store-nex", "mfa"] }
 wasp-core = { git = "https://github.com/jamesgober/gateway-io", rev = "a4ccc4759574edc368cee5b335122b0ee255e91c" }
+# Only for `dry --plant`, which writes a record back as a faulty removal
+# would leave it: the same nex-db wasp uses.
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.55" }
 # The codes an authenticator app would show (RFC 6238).
 hmac = "0.12"
 sha1 = "0.10"

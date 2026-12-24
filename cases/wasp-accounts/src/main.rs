@@ -44,7 +44,7 @@ use std::{
     process::ExitCode,
     sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -56,8 +56,8 @@ use outage::{
 use wasp::nex::{Added, CodeCheck, NexAuth, NexDb, PasswordStep, Registered, Scopes, SignInFrom};
 use wasp_core::{SessionId, UserId};
 
-const USAGE: &str = "usage: wasp-accounts-case dry [--sealed] [--stop-after N] [DIR]
-       wasp-accounts-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] \
+const USAGE: &str = "usage: wasp-accounts-case dry [--sealed] [--short] [--stop-after N] [--twice] [--plant entry|session|key] [DIR]
+       wasp-accounts-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] [--short] \
 [--subsets N] [--block BYTES] [--second N] [--failures FILE]";
 
 fn main() -> ExitCode {
@@ -78,11 +78,15 @@ fn main() -> ExitCode {
 
 /// The workload and the check once, with no power cut.
 fn dry(args: &[String]) -> Result<(), String> {
-    let (mut sealed, mut dir, mut stop) = (false, None, usize::MAX);
+    let (mut sealed, mut dir, mut stop, mut twice) = (false, None, usize::MAX, false);
+    let mut planted: Option<String> = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--sealed" => sealed = true,
+            "--short" => SHORT.store(true, Ordering::Relaxed),
+            "--twice" => twice = true,
+            "--plant" => planted = Some(args.next().ok_or("--plant needs a value")?.clone()),
             "--stop-after" => {
                 stop = args
                     .next()
@@ -104,7 +108,29 @@ fn dry(args: &[String]) -> Result<(), String> {
     let result = outage::dry_run(
         &dir,
         |dir: &Path, acks: &mut Acks<Ack>| workload(dir, acks, sealed),
-        |dir: &Path, acked: &[Ack]| check(dir, acked, sealed),
+        |dir: &Path, acked: &[Ack]| {
+            // A planted fault: a piece of the removed account written back,
+            // before the check when the removal returned, else between the
+            // two checks (after the check's own removal).
+            let landed = acked.iter().any(|a| matches!(a, Ack::Removed(_)));
+            if let Some(what) = &planted
+                && landed
+            {
+                plant(dir, acked, sealed, what)?;
+            }
+            check(dir, acked, sealed)?;
+            // Once more on what the check's own writes left, as a second
+            // power cut just after them would leave it.
+            if twice {
+                if let Some(what) = &planted
+                    && !landed
+                {
+                    plant(dir, acked, sealed, what)?;
+                }
+                check(dir, acked, sealed)?;
+            }
+            Ok::<(), String>(())
+        },
     );
     if ours {
         let _ = std::fs::remove_dir_all(&dir);
@@ -142,6 +168,7 @@ impl Options {
                 "--work" => work = Some(value()?.clone()),
                 "--mount" => mount = Some(value()?.clone()),
                 "--sealed" => sealed = true,
+                "--short" => SHORT.store(true, Ordering::Relaxed),
                 "--subsets" => subsets = value()?.parse().map_err(text)?,
                 "--block" => block = value()?.parse().map_err(text)?,
                 "--second" => second = value()?.parse().map_err(text)?,
@@ -224,6 +251,10 @@ fn kernel(options: &Options) -> Result<(), String> {
     for (phase, n) in PHASES.lock().unwrap_or_else(|p| p.into_inner()).iter() {
         println!("  {n:>7}  {phase}");
     }
+    println!("checks run in the removal, by crash and where the first crash fell:");
+    for (part, n) in REMOVAL.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        println!("  {n:>7}  {part}");
+    }
     Ok(())
 }
 
@@ -288,6 +319,48 @@ enum Ack {
     Removed(usize),
     /// The database is closed.
     Closed,
+}
+
+/// Writes back one record of the first account, as a removal that left it
+/// would: its directory entry, a session record or a key record. For
+/// `dry --plant`, to show the check finds what a removal leaves behind.
+fn plant(dir: &Path, acked: &[Ack], sealed: bool, what: &str) -> Result<(), String> {
+    let user = acked
+        .iter()
+        .find_map(|a| match a {
+            Ack::Added(u) => Some(*u),
+            _ => None,
+        })
+        .ok_or("--plant needs a state after the add")?;
+    let keys = if sealed {
+        let master = wasp::secret::read(&dir.join("gate.key"))?;
+        let mut key = *wasp::secret::derive(&master, wasp::secret::DATABASE_KEY)?;
+        nex_db::Keys::secret(&mut key)
+    } else {
+        nex_db::Keys::in_directory()
+    };
+    let db = nex_db::Database::builder(dir.join("nex"))
+        .keys(keys)
+        .open()
+        .map_err(text)?;
+    let hex = format!("{user:032x}");
+    let record = match what {
+        "entry" => nex_db::Entity::new("account")
+            .path(format!("/{hex}"))
+            .field("identifier", "planted@example.com"),
+        "session" => nex_db::Entity::new("session")
+            .path(format!("/{hex}/s/planted"))
+            .field("address", "10.0.0.9"),
+        "key" => nex_db::Entity::new("api_key")
+            .path(format!("/{hex}/k/planted"))
+            .field("label", "planted"),
+        other => return Err(format!("--plant entry|session|key, not {other}")),
+    };
+    db.content()
+        .put(record.site("wasp-accounts"))
+        .map_err(text)?;
+    drop(db);
+    Ok(())
 }
 
 fn open_db(dir: &Path, sealed: bool) -> Result<NexDb, String> {
@@ -392,6 +465,10 @@ fn next_step() {
 /// Marks the workload pushes before it stops (`dry --stop-after`).
 static STOP_AFTER: AtomicUsize = AtomicUsize::new(usize::MAX);
 
+/// `--short`: the account is added, signs in once and makes one key, and is
+/// removed; nothing else. Most crash points then fall in the removal.
+static SHORT: AtomicBool = AtomicBool::new(false);
+
 /// The workload stopped early on purpose.
 const STOPPED: &str = "stopped after the marks asked for";
 
@@ -444,6 +521,9 @@ fn steps(auth: &NexAuth, acks: &mut Acks<Ack>) -> Result<(), String> {
         auth.create_api_key(user, &label(n), scopes, 30)
             .map_err(store)??;
         mark(acks, Ack::Key(n))?;
+        if SHORT.load(Ordering::Relaxed) {
+            return remove(auth, acks, user);
+        }
         pause();
         mark(acks, Ack::Device(n, now_ms()))?;
         pause();
@@ -488,8 +568,15 @@ fn steps(auth: &NexAuth, acks: &mut Acks<Ack>) -> Result<(), String> {
         other => return Err(format!("the sign-up was refused: {other:?}")),
     };
     mark(acks, Ack::Registered(two.0))?;
+    remove(auth, acks, user)
+}
+
+/// The administrator removes the first account.
+fn remove(auth: &NexAuth, acks: &mut Acks<Ack>, user: UserId) -> Result<(), String> {
     mark(acks, Ack::RemoveTry)?;
-    let removed = auth.remove(user).map_err(store)?;
+    let removed = auth
+        .remove(user)
+        .map_err(|e| format!("the removal: {e:?}"))?;
     mark(acks, Ack::Removed(removed.left))?;
     Ok(())
 }
@@ -536,6 +623,11 @@ fn phase(acked: &[Ack]) -> String {
 }
 
 fn check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
+    // The check's first write: a state that holds this file is one a second
+    // crash left, cut during an earlier check of the same first state.
+    let marker = dir.join("outage-check-ran");
+    let second = marker.exists();
+    mark_file(dir, &marker)?;
     let db = open_db(dir, sealed)?;
     let auth = NexAuth::new(db.clone());
     let outcome = holds(&auth, acked);
@@ -543,7 +635,49 @@ fn check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
     close_db(db)?;
     let what = outcome?;
     count(format!("{}: {what}", phase(acked)));
+    if let Some(part) = removal_part(acked, &what) {
+        let crash = if second {
+            "second crash"
+        } else {
+            "first crash"
+        };
+        *REMOVAL
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(format!("{crash}, {part}"))
+            .or_default() += 1;
+    }
     Ok(())
+}
+
+/// The check's marker, written and flushed with its folder.
+fn mark_file(dir: &Path, marker: &Path) -> Result<(), String> {
+    let file = std::fs::File::create(marker).map_err(text)?;
+    file.sync_all().map_err(text)?;
+    // A folder is flushed on Linux, where the power cuts run; Windows
+    // refuses to open one for it.
+    #[cfg(unix)]
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(text)?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+static REMOVAL: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+/// Where in the removal a crash fell, for the states from `RemoveTry` on.
+fn removal_part(acked: &[Ack], what: &str) -> Option<&'static str> {
+    match acked.last()? {
+        Ack::RemoveTry if what.starts_with("removed") => {
+            Some("2. its commit landed, remove() not returned")
+        }
+        Ack::RemoveTry => Some("1. its commit not on the disk"),
+        Ack::Removed(_) => Some("3. after remove() returned"),
+        Ack::Closed if pushed(acked, &Ack::RemoveTry) => Some("4. after the close"),
+        _ => None,
+    }
 }
 
 fn store(e: wasp::content::StoreError) -> String {
@@ -583,6 +717,16 @@ fn holds(auth: &NexAuth, acked: &[Ack]) -> Result<String, String> {
             return removed(auth, acked, user).map(|s| format!("removed, {s}"));
         }
         (Some(_), None) => return Err("the add returned and the account is not listed".into()),
+        // The check's own add of the email again, after a removal, cut off
+        // by a second crash: the first account gone as a whole, and the new
+        // one as an add that had not returned leaves it.
+        (Some(a), Some(other)) if a != other && pushed(acked, &Ack::RemoveTry) => {
+            let signed_up = gone(auth, acked, a)?;
+            let then = half_added(auth, other)?;
+            return Ok(format!(
+                "removed, {signed_up}, added again by the check: {then}"
+            ));
+        }
         (Some(a), Some(user)) if a != user => {
             return Err(format!(
                 "the email names account {:x}, not the one added",
@@ -630,6 +774,14 @@ fn holds(auth: &NexAuth, acked: &[Ack]) -> Result<String, String> {
 /// of what wasp kept beside it left for the cleanup, the second account
 /// as it was, and the email free to add again.
 fn removed(auth: &NexAuth, acked: &[Ack], user: UserId) -> Result<String, String> {
+    let signed_up = gone(auth, acked, user)?;
+    free_again(auth)?;
+    Ok(format!("nothing left, {signed_up}"))
+}
+
+/// The first account is gone as a whole, as [`removed`] says, whatever
+/// holds its email now; what the held sign-up was, in words.
+fn gone(auth: &NexAuth, acked: &[Ack], user: UserId) -> Result<String, String> {
     if let Some(left) = acked.iter().find_map(|a| match a {
         Ack::Removed(n) => Some(*n),
         _ => None,
@@ -641,7 +793,7 @@ fn removed(auth: &NexAuth, acked: &[Ack], user: UserId) -> Result<String, String
         }
     }
     if auth.exists(user).map_err(store)? {
-        return Err("the email is free and the account still exists".into());
+        return Err("the account is removed and still exists".into());
     }
     if auth
         .account_rows()
@@ -655,9 +807,7 @@ fn removed(auth: &NexAuth, acked: &[Ack], user: UserId) -> Result<String, String
     if left.found() != 0 {
         return Err(format!("the removal left records behind: {}", left.words()));
     }
-    let signed_up = held_sign_up(auth, acked)?;
-    free_again(auth)?;
-    Ok(format!("nothing left, {signed_up}"))
+    held_sign_up(auth, acked)
 }
 
 /// No account is listed: the email must be free to add again.

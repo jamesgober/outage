@@ -24,7 +24,14 @@ cargo run --manifest-path cases/wasp-accounts/Cargo.toml -- dry --sealed
 ```
 
 `--stop-after N` stops the workload after its first `N` marks, as if the
-site were stopped there, and checks that state.
+site were stopped there, and checks that state. `--twice` runs the check a
+second time on what its own writes left. `--short` runs a short workload:
+the add, one sign-in, one key, then the removal, so most crash points fall
+in the removal. `--plant entry|session|key` writes one record of the
+removed account back, as a faulty removal would leave it, and the check
+must fail: after the removal returned (`--stop-after 29`, or 9 with
+`--short`), or after the check's own removal (`--stop-after 28 --twice`,
+or 8 with `--short`).
 
 On a real file system over `dm-log-writes` (Linux, root or passwordless
 `sudo`):
@@ -37,7 +44,10 @@ cases/wasp-accounts/target/release/wasp-accounts-case kernel --fs ext4 \
 
 `--sealed` keys the database from a master secret made for the run. The
 workflow `.github/workflows/wasp-accounts.yml` runs both file systems,
-plain and sealed.
+plain and sealed, the whole workload and the short one. The run ends with
+counts of the checks by where the crash fell, and for the removal by first
+or second crash: the check writes a file first, so a state that holds it
+was left by a second crash.
 
 To run it against another gateway-io commit:
 
@@ -103,7 +113,10 @@ After each crash state, the site opens on what is there, and:
   Gone means the account doesn't exist, the account list doesn't show it,
   the cleanup finds nothing of it left (directory entry, session, key or
   picture records), the held sign-up is as it was, and the email can be
-  added again.
+  added again. After a second crash, the email may name the account the
+  check itself added again: another id than the removed one, listed, with
+  no role or the member role, opening with the first password, and
+  removable; the removed account must still be gone.
 - No account the directory names is left that can't be read.
 - The site takes another write.
 
