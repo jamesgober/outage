@@ -16,8 +16,8 @@ publish = false
 outage = { path = "../.." }
 # The code this case is about. Cargo.lock pins the commit; to run it against
 # another: `cargo update -p wasp --precise <commit>`.
-wasp = { git = "https://github.com/jamesgober/gateway-io", branch = "main", default-features = false, features = ["store-nex", "mfa"] }
-wasp-core = { git = "https://github.com/jamesgober/gateway-io", branch = "main" }
+wasp = { git = "https://github.com/jamesgober/gateway-io", rev = "5fb35743de892f03226c70db301f4301b88ef875", default-features = false, features = ["store-nex", "mfa"] }
+wasp-core = { git = "https://github.com/jamesgober/gateway-io", rev = "5fb35743de892f03226c70db301f4301b88ef875" }
 # The codes an authenticator app would show (RFC 6238).
 hmac = "0.12"
 sha1 = "0.10"

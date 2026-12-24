@@ -550,6 +550,13 @@ fn pushed(acked: &[Ack], want: &Ack) -> bool {
 /// secrets, then two-step, then the held sign-up. What the state was, in
 /// words, or what is wrong with it.
 fn holds(auth: &NexAuth, acked: &[Ack]) -> Result<String, String> {
+    // A listing leaves out an account it can't read: every account the
+    // directory names must read whole.
+    auth.accounts().map_err(store)?;
+    let damaged = auth.damaged_accounts();
+    if !damaged.is_empty() {
+        return Err(format!("account(s) that can't be read: {damaged:?}"));
+    }
     let added = acked.iter().find_map(|a| match a {
         Ack::Added(u) => Some(UserId(*u)),
         _ => None,

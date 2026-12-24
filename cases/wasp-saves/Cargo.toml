@@ -14,8 +14,8 @@ publish = false
 outage = { path = "../.." }
 # The code this case is about. Cargo.lock pins the commit; to run it against
 # another: `cargo update -p wasp --precise <commit>`.
-wasp = { git = "https://github.com/jamesgober/gateway-io", branch = "main", default-features = false, features = ["store-nex"] }
+wasp = { git = "https://github.com/jamesgober/gateway-io", rev = "5fb35743de892f03226c70db301f4301b88ef875", default-features = false, features = ["store-nex"] }
 # For the `Provider` half of the store the case wraps.
-wasp-core = { git = "https://github.com/jamesgober/gateway-io", branch = "main" }
+wasp-core = { git = "https://github.com/jamesgober/gateway-io", rev = "5fb35743de892f03226c70db301f4301b88ef875" }
 
 [workspace]
