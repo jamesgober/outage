@@ -590,7 +590,7 @@ dependencies = [
 [[package]]
 name = "gateway-io"
 version = "0.1.0"
-source = "git+https://github.com/jamesgober/gateway-io?rev=5fb35743de892f03226c70db301f4301b88ef875#5fb35743de892f03226c70db301f4301b88ef875"
+source = "git+https://github.com/jamesgober/gateway-io?rev=a4ccc4759574edc368cee5b335122b0ee255e91c#a4ccc4759574edc368cee5b335122b0ee255e91c"
 dependencies = [
  "bouncer-io",
  "net-io",
@@ -1469,7 +1469,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 [[package]]
 name = "wasp"
 version = "0.1.0"
-source = "git+https://github.com/jamesgober/gateway-io?rev=5fb35743de892f03226c70db301f4301b88ef875#5fb35743de892f03226c70db301f4301b88ef875"
+source = "git+https://github.com/jamesgober/gateway-io?rev=a4ccc4759574edc368cee5b335122b0ee255e91c#a4ccc4759574edc368cee5b335122b0ee255e91c"
 dependencies = [
  "bison-db",
  "crypt-io",
@@ -1499,7 +1499,7 @@ dependencies = [
 [[package]]
 name = "wasp-core"
 version = "0.1.0"
-source = "git+https://github.com/jamesgober/gateway-io?rev=5fb35743de892f03226c70db301f4301b88ef875#5fb35743de892f03226c70db301f4301b88ef875"
+source = "git+https://github.com/jamesgober/gateway-io?rev=a4ccc4759574edc368cee5b335122b0ee255e91c#a4ccc4759574edc368cee5b335122b0ee255e91c"
 dependencies = [
  "id-forge",
  "system-suite",

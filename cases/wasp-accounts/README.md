@@ -4,7 +4,8 @@ A crash case for the writes wasp makes to accounts that touch more than one
 thing at once: a password reset or change that also has to end sessions,
 revoke API keys, forget remembered devices and retire reset links; two-step
 sign-in, which lives in nex-db and on the account page; an account an
-administrator adds; and a sign-up held until it is confirmed. This case cuts
+administrator adds; a sign-up held until it is confirmed; and an account
+an administrator removes, with what wasp kept beside it. This case cuts
 the power at every point of those and checks that a restart finds the old
 state or the new one whole, never a mix, and never a mix that grants more
 than either.
@@ -59,6 +60,7 @@ One step after another, each marked before it starts and once it returned:
 6. Two-step sign-in starts, then is confirmed with a code from the app.
 7. Two-step sign-in is turned off.
 8. `two@example.com` signs up and is held until confirmed.
+9. An administrator removes the first account.
 
 A remembered device and a reset link store nothing: the site keeps the time
 in the cookie or the link. The case keeps the time in the mark and asks the
@@ -96,6 +98,13 @@ After each crash state, the site opens on what is there, and:
   refused as taken and nothing changes; with the same password it is
   finished, the same account, held, with the member role. Once it
   returned: held, with the member role.
+- **The removal.** Before it returned: the account whole as above, then
+  removed again by the check; or gone as a whole. Once it returned: gone.
+  Gone means the account doesn't exist, the account list doesn't show it,
+  the cleanup finds nothing of it left (directory entry, session, key or
+  picture records), the held sign-up is as it was, and the email can be
+  added again.
+- No account the directory names is left that can't be read.
 - The site takes another write.
 
 The check's own writes (an add or sign-up tried again, a remove, a code used)

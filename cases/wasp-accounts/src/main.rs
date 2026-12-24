@@ -24,8 +24,8 @@
 //! adds it; it gets a session, an API key, a remembered device and a reset
 //! link, and its password is reset the way `wasp password` does it; it gets
 //! a new set of each, and changes its password while signed in; two-step
-//! sign-in goes on, then off; and a second account signs up held for
-//! confirmation. `--sealed` keys the database from a master secret made
+//! sign-in goes on, then off; a second account signs up held for
+//! confirmation; and an administrator removes the first account. `--sealed` keys the database from a master secret made
 //! for the run, as a site with one does.
 //!
 //! With `--failures FILE`, the report of a crash state that fails goes to
@@ -282,6 +282,10 @@ enum Ack {
     RegisterTry,
     /// The second account signed up, held.
     Registered(u128),
+    RemoveTry,
+    /// The administrator's removal of the first account returned, with
+    /// this many of its session records left for the cleanup.
+    Removed(usize),
     /// The database is closed.
     Closed,
 }
@@ -484,6 +488,9 @@ fn steps(auth: &NexAuth, acks: &mut Acks<Ack>) -> Result<(), String> {
         other => return Err(format!("the sign-up was refused: {other:?}")),
     };
     mark(acks, Ack::Registered(two.0))?;
+    mark(acks, Ack::RemoveTry)?;
+    let removed = auth.remove(user).map_err(store)?;
+    mark(acks, Ack::Removed(removed.left))?;
     Ok(())
 }
 
@@ -522,6 +529,8 @@ fn phase(acked: &[Ack]) -> String {
         Some(Ack::Off) => "after two-step off".to_owned(),
         Some(Ack::RegisterTry) => "during the held sign-up".to_owned(),
         Some(Ack::Registered(_)) => "after the held sign-up".to_owned(),
+        Some(Ack::RemoveTry) => "during the removal".to_owned(),
+        Some(Ack::Removed(_)) => "after the removal".to_owned(),
         Some(Ack::Closed) => "after the close".to_owned(),
     }
 }
@@ -570,6 +579,9 @@ fn holds(auth: &NexAuth, acked: &[Ack]) -> Result<String, String> {
             return Ok("no account".to_owned());
         }
         (None, Some(user)) => return half_added(auth, user),
+        (Some(user), None) if pushed(acked, &Ack::RemoveTry) => {
+            return removed(auth, acked, user).map(|s| format!("removed, {s}"));
+        }
         (Some(_), None) => return Err("the add returned and the account is not listed".into()),
         (Some(a), Some(user)) if a != user => {
             return Err(format!(
@@ -587,13 +599,65 @@ fn holds(auth: &NexAuth, acked: &[Ack]) -> Result<String, String> {
     {
         return Err("the add returned and the account holds no member role".into());
     }
+    if acked.iter().any(|a| matches!(a, Ack::Removed(_))) {
+        return Err("the removal returned and the account is still listed".into());
+    }
     let generation = secrets(auth, acked, user)?;
     let two_step = two_step(auth, acked, user, PASSWORDS[generation - 1])?;
     let signed_up = held_sign_up(auth, acked)?;
     auth.set_chat_mail(user, false).map_err(store)?;
+    if pushed(acked, &Ack::RemoveTry) {
+        // The removal had not landed: the account is whole, and removing it
+        // again takes all of it.
+        let again = auth.remove(user).map_err(store)?;
+        if again.left != 0 {
+            return Err(format!(
+                "removing it again left {} session records",
+                again.left
+            ));
+        }
+        let gone = removed(auth, acked, user)?;
+        return Ok(format!(
+            "password {generation}, two-step {two_step}, {signed_up}; not removed, then {gone}"
+        ));
+    }
     Ok(format!(
         "password {generation}, two-step {two_step}, {signed_up}"
     ))
+}
+
+/// The first account is gone as a whole: not there, not listed, nothing
+/// of what wasp kept beside it left for the cleanup, the second account
+/// as it was, and the email free to add again.
+fn removed(auth: &NexAuth, acked: &[Ack], user: UserId) -> Result<String, String> {
+    if let Some(left) = acked.iter().find_map(|a| match a {
+        Ack::Removed(n) => Some(*n),
+        _ => None,
+    }) {
+        if left != 0 {
+            return Err(format!(
+                "the removal returned with {left} session records left"
+            ));
+        }
+    }
+    if auth.exists(user).map_err(store)? {
+        return Err("the email is free and the account still exists".into());
+    }
+    if auth
+        .account_rows()
+        .map_err(store)?
+        .iter()
+        .any(|r| r.user == user)
+    {
+        return Err("the account is removed and the account list shows it".into());
+    }
+    let left = auth.cleanup(false, false).map_err(store)?;
+    if left.found() != 0 {
+        return Err(format!("the removal left records behind: {}", left.words()));
+    }
+    let signed_up = held_sign_up(auth, acked)?;
+    free_again(auth)?;
+    Ok(format!("nothing left, {signed_up}"))
 }
 
 /// No account is listed: the email must be free to add again.
