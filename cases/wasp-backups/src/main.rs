@@ -153,9 +153,10 @@ fn dry(args: &[String]) -> Result<(), String> {
             }
             "--plant" => {
                 let what = value()?.clone();
-                if !["half-good", "missing-file", "blob-tmp"].contains(&what.as_str()) {
+                if !["half-good", "missing-file", "blob-tmp", "old-window"].contains(&what.as_str())
+                {
                     return Err(format!(
-                        "--plant half-good|missing-file|blob-tmp, not {what}"
+                        "--plant half-good|missing-file|blob-tmp|old-window, not {what}"
                     ));
                 }
                 *PLANT.lock().unwrap_or_else(|p| p.into_inner()) = Some(what);
@@ -346,22 +347,37 @@ fn print_counts() {
 
 // ----- a restore beside a running pass ------------------------------------------
 
+/// Originals made in each round of `race`, a few kilobytes to a few tens.
+const RACE_FILES: usize = 300;
+/// Posts saved in each round of `race`, each with a body this long: some
+/// megabytes of log between passes.
+const RACE_POSTS: usize = 120;
+const RACE_BODY: usize = 24_000;
+
 /// `race`: restores and checks of the backup folder while a pass runs into
 /// it, as `wasp restore --verify` run by hand beside a running site. Each
-/// round makes three items, then runs one pass while another thread
-/// verifies and restores the folder over and over until it ends.
+/// round makes an account, a few hundred originals and some megabytes of
+/// posts, then runs one pass while three other threads restore the folder
+/// and check it with `--verify` over and over, starting at different
+/// points of the pass (spread by how long the last pass took).
 ///
 /// - The pass finishes whole, and a restore after it goes to its commit
-///   and holds every item the site holds.
-/// - A restore or check during the pass that succeeds restores a finished
-///   pass, the last one or this one, and holds its items whole.
+///   and holds everything the site holds, every original's file whole.
+/// - A restore during the pass that works goes to a finished pass, the
+///   last one or this one, and holds what that one held.
+///
+/// Each restore is counted by the part of the pass it began in, as the
+/// folder showed it: no running mark; marked running with none of the new
+/// files copied yet (the database's backup and the audit files); while
+/// the new files are copied; with all of them copied (their check and the
+/// finish).
 ///
 /// With nex-db 0.9.55 a restore takes no lock on the backup, and one that
 /// reads the log while the pass appends to it can fail or come back short
 /// at the log's end. Those are counted apart; with `--strict-race` they
 /// fail.
 fn race(args: &[String]) -> Result<(), String> {
-    let (mut sealed, mut rounds, mut strict, mut dir) = (false, 20usize, false, None);
+    let (mut sealed, mut rounds, mut strict, mut dir) = (false, 6usize, false, None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -377,6 +393,9 @@ fn race(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
+    if rounds == 0 || rounds > 40 {
+        return Err("--rounds 1 to 40".to_owned());
+    }
     let (dir, ours) = match dir {
         Some(dir) => (dir, false),
         None => (
@@ -384,25 +403,131 @@ fn race(args: &[String]) -> Result<(), String> {
             true,
         ),
     };
-    if rounds == 0 || rounds > ROUNDS {
-        return Err(format!("--rounds 1 to {ROUNDS}"));
-    }
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(text)?;
-    let result = race_in(&dir, sealed, rounds, strict);
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let result = race_in(&dir, sealed, rounds, strict, &mut counts);
     if ours {
         let _ = std::fs::remove_dir_all(&dir);
     }
-    let counts = result?;
-    println!(
-        "race ({}): {rounds} passes, each with restores and checks of the folder beside it; \
-         the passes and the restores after them are whole",
+    let said = format!(
+        "race ({}): {rounds} rounds of {RACE_FILES} originals and {RACE_POSTS} posts of \
+         {RACE_BODY} bytes, a pass after each with restores and checks beside it",
         if sealed { "sealed" } else { "plain" }
     );
+    match &result {
+        Ok(()) => println!("{said}; the passes and the restores after them are whole"),
+        Err(e) => println!("{said}; it failed: {e}"),
+    }
     for (what, n) in &counts {
         println!("  {n:>7}  {what}");
     }
+    result
+}
+
+/// What a site holds, as the race checks it: the database's position, the
+/// accounts, the posts and the originals, and the originals whose file is
+/// not whole (every one, or with `sample` every tenth).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Tally {
+    at: u64,
+    accounts: usize,
+    posts: usize,
+    originals: usize,
+}
+
+fn tally(site: &Site, sample: bool) -> Result<Tally, String> {
+    let accounts = NexAuth::new(site.db.clone())
+        .account_rows()
+        .map_err(text)?
+        .len();
+    let posts = NexStore::new(site.db.clone())
+        .load()
+        .map_err(|e| format!("the content does not load: {e:?}"))?
+        .len();
+    let records = site.originals.records()?;
+    let files: Arc<dyn Objects> = site.files.clone();
+    for (i, r) in records.iter().enumerate() {
+        if sample && i % 10 != 0 {
+            continue;
+        }
+        site.originals
+            .verify_copy(files.clone(), r)
+            .map_err(|e| format!("original {} is not whole: {e}", r.key))?;
+    }
+    Ok(Tally {
+        at: site.db.position(),
+        accounts,
+        posts,
+        originals: records.len(),
+    })
+}
+
+/// Original `i` of round `r` in `race`: its own bytes, 4 to 36 kilobytes.
+fn race_image(r: usize, i: usize) -> Vec<u8> {
+    let size = 4_000 + (i * 7919 + r * 104_729) % 32_000;
+    let mut v = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    v.extend((0..size).map(|j| ((j * (i + 5) + r * 31 + i * 13) % 251) as u8));
+    v.extend_from_slice(format!("race {r} {i}").as_bytes());
+    v
+}
+
+/// One round of `race`: an account, the originals, the posts.
+fn race_round(site: &Site, r: usize) -> Result<(), String> {
+    match NexAuth::new(site.db.clone())
+        .add_account(
+            &format!("race{r}@example.com"),
+            "Race",
+            "member",
+            Some(PASSWORD),
+        )
+        .map_err(text)?
+    {
+        Added::Made(_) => {}
+        other => return Err(format!("race account {r}: {other:?}")),
+    }
+    for i in 0..RACE_FILES {
+        site.originals
+            .put(&mut race_image(r, i).as_slice(), Some(7))
+            .map_err(|e| format!("race original {r}.{i}: {e}"))?;
+    }
+    let store = Arc::new(NexStore::new(site.db.clone()));
+    let content = Content::new(Manifest::open(store, "", false).map_err(|e| format!("{e:?}"))?);
+    for i in 0..RACE_POSTS {
+        let (slug, title) = (format!("race-{r}-{i}"), format!("Race {r} {i}"));
+        let body: String = format!("Round {r}, post {i}. ")
+            .repeat(RACE_BODY / 20)
+            .chars()
+            .take(RACE_BODY)
+            .collect();
+        let draft = Draft {
+            kind: Kind::Post,
+            slug: &slug,
+            title: &title,
+            summary: "",
+            body: &body,
+            date: DATE,
+            meta: Meta::default(),
+            fields: Vec::new(),
+            publish: Publish::default(),
+        };
+        content
+            .save(&draft, None)
+            .map_err(|e| format!("race post {r}.{i}: {e:?}"))?;
+    }
     Ok(())
+}
+
+/// The files in the backup's copy of the originals, `tmp/` left out.
+fn copied_files(to: &Path) -> usize {
+    files_under(&to.join("blobs").join("users.originals"))
+        .iter()
+        .filter(|f| {
+            !f.to_string_lossy()
+                .replace('\\', "/")
+                .contains("/users.originals/tmp/")
+        })
+        .count()
 }
 
 fn race_in(
@@ -410,54 +535,83 @@ fn race_in(
     sealed: bool,
     rounds: usize,
     strict: bool,
-) -> Result<BTreeMap<String, usize>, String> {
+    counts: &mut BTreeMap<String, usize>,
+) -> Result<(), String> {
     if sealed {
         new_secret(&dir.join("gate.key"))?;
     }
     let secret = sealed.then(|| dir.join("gate.key"));
     let site = Site::open(dir, sealed)?;
     let to = dir.join("backup");
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut made = 0usize;
-    // The last finished pass: its commit and the items it holds.
-    let mut last: Option<(u64, BTreeSet<usize>)> = None;
+    let mut last: Option<Tally> = None;
+    let mut took = Duration::from_millis(300);
     let outcome_of = (|| {
         for r in 0..rounds {
-            for _ in 0..PER_ROUND {
-                site.make(dir, made)?;
-                made += 1;
-            }
-            let now = site.db.position();
-            let items = site.items()?;
+            race_round(&site, r)?;
+            let now = tally(&site, true)?;
+            let files_before = copied_files(&to);
+            let files_after = files_before + RACE_FILES;
             let running = AtomicBool::new(true);
-            // Three readers, each starting a little later than the one before,
-            // so their reads fall at different points of the pass: two
-            // restore, one checks with --verify.
+            let began = std::time::Instant::now();
+            type Seen = Vec<(String, Result<Tally, String>)>;
             let (pass, seen) = std::thread::scope(|scope| {
-                let readers: Vec<_> = (0..3u64)
+                // Reader 0 restores while the database's backup is written
+                // (marked running, no new file copied yet); readers 1 and 3
+                // restore and reader 2 checks with --verify while the new
+                // files are copied. Each waits for its part, so
+                // its tries land there; in the first pass, which has
+                // nothing finished to restore, all of them try throughout.
+                let readers: Vec<_> = (0..4u32)
                     .map(|n| {
                         let (running, to, secret) = (&running, &to, &secret);
+                        let first = r == 0;
                         scope.spawn(move || {
-                            std::thread::sleep(Duration::from_millis(n * 3));
-                            let mut seen: Vec<Result<(u64, BTreeSet<usize>), String>> = Vec::new();
+                            std::thread::sleep(Duration::from_millis(u64::from(n) * 2));
+                            let mut seen: Seen = Vec::new();
                             while running.load(Ordering::Relaxed) {
-                                if n == 2 {
-                                    if let Err(v) = wasp::backup::verify(to, secret.as_deref()) {
-                                        seen.push(Err(format!("--verify: {v}")));
+                                let part = if !to.join(wasp::backup::RUNNING).exists() {
+                                    "no running mark"
+                                } else {
+                                    let copied = copied_files(to);
+                                    if copied <= files_before {
+                                        "marked running, no new file copied yet"
+                                    } else if copied < files_after {
+                                        "while the new files are copied"
+                                    } else {
+                                        "all new files copied, before the finish"
                                     }
+                                };
+                                let mine = match n {
+                                    0 => "marked running, no new file copied yet",
+                                    _ => "while the new files are copied",
+                                };
+                                if !first && part != mine {
+                                    std::thread::sleep(Duration::from_millis(1));
                                     continue;
                                 }
-                                let scratch = scratch_dir();
-                                let got = wasp::backup::restore(to, &scratch, secret.as_deref())
-                                    .and_then(|_| {
-                                        let restored = Site::open(&scratch, sealed)?;
-                                        let held =
-                                            restored.items().map(|i| (restored.db.position(), i));
-                                        restored.close()?;
-                                        held
-                                    });
-                                let _ = std::fs::remove_dir_all(&scratch);
-                                seen.push(got.map_err(|e| format!("restore: {e}")));
+                                let got = if n == 2 {
+                                    wasp::backup::verify(to, secret.as_deref())
+                                        .map(|_| None)
+                                        .map_err(|v| format!("--verify: {v}"))
+                                } else {
+                                    let scratch = scratch_dir();
+                                    let got =
+                                        wasp::backup::restore(to, &scratch, secret.as_deref())
+                                            .map_err(|e| format!("restore: {e}"))
+                                            .and_then(|_| {
+                                                let restored = Site::open(&scratch, sealed)?;
+                                                let t = tally(&restored, true);
+                                                restored.close()?;
+                                                t.map(Some)
+                                            });
+                                    let _ = std::fs::remove_dir_all(&scratch);
+                                    got
+                                };
+                                match got {
+                                    Ok(None) => seen.push((part.to_owned(), Err(String::new()))),
+                                    Ok(Some(t)) => seen.push((part.to_owned(), Ok(t))),
+                                    Err(e) => seen.push((part.to_owned(), Err(e))),
+                                }
                             }
                             seen
                         })
@@ -465,65 +619,72 @@ fn race_in(
                     .collect();
                 let pass = site.pass(dir);
                 running.store(false, Ordering::Relaxed);
-                let seen: Vec<_> = readers
+                let seen: Seen = readers
                     .into_iter()
                     .flat_map(|r| r.join().unwrap_or_default())
                     .collect();
                 (pass, seen)
             });
+            took = began.elapsed();
+            *counts
+                .entry(format!("pass {r} took {} ms", took.as_millis()))
+                .or_default() += 1;
+            for (part, got) in seen {
+                let key = match got {
+                    Err(e) if e.is_empty() => format!("--verify clean, begun {part}"),
+                    Ok(t) if t == now || last.as_ref() == Some(&t) => {
+                        format!("restores whole, at a finished pass, begun {part}")
+                    }
+                    Ok(t) => {
+                        let what = format!(
+                            "a restore begun {part} came back at commit {} with {} originals; \
+                             the finished passes are {:?} and {:?}",
+                            t.at,
+                            t.originals,
+                            last.as_ref().map(|l| (l.at, l.originals)),
+                            (now.at, now.originals)
+                        );
+                        if strict {
+                            return Err(what);
+                        }
+                        format!(
+                            "restores that came back short (nex-db, the log's end), begun {part}"
+                        )
+                    }
+                    Err(e) => {
+                        let e = e.replace(&*to.to_string_lossy(), "<backup>");
+                        if e.contains("wasp-verify-") {
+                            // Two opens of a backup in one process in the
+                            // same clock tick take the same temporary
+                            // folder name; `wasp restore --verify` runs one
+                            // per process.
+                            format!(
+                                "--verify refused, its temporary folder's name taken by another \
+                                 open in this process, begun {part}"
+                            )
+                        } else if last.is_none()
+                            && (e.contains("holds no backup") || e.contains("ran to its end"))
+                        {
+                            format!("refused before the first pass finished, begun {part}")
+                        } else {
+                            if strict {
+                                return Err(format!("a restore begun {part} failed: {e}"));
+                            }
+                            format!(
+                                "failed (nex-db, the log's end), begun {part}: {}",
+                                e.chars().take(100).collect::<String>()
+                            )
+                        }
+                    }
+                };
+                *counts.entry(key).or_default() += 1;
+            }
             if !pass.finished {
                 return Err(format!(
                     "pass {r}, with restores beside it, did not finish: {:?}; files: {:?}",
                     pass.made, pass.blobs
                 ));
             }
-            // Beside the pass: a restore that works goes to a finished pass.
-            for s in seen {
-                match s {
-                    Ok((at, held)) => {
-                        let fits = |p: &(u64, BTreeSet<usize>)| at == p.0 && held == p.1;
-                        if fits(&(now, items.clone())) || last.as_ref().is_some_and(fits) {
-                            *counts
-                                .entry(
-                                    "restores beside a pass that went to a finished pass, whole"
-                                        .to_owned(),
-                                )
-                                .or_default() += 1;
-                        } else {
-                            let what = format!(
-                                "a restore beside a pass went to commit {at} holding {} item(s); \
-                                 the finished passes are at {:?} and {now}",
-                                held.len(),
-                                last.as_ref().map(|l| l.0)
-                            );
-                            if strict {
-                                return Err(what);
-                            }
-                            *counts
-                                .entry("restores beside a pass that came back short (nex-db, the log's end)".to_owned())
-                                .or_default() += 1;
-                        }
-                    }
-                    Err(e) => {
-                        let e = e.replace(&*to.to_string_lossy(), "<backup>");
-                        let before_first = last.is_none()
-                            && (e.contains("holds no backup") || e.contains("ran to its end"));
-                        let key = if before_first {
-                            "restores before the first pass finished, refused".to_owned()
-                        } else {
-                            if strict {
-                                return Err(format!("a restore beside a pass failed: {e}"));
-                            }
-                            format!(
-                                "restores beside a pass that failed (nex-db, the log's end): {}",
-                                e.chars().take(90).collect::<String>()
-                            )
-                        };
-                        *counts.entry(key).or_default() += 1;
-                    }
-                }
-            }
-            // After it: the pass and a restore from it are whole.
             wasp::backup::verify(&to, secret.as_deref())
                 .map_err(|e| format!("after pass {r}, --verify refuses the folder: {e}"))?;
             let scratch = scratch_dir();
@@ -531,29 +692,25 @@ fn race_in(
                 wasp::backup::restore(&to, &scratch, secret.as_deref())
                     .map_err(|e| format!("after pass {r}, the folder does not restore: {e}"))?;
                 let restored = Site::open(&scratch, sealed)?;
-                let held = restored.items().map(|i| (restored.db.position(), i));
+                let t = tally(&restored, false);
                 restored.close()?;
-                let (at, held) = held?;
-                if at != now || held != items {
+                let t = t.map_err(|e| format!("after pass {r}, the restore: {e}"))?;
+                if t != now {
                     return Err(format!(
-                        "after pass {r}, the restore went to commit {at} with {} item(s), and the \
-                         pass was at {now} with {}",
-                        held.len(),
-                        items.len()
+                        "after pass {r}, the restore holds {t:?}, and the pass was at {now:?}"
                     ));
                 }
                 Ok(())
             })();
             let _ = std::fs::remove_dir_all(&scratch);
             after?;
-            last = Some((now, items));
+            last = Some(now);
         }
         Ok(())
     })();
     let closed = site.close();
     outcome_of?;
-    closed?;
-    Ok(counts)
+    closed
 }
 
 // ----- the workload ------------------------------------------------------------
@@ -839,9 +996,8 @@ fn body(k: usize) -> String {
     format!("The text of post {k}. ").repeat(40)
 }
 
-/// The rounds of items, the most any workload makes (`race` makes up to
-/// this many; the others four at most).
-const ROUNDS: usize = 40;
+/// The rounds of items, the most any workload makes.
+const ROUNDS: usize = 4;
 
 /// One round: an account, a post and an original, and a line in the audit
 /// file after each.
@@ -1152,8 +1308,35 @@ fn check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
     if !acked.contains(&Ack::Ready) {
         return Ok(());
     }
+    let mut m = Model::of(acked);
+    // With --from old or unreadable, between pass 0's acknowledgement and
+    // the old backup's, the workload takes pass 0's mark away and (for
+    // unreadable) a base file out, each synced in that order. A cut there
+    // with the mark gone leaves the old backup as the workload made it,
+    // even before its acknowledgement: what the folder held at the first
+    // check is kept beside it, for a second crash to find.
+    let old_print = dir.join("outage-old-print");
+    if matches!(from(), OLD | UNREADABLE) && m.old.is_none() {
+        if second {
+            m.old = std::fs::read_to_string(&old_print)
+                .ok()
+                .and_then(|t| t.trim().parse().ok());
+        } else if m.passes.iter().any(|p| p.0 == 0 && p.3 == Some(true))
+            && !dir
+                .join("backup")
+                .join("nex")
+                .join(wasp::backup::GOOD)
+                .exists()
+        {
+            let print = fingerprint(&dir.join("backup").join("nex"));
+            write_synced(&old_print, &format!("{print}\n"))?;
+            m.old = Some(print);
+            outcome(
+                "cut after pass 0, with its mark taken away and the old backup's acknowledgement not given",
+            );
+        }
+    }
     write_synced(&marker, "1\n")?;
-    let m = Model::of(acked);
     let site = Site::open(dir, sealed)?;
     let outcome_of = (|| {
         let now = site.db.position();
@@ -1606,6 +1789,21 @@ fn plant_in(dir: &Path, acked: &[Ack], sealed: bool, what: &str) -> Result<(), S
     };
     let to = dir.join("backup");
     match what {
+        "old-window" => {
+            // A cut after pass 0's acknowledgement with what the workload
+            // does next on the disk and the old backup's acknowledgement
+            // not given (--from old or unreadable, --stop-after at pass 0):
+            // the check must accept it.
+            if !matches!(from(), OLD | UNREADABLE) || m.old.is_some() {
+                return Err(
+                    "--plant old-window needs --from old|unreadable, cut after pass 0".to_owned(),
+                );
+            }
+            remove_synced(&to.join("nex").join(wasp::backup::GOOD))?;
+            if from() == UNREADABLE {
+                break_old(&to.join("nex"))?;
+            }
+        }
         "blob-tmp" => {
             // What a copy into the backup cut short leaves: a file in the
             // copy's `tmp/`.

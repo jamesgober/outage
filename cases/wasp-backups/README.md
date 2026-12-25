@@ -94,15 +94,26 @@ go to that pass once its mark landed.
 
 ## Restores beside a running pass
 
-`race` makes three items, then runs one pass while three other threads
-restore the folder and check it with `--verify` over and over, starting a
-few milliseconds apart; 39 times. Each pass must finish whole, and a restore
-after it go to its commit and hold every item the site holds. A restore
-during the pass that works must go to a finished pass, the last one or this
-one, whole. nex-db 0.9.55 takes no lock when it restores a backup, so a
-restore that reads the log while the pass appends to it can fail or come
-back short at the log's end: those are counted apart, and fail with
-`--strict-race`.
+`race` runs 6 rounds. Each makes an account, 300 originals of 4 to 36
+kilobytes and 120 posts of 24,000 bytes (some megabytes of log), then runs
+one pass while four other threads work on the same folder. One restores
+while the database's backup is written; two restore and one checks with
+`--verify` while the new files are copied. Each pass takes seconds.
+
+- Each pass must finish whole, and a restore after it go to its commit and
+  hold everything the site holds, every original's file whole.
+- A restore during the pass that works must go to a finished pass, the
+  last one or this one, and hold what that one held.
+
+Every restore and check is counted by the part of the pass it began in.
+nex-db 0.9.55 takes no lock when it restores a backup, so a restore that
+reads the log while the pass appends to it can fail or come back short at
+the log's end: those are counted apart, and fail with `--strict-race`.
+
+`--plant old-window`, with `--from old` or `--from unreadable` and
+`--stop-after 9`, puts the folder in the state a cut leaves after pass 0
+when the workload has already taken its mark away (and a base file out)
+but not yet said so: the check must accept it.
 
 ## Running it
 

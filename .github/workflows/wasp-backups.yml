@@ -69,13 +69,20 @@ jobs:
           done
       - name: Restores and checks beside a running pass
         run: |
-          cargo run --release --manifest-path "$CASE" -- race --rounds 39
-          cargo run --release --manifest-path "$CASE" -- race --sealed --rounds 39
+          cargo run --release --manifest-path "$CASE" -- race --rounds 6
+          cargo run --release --manifest-path "$CASE" -- race --sealed --rounds 6
       - name: A restore leaves what a copy cut short left in a store copy
         run: |
           # The check passes only if the restore and --verify leave the file
           # in the store copy's tmp/ where it is.
           cargo run --manifest-path "$CASE" -- dry --plant blob-tmp
+      - name: A cut between pass 0 and the old backup's preparation
+        run: |
+          for from in old unreadable; do
+            for store in "" "--sealed"; do
+              cargo run --manifest-path "$CASE" -- dry $store --from $from --stop-after 9 --plant old-window --twice
+            done
+          done
       - name: The check finds a faulty backup
         run: |
           # A finished mark on a base with a file gone, the folder marked as
