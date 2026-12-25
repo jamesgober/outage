@@ -16,8 +16,8 @@ publish = false
 outage = { path = "../.." }
 # The code this case is about. Cargo.lock pins the commit; to run it against
 # another: `cargo update -p wasp --precise <commit>`.
-wasp = { git = "https://github.com/jamesgober/gateway-io", rev = "a4ccc4759574edc368cee5b335122b0ee255e91c", default-features = false, features = ["store-nex", "mfa"] }
-wasp-core = { git = "https://github.com/jamesgober/gateway-io", rev = "a4ccc4759574edc368cee5b335122b0ee255e91c" }
+wasp = { git = "https://github.com/jamesgober/gateway-io", rev = "7258a40b038260dce14d9994b5036f125dad0e09", default-features = false, features = ["store-nex", "mfa"] }
+wasp-core = { git = "https://github.com/jamesgober/gateway-io", rev = "7258a40b038260dce14d9994b5036f125dad0e09" }
 # Only for `dry --plant`, which writes a record back as a faulty removal
 # would leave it: the same nex-db wasp uses.
 nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.55" }

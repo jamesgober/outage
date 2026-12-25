@@ -68,23 +68,44 @@ jobs:
           cargo run --manifest-path "$CASE" -- dry --sealed --twice
           cargo run --manifest-path "$CASE" -- dry --short --twice
           cargo run --manifest-path "$CASE" -- dry --sealed --short --twice
-      - name: The check finds what a faulty removal leaves
+          cargo run --manifest-path "$CASE" -- dry --sessions --twice
+          cargo run --manifest-path "$CASE" -- dry --sealed --sessions --twice
+      - name: The check finds what a faulty commit leaves
         run: |
-          # Stop 29 is just after the removal returned; stop 28 just before
-          # it, where the check removes the account itself and a second
-          # check follows. Each planted record must fail the check.
-          for what in entry session key; do
-            for at in "--stop-after 29" "--stop-after 28 --twice"; do
-              out=$(cargo run -q --manifest-path "$CASE" -- dry $at --plant "$what" 2>&1) && {
-                echo "::error::a planted $what record ($at) passed the check"
-                exit 1
-              }
-              grep -q "the removal left records behind" <<<"$out" || {
-                echo "::error::a planted $what record ($at) failed for another reason"
-                exit 1
-              }
-            done
-          done
+          # Each line: the stop, what is planted, and the failure the check
+          # must give. A stop at N runs the workload through the step after
+          # mark N. 43: after the removal returned; 42: the removal landed,
+          # its mark not written (the check's own add of the email follows,
+          # then a second check); 36: after the sign-out everywhere. With
+          # --short the removal is 9 and 8; with --sessions 35 and 34, and
+          # the sign-out everywhere 28. A comma stands for a space, and a dot
+          # in the failure for any character.
+          while read -r at what want; do
+            at=${at//,/ }
+            at=${at//=/ }
+            out=$(cargo run -q --manifest-path "$CASE" -- dry $at --plant "$what" 2>&1) && {
+              echo "::error::a planted $what ($at) passed the check"
+              exit 1
+            }
+            grep -q "$want" <<<"$out" || {
+              echo "::error::a planted $what ($at) failed for another reason"
+              exit 1
+            }
+          done <<'PLANTS'
+          --stop-after=43 entry the.removal.left.records.behind
+          --stop-after=43 session the.removal.left.records.behind
+          --stop-after=43 key the.removal.left.records.behind
+          --stop-after=42,--twice entry the.removal.left.records.behind
+          --stop-after=42,--twice session the.removal.left.records.behind
+          --stop-after=42,--twice key the.removal.left.records.behind
+          --short,--stop-after=9 session the.removal.left.records.behind
+          --short,--stop-after=8,--twice key the.removal.left.records.behind
+          --sessions,--stop-after=35 entry the.removal.left.records.behind
+          --stop-after=36,--twice session outlived.its.session
+          --sessions,--stop-after=28,--twice session outlived.its.session
+          --stop-after=36,--twice revive session.5
+          --sessions,--stop-after=28,--twice revive session.5
+          PLANTS
 
   kernel:
     name: Power cuts (${{ matrix.fs }}, ${{ matrix.store }}, ${{ matrix.workload }})
@@ -95,9 +116,10 @@ jobs:
       matrix:
         fs: [ext4, xfs]
         store: [plain, sealed]
-        # The whole workload, and a short one (add, one sign-in, one key,
-        # the removal) that puts most crash points in the removal.
-        workload: [full, removal]
+        # The whole workload, and two short ones: one (add, one sign-in, one
+        # key, the removal) puts most crash points in the removal, the other
+        # (no two-step, no held sign-up) in the commits that end sessions.
+        workload: [full, removal, sessions]
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -126,6 +148,7 @@ jobs:
           [ "${{ matrix.store }}" = sealed ] && sealed="--sealed"
           short=""
           [ "${{ matrix.workload }}" = removal ] && short="--short"
+          [ "${{ matrix.workload }}" = sessions ] && short="--sessions"
           cases/wasp-accounts/target/release/wasp-accounts-case kernel $sealed $short \
             --fs "${{ matrix.fs }}" \
             --work "$RUNNER_TEMP/wasp" \

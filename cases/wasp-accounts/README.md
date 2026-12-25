@@ -27,11 +27,15 @@ cargo run --manifest-path cases/wasp-accounts/Cargo.toml -- dry --sealed
 site were stopped there, and checks that state. `--twice` runs the check a
 second time on what its own writes left. `--short` runs a short workload:
 the add, one sign-in, one key, then the removal, so most crash points fall
-in the removal. `--plant entry|session|key` writes one record of the
-removed account back, as a faulty removal would leave it, and the check
-must fail: after the removal returned (`--stop-after 29`, or 9 with
-`--short`), or after the check's own removal (`--stop-after 28 --twice`,
-or 8 with `--short`).
+in the removal. `--sessions` leaves out two-step and the held sign-up, so
+most fall in the commits that end sessions. `--plant entry|session|key`
+writes one record of the removed account back, as a faulty removal would
+leave it, and the check must fail: after the removal returned
+(`--stop-after 43`; 9 with `--short`, 35 with `--sessions`), or after it
+landed and the check removed and added the email again
+(`--stop-after 42 --twice`; 8 or 34). `revive` opens session 5 again after
+the sign-out everywhere (`--stop-after 36 --twice`; 28 with `--sessions`),
+and a `session` record planted there must fail too. The workflow runs a list of these.
 
 On a real file system over `dm-log-writes` (Linux, root or passwordless
 `sudo`):
@@ -70,7 +74,10 @@ One step after another, each marked before it starts and once it returned:
 6. Two-step sign-in starts, then is confirmed with a code from the app.
 7. Two-step sign-in is turned off.
 8. `two@example.com` signs up and is held until confirmed.
-9. An administrator removes the first account.
+9. It signs in from `10.0.0.4` and signs out with that session's token;
+   signs in from `10.0.0.5` and signs out everywhere; signs in from
+   `10.0.0.6` and is disabled.
+10. An administrator removes the first account.
 
 A remembered device and a reset link store nothing: the site keeps the time
 in the cookie or the link. The case keeps the time in the mark and asks the
@@ -108,6 +115,13 @@ After each crash state, the site opens on what is there, and:
   refused as taken and nothing changes; with the same password it is
   finished, the same account, held, with the member role. Once it
   returned: held, with the member role.
+- **The sessions' end.** A session a landed sign-out, sign-out everywhere
+  or disable ended is neither listed nor taken by its token; one under way
+  ends all of its sessions or none. A disabled account has no session; the
+  check then enables it to go on. Before wasp's sweep runs, a session
+  record outlives its session only while a disable's second commit has not
+  landed (every other commit that ends sessions deletes their records in
+  it); past the sweep, never.
 - **The removal.** Before it returned: the account whole as above, then
   removed again by the check; or gone as a whole. Once it returned: gone.
   Gone means the account doesn't exist, the account list doesn't show it,
