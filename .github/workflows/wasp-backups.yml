@@ -92,6 +92,22 @@ jobs:
             fi
             echo "$out" | grep -q "its mark is gone with the workload not taking it away" || { echo "$out"; exit 1; }
           done
+      - name: A new base cut short, with the finished copy set aside beside it
+        run: |
+          for store in "" "--sealed"; do
+            cargo run --manifest-path "$CASE" -- dry $store --plant aside-cut --twice
+          done
+          # With that copy's mark taken away, or one of its files, the check
+          # must fail.
+          for plant in aside-no-good aside-missing-file; do
+            if out=$(cargo run --manifest-path "$CASE" -- dry --sealed --plant $plant 2>&1); then
+              echo "$out"; echo "the check took $plant"; exit 1
+            fi
+          done
+      - name: The rule for a restore that changed the backup's log
+        run: |
+          cargo run --manifest-path "$CASE" -- log-rule
+          cargo run --manifest-path "$CASE" -- log-rule --sealed
       - name: The check finds a faulty backup
         run: |
           # A finished mark on a base with a file gone, the folder marked as

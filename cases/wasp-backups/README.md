@@ -92,6 +92,27 @@ The check's own writes (the start leg's pass) can be cut by a second power
 cut; the check then runs again on what that left, and a restore may also
 go to that pass once its mark landed.
 
+## Two refusals and a write the check counts
+
+- A pass cut short before it wrote any mark, with the newest finished copy
+  set aside beside it as `nex.<time>.old` (a new base cut short): the
+  restore refuses and names that copy. That's taken only when the refused
+  restore and its check changed nothing, in the backup or the new folder,
+  a copy the message names is that one, and the copy, checked and restored
+  by its path, is whole: at a finished pass's commit, with every item that
+  pass held, every file and the audit file. Any other refusal of a folder
+  with a finished pass fails. `--plant aside-cut` makes that state and must
+  pass; `aside-no-good` and `aside-missing-file` take the copy's mark or
+  one of its files away and must fail.
+- A restore or its check that changes the backup's log (nex-db 0.9.55
+  cuts a torn record off its end) is counted, with the bytes it cut, only
+  with no pass running, each log file afterwards an exact prefix of what
+  it was, the restore point the same, and a copy of the folder as it was
+  restoring to the same database as the folder now. Anything else fails,
+  and with `--read-only-restore` every change does. `log-rule` tries the
+  rule: a torn record's bytes cut off the end are counted; a byte changed
+  in the middle, a longer file and a cut into the last whole record fail.
+
 ## Restores beside a running pass
 
 `race` runs 6 rounds. Each makes an account, 300 originals of 4 to 36
