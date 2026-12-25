@@ -178,14 +178,15 @@ fn dry(args: &[String]) -> Result<(), String> {
                     "reading-left",
                     "running-left",
                     "no-room",
+                    "log-gone",
                 ]
                 .contains(&what.as_str())
                 {
                     return Err(format!(
                         "--plant half-good|missing-file|blob-tmp|old-window|mark-lost|aside-cut|\
                          aside-no-good|aside-missing-file|aside-older|restore-left|\
-                         restore-torn-audit|restore-no-key|restore-half-db|reading-left|running-left|no-room, \
-                         not {what}"
+                         restore-torn-audit|restore-no-key|restore-half-db|reading-left|running-left|no-room|\
+                         log-gone, not {what}"
                     ));
                 }
                 *PLANT.lock().unwrap_or_else(|p| p.into_inner()) = Some(what);
@@ -1506,7 +1507,8 @@ fn check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
             }
             if good_gone {
                 let print = fingerprint(&nex);
-                m.broken = matches!(&m.mark_try, Some(Some(v)) if !nex.join(v).exists());
+                m.broken = matches!(&m.mark_try, Some(Some(v)) if !nex.join(v).exists())
+                    || planted("log-gone");
                 let broken = if m.broken { " broken" } else { "" };
                 write_synced(&old_print, &format!("{print}{broken}\n"))?;
                 m.old = Some(print);
@@ -1837,7 +1839,9 @@ fn restore_leg(
                         );
                         return Ok(());
                     }
-                    return Err("a restore that refused left a database behind".to_owned());
+                    return Err(format!(
+                        "a restore that refused left a database behind: {r}"
+                    ));
                 }
                 if STRICT_RESTORE.load(Ordering::Relaxed)
                     && scratch.read_dir().is_ok_and(|mut d| d.next().is_some())
@@ -1848,6 +1852,12 @@ fn restore_leg(
                             .into_iter()
                             .map(|(n, _)| n)
                             .collect::<Vec<_>>()
+                    ));
+                }
+                if planted("log-gone") && !(r.contains("NEX-1007") || r.contains("damage")) {
+                    return Err(format!(
+                        "a restore of the old backup whose first log file is gone refused \
+                         without naming the damage: {r}"
                     ));
                 }
                 outcome("refused, with no finished pass");
@@ -2868,6 +2878,40 @@ fn plant_in(dir: &Path, acked: &[Ack], sealed: bool, what: &str) -> Result<(), S
                 "running-left" => write_synced(&to.join(wasp::backup::RUNNING), "1\n")?,
                 _ => leave_little_room(dir, &to)?,
             }
+        }
+        "log-gone" => {
+            // With --from old, --stop-after 10: pass 0's mark taken away,
+            // and the first log file of the content store's dump gone from
+            // the old backup, as a trimmed one may be: nex-db restores it,
+            // and the restored database doesn't open. Before any pass a
+            // restore must refuse it, naming the damage, and leave
+            // nothing; after the next passes a new base stands beside it,
+            // set aside untouched, and --verify is clean.
+            if m.old.is_some() || m.mark_try != Some(None) {
+                return Err("--plant log-gone needs --from old --stop-after 10".to_owned());
+            }
+            // Trimmed: the database compacted (its log cut back to a
+            // checkpoint), and its backup made anew from it in place of
+            // pass 0's, holding the same items, with no marks.
+            let site = Site::open(dir, sealed)?;
+            let made = (|| {
+                site.db.compact().map_err(text)?;
+                let nex = to.join("nex");
+                std::fs::remove_dir_all(&nex).map_err(text)?;
+                site.db.backup(&nex).map_err(text)?;
+                Ok::<(), String>(())
+            })();
+            site.close()?;
+            made?;
+            sync_dir(&to);
+            unmark_old(&to, &m, what)?;
+            remove_synced(
+                &to.join("nex")
+                    .join("base")
+                    .join("content")
+                    .join("store.dump")
+                    .join("00000000000000000000.wal"),
+            )?;
         }
         "aside-older" => {
             // With --from aside, after pass 1: the newest finished backup

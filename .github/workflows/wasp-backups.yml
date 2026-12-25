@@ -110,6 +110,13 @@ jobs:
               cargo run --manifest-path "$CASE" -- dry $store --from $1 --stop-after $2 --plant running-left $twice --strict-restore
             done
           done
+          # A trimmed old backup whose content store's first log file is
+          # gone: a restore before any pass must refuse it, naming the
+          # damage, and leave nothing; after the next passes a new base
+          # stands beside it.
+          for store in "" "--sealed"; do
+            cargo run --manifest-path "$CASE" -- dry $store --from old --stop-after 10 --plant log-gone --twice --strict-restore
+          done
           # No room: on a small file system, with a first round whose
           # backup is far larger than what one pass adds.
           cargo build --release --manifest-path "$CASE"

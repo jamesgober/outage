@@ -207,6 +207,14 @@ backup, and before the next pass a restore still goes to pass 0.
   The crash jobs stay strict: one that ends with a running mark, no finished
   mark and the old base fails.
 
+- `log-gone` (`--from old --stop-after 10`): the database compacted, its
+  backup made anew in place of pass 0's (trimmed, its log cut back to a
+  checkpoint) with no marks, and the content store's first log file taken
+  out of it. nex-db restores it, and the restored database doesn't open.
+  Before any pass a restore must refuse it, naming the damage, and leave
+  nothing, never a database that doesn't open; after the next passes a new
+  base stands beside it, set aside untouched, and `--verify` is clean.
+
 After the next pass, the unreadable old backup is taken only set aside
 untouched beside a new base whose `--verify` is clean, or with no plain
 finished mark while `--verify` and a restore both refuse it.
