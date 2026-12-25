@@ -11,9 +11,16 @@
 //! record, and the pass writes on past the cut: the backup reports success
 //! and is damaged from then on.
 //!
-//! The site runs in a child process under `strace`, which holds its write.
-//! A first run without the hold counts the writes into the log per pass,
-//! so the hold falls in the middle of pass 2's.
+//! The site runs in a child process under `strace`, which stops it
+//! (`SIGSTOP`) as it begins a write into the log; a first run without the
+//! stop counts the writes per pass, so the stop falls in the middle of
+//! pass 2's. Everything after goes by what is seen, never by a clock: the
+//! restore, in a child of its own under `strace`, is seen waiting when it
+//! first finds the folder's lock taken, and seen ending when it exits.
+//! Twice: once the pass goes on as soon as the restore is seen waiting
+//! (the restore must then be let in and be whole), once the pass stays
+//! stopped until the restore ends (it must refuse). A wait that runs past
+//! a generous limit is said apart: the test proves nothing then.
 
 use std::{
     io::{Seek, SeekFrom, Write},
@@ -27,8 +34,16 @@ use super::{RACE_POSTS, Site, new_secret, race_round, restore_whole, tally, text
 /// The passes the site makes: 0 and 1 before the hold, 2 held, 3 after.
 const PASSES: usize = 4;
 
-/// How long the write is held, in milliseconds.
-const HOLD_MS: u64 = 20_000;
+/// The most any one step is waited for before the test gives up, saying
+/// it proves nothing: far past anything a pass or a restore takes.
+const FAILSAFE: Duration = Duration::from_secs(900);
+
+/// Written by the site when pass 2 has returned.
+const PASS2_ENDED: &str = "pass2-ended";
+
+/// In the site's folder while the restore beside the held pass runs: the
+/// site begins pass 3 only once it is gone, so the pass is not skipped.
+const RESTORING: &str = "restore-beside-running";
 
 /// The record cut short, as a restore reading during the write sees it.
 const IN_FLIGHT: u64 = 100;
@@ -53,18 +68,29 @@ pub(super) fn site(args: &[String]) -> Result<(), String> {
     let outcome = (|| {
         for r in 0..PASSES {
             race_round(&site, r)?;
-            if r == 2 {
-                std::fs::write(dir.join("pass2-begun"), b"").map_err(text)?;
+            let waiting = Instant::now();
+            while r >= 3 && dir.join(RESTORING).exists() {
+                if waiting.elapsed() > FAILSAFE {
+                    return Err(format!(
+                        "the restore beside pass 2 still running before pass {r}"
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
             let _ = std::fs::File::open(segment(&dir));
+            let began = Instant::now();
             let pass = site.pass(&dir);
+            let took = began.elapsed().as_millis();
+            if r == 2 {
+                std::fs::write(dir.join(PASS2_ENDED), b"").map_err(text)?;
+            }
             let posts = tally(&site, true)?.posts;
             let (incremental, aside) = match &pass.made {
                 Ok(m) => (m.incremental, m.set_aside.is_some()),
                 Err(_) => (false, false),
             };
             said.push(format!(
-                "pass {r} finished={} incremental={incremental} set_aside={aside} posts={posts} made={:?}",
+                "pass {r} finished={} incremental={incremental} set_aside={aside} posts={posts} took_ms={took} made={:?}",
                 pass.finished,
                 pass.made.as_ref().map(|_| ()).map_err(|e| e.chars().take(300).collect::<String>())
             ));
@@ -95,9 +121,8 @@ pub(super) fn site(args: &[String]) -> Result<(), String> {
     closed
 }
 
-/// Runs the site in a child under `strace`, holding its `when`-th write
-/// into the backup's log segment (none with `when` 0), and returns the
-/// child and where its trace goes.
+/// Runs the site in a child under `strace`, stopping it as it begins its
+/// `when`-th write into the backup's log segment (never with `when` 0).
 fn spawn_site(dir: &Path, sealed: bool, when: u64) -> Result<std::process::Child, String> {
     let me = std::env::current_exe().map_err(text)?;
     let mut cmd = Command::new("strace");
@@ -109,10 +134,8 @@ fn spawn_site(dir: &Path, sealed: bool, when: u64) -> Result<std::process::Child
         .arg("-e")
         .arg("trace=openat,pwrite64");
     if when > 0 {
-        cmd.arg("-e").arg(format!(
-            "inject=pwrite64:delay_exit={}:when={when}",
-            HOLD_MS * 1000
-        ));
+        cmd.arg("-e")
+            .arg(format!("inject=pwrite64:signal=SIGSTOP:when={when}"));
     }
     cmd.arg(&me).arg("held-site").arg(dir);
     if sealed {
@@ -149,6 +172,22 @@ fn fresh(dir: &Path, sealed: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// How the stopped pass and the restore beside it are ordered.
+#[derive(Clone, Copy, PartialEq)]
+enum Order {
+    /// The pass goes on once the restore is seen waiting.
+    Waits,
+    /// The pass stays stopped until the restore ends.
+    Refuses,
+}
+
+/// Why one order failed: wasp, or a step that ran past [`FAILSAFE`], which
+/// proves nothing.
+enum Failed {
+    Wasp(String),
+    Nothing(String),
+}
+
 /// `held [--sealed] [DIR]`.
 pub(super) fn held(args: &[String]) -> Result<(), String> {
     let sealed = args.iter().any(|a| a == "--sealed");
@@ -161,15 +200,14 @@ pub(super) fn held(args: &[String]) -> Result<(), String> {
     } else {
         std::env::current_dir().map_err(text)?.join(root)
     };
-    let store = if sealed { "sealed" } else { "plain" };
 
-    // The writes per pass, without a hold.
+    // The writes per pass, without a stop.
     let probe = root.join("probe");
     fresh(&probe, sealed)?;
     let status = spawn_site(&probe, sealed, 0)?.wait().map_err(text)?;
     if !status.success() {
         return Err(format!(
-            "the site without a hold failed ({status}): {}",
+            "the site without a stop failed ({status}): {}",
             result_of(&probe)
         ));
     }
@@ -180,67 +218,231 @@ pub(super) fn held(args: &[String]) -> Result<(), String> {
         ));
     }
     let when = per[0] + per[1] + per[2] / 2;
+    let (mut wasp, mut nothing) = (Vec::new(), Vec::new());
+    for order in [Order::Waits, Order::Refuses] {
+        match held_once(&root, sealed, when, &per, order) {
+            Ok(()) => {}
+            Err(Failed::Wasp(e)) => wasp.push(e),
+            Err(Failed::Nothing(e)) => nothing.push(e),
+        }
+    }
+    if wasp.is_empty() && nothing.is_empty() {
+        let _ = std::fs::remove_dir_all(&root);
+        return Ok(());
+    }
+    let kept = format!("(the folders are kept in {})", root.display());
+    if wasp.is_empty() {
+        eprintln!(
+            "held: the test timed out and proves nothing:\n{}\n{kept}",
+            nothing.join("\n")
+        );
+        std::process::exit(2);
+    }
+    wasp.extend(
+        nothing
+            .into_iter()
+            .map(|e| format!("(and, proving nothing) {e}")),
+    );
+    Err(format!("{}\n{kept}", wasp.join("\n")))
+}
 
-    // The hold, and a restore beside it.
-    let dir = root.join("held");
-    fresh(&dir, sealed)?;
-    let child = spawn_site(&dir, sealed, when)?;
+/// Waits for `seen` to hold, giving up after [`FAILSAFE`] with `what`.
+fn until(what: &str, mut seen: impl FnMut() -> bool) -> Result<(), Failed> {
     let began = Instant::now();
-    while !dir.join("pass2-begun").exists() {
-        if began.elapsed() > Duration::from_secs(600) {
-            return Err("pass 2 never began".to_owned());
+    while !seen() {
+        if began.elapsed() > FAILSAFE {
+            return Err(Failed::Nothing(format!(
+                "{what}, not seen after {} s",
+                FAILSAFE.as_secs()
+            )));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    std::thread::sleep(Duration::from_millis(HOLD_MS / 4));
+    Ok(())
+}
+
+fn exited(child: &mut std::process::Child) -> bool {
+    child.try_wait().ok().flatten().is_some()
+}
+
+/// One order: the site stopped as it begins write `when` into the log,
+/// the record before it cut short by [`IN_FLIGHT`] bytes, and a restore
+/// begun beside it.
+fn held_once(
+    root: &Path,
+    sealed: bool,
+    when: u64,
+    per: &[u64],
+    order: Order,
+) -> Result<(), Failed> {
+    let fault = Failed::Wasp;
+    let store = if sealed { "sealed" } else { "plain" };
+    let name = if order == Order::Waits {
+        "waits"
+    } else {
+        "refuses"
+    };
+    let dir = root.join(format!("held-{name}"));
+    fresh(&dir, sealed).map_err(fault)?;
+    // Pass 3 waits for this to go: the restore beside pass 2 has ended.
+    std::fs::write(dir.join(RESTORING), b"").map_err(|e| fault(text(e)))?;
+    let mut site_child = spawn_site(&dir, sealed, when).map_err(fault)?;
+    let trace = dir.join("site.strace");
+    let mut stopped = String::new();
+    until("the site stopped in pass 2", || {
+        let t = std::fs::read_to_string(&trace).unwrap_or_default();
+        if let Some(line) = t.lines().find(|l| l.contains("SIGSTOP")) {
+            stopped = line.split_whitespace().next().unwrap_or("").to_owned();
+        }
+        !stopped.is_empty() || exited(&mut site_child)
+    })?;
+    if stopped.is_empty() {
+        return Err(fault(format!(
+            "the site ended without being stopped in pass 2: {}",
+            result_of(&dir)
+        )));
+    }
+    let go_on = |pid: &str| {
+        let _ = Command::new("kill").arg("-CONT").arg(pid).status();
+    };
+
     let seg = segment(&dir);
-    let whole = std::fs::read(&seg).map_err(text)?;
+    let whole = std::fs::read(&seg).map_err(|e| fault(text(e)))?;
     let part = whole.len() as u64 - IN_FLIGHT;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .open(&seg)
-        .map_err(text)?;
-    file.set_len(part).map_err(text)?;
-    let (from, into, secret) = (
-        dir.join("backup"),
-        dir.join("restored-beside"),
-        sealed.then(|| dir.join("gate.key")),
-    );
-    let restoring =
-        std::thread::spawn(move || restore_whole(&from, &into, secret.as_deref()).map(|_| ()));
-    std::thread::sleep(Duration::from_millis(2000));
-    let seen = std::fs::metadata(&seg).map(|m| m.len()).unwrap_or(0);
-    let ended_early = restoring.is_finished();
-    file.seek(SeekFrom::Start(part)).map_err(text)?;
-    file.write_all(&whole[part as usize..]).map_err(text)?;
-    file.sync_all().map_err(text)?;
+        .map_err(|e| fault(text(e)))?;
+    file.set_len(part).map_err(|e| fault(text(e)))?;
+    let put_back = |file: &mut std::fs::File| -> Result<(), Failed> {
+        file.seek(SeekFrom::Start(part))
+            .map_err(|e| fault(text(e)))?;
+        file.write_all(&whole[part as usize..])
+            .map_err(|e| fault(text(e)))?;
+        file.sync_all().map_err(|e| fault(text(e)))
+    };
+
+    // The restore, in a child under strace: seen waiting when it first
+    // finds the folder's lock taken.
+    let me = std::env::current_exe().map_err(|e| fault(text(e)))?;
+    let rtrace = dir.join("restore.strace");
+    let mut cmd = Command::new("strace");
+    cmd.arg("-f")
+        .arg("-o")
+        .arg(&rtrace)
+        .arg("-P")
+        .arg(dir.join("backup").join(wasp::backup::LOCK))
+        .arg("-e")
+        .arg("trace=flock")
+        .arg(&me)
+        .arg("held-restore")
+        .arg(&dir)
+        .stdout(std::process::Stdio::null());
+    if sealed {
+        cmd.arg("--sealed");
+    }
+    let mut restore_child = cmd
+        .spawn()
+        .map_err(|e| fault(format!("strace could not be started: {e}")))?;
+    let waiting = |t: &Path| {
+        std::fs::read_to_string(t)
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.contains("flock(") && (l.contains("EWOULDBLOCK") || l.contains("EAGAIN")))
+    };
+    let mut ended_early = false;
+    let seen_wait = until("the restore waiting or ending", || {
+        if waiting(&rtrace) {
+            return true;
+        }
+        ended_early = exited(&mut restore_child);
+        ended_early
+    });
+    if let Err(e) = seen_wait {
+        go_on(&stopped);
+        let _ = restore_child.kill();
+        let _ = site_child.kill();
+        return Err(e);
+    }
+    let mut seen = std::fs::metadata(&seg).map(|m| m.len()).unwrap_or(0);
+    let mut pass_ended_first = false;
+    let restore_end = |child: &mut std::process::Child, ended: &mut bool| {
+        until("the restore ending", || {
+            let done = exited(child);
+            if done {
+                *ended = dir.join(PASS2_ENDED).exists();
+            }
+            done
+        })
+    };
+    let finished = if order == Order::Waits || ended_early {
+        put_back(&mut file)?;
+        go_on(&stopped);
+        restore_end(&mut restore_child, &mut pass_ended_first)
+    } else {
+        let r = restore_end(&mut restore_child, &mut pass_ended_first);
+        seen = seen.min(std::fs::metadata(&seg).map(|m| m.len()).unwrap_or(0));
+        put_back(&mut file)?;
+        go_on(&stopped);
+        r
+    };
     drop(file);
-    let restore = restoring
-        .join()
-        .map_err(|_| "the restore beside the held pass panicked".to_owned())?;
-    let status = child.wait_with_output().map_err(text)?.status;
+    let _ = std::fs::remove_file(dir.join(RESTORING));
+    if let Err(e) = finished {
+        let _ = restore_child.kill();
+        let _ = site_child.kill();
+        return Err(e);
+    }
+    until("the site ending", || exited(&mut site_child))?;
+    let status = site_child.wait().map_err(|e| fault(text(e)))?;
     let site = result_of(&dir);
-    let held = std::fs::read_to_string(dir.join("site.strace"))
-        .unwrap_or_default()
-        .contains("DELAYED");
+    let restored = std::fs::read_to_string(dir.join("restore-result"))
+        .unwrap_or_else(|_| "(nothing)".to_owned());
+    let left = dir
+        .join("restored-held")
+        .read_dir()
+        .is_ok_and(|mut d| d.next().is_some());
 
     let mut wrong = Vec::new();
-    if !held {
-        wrong.push("the pass was never held (no write delayed in the trace)".to_owned());
-    }
     if seen < part {
         wrong.push(format!(
             "the restore cut the record in flight: the log's segment went from {part} to {seen} bytes"
         ));
     }
-    match &restore {
-        Ok(()) if ended_early => wrong.push(
-            "the restore ended while the pass was held: it read a backup a pass was writing"
-                .to_owned(),
-        ),
-        Ok(()) => {}
-        Err(e) if e.contains("NEX-1006") || e.contains("ocked") || e.contains("busy") => {}
-        Err(e) => wrong.push(format!("the restore beside the held pass failed: {e}")),
+    if ended_early {
+        wrong.push(format!(
+            "the restore ended while the pass was stopped, never waiting for it: {restored}"
+        ));
+    }
+    let refused_late = restored.starts_with("refused:") && restored.contains("still after");
+    match order {
+        _ if ended_early => {}
+        Order::Waits => {
+            let posts = RACE_POSTS * 3;
+            if refused_late && !pass_ended_first {
+                return Err(Failed::Nothing(format!(
+                    "held ({store}, waits): the rest of pass 2 outlasted the restore's wait on \
+                     this machine, so the restore refused before the pass ended: {restored}"
+                )));
+            }
+            if restored != format!("posts={posts}") {
+                wrong.push(format!(
+                    "the restore let go on once the pass ended is not whole at pass 2 ({posts} \
+                     posts): {restored}"
+                ));
+            }
+        }
+        Order::Refuses => {
+            if !refused_late {
+                wrong.push(format!(
+                    "the restore beside a pass stopped until it ended did not refuse, saying it \
+                     waited: {restored}"
+                ));
+            }
+            if left {
+                wrong.push("the restore that refused left something in its folder".to_owned());
+            }
+        }
     }
     if !status.success() {
         wrong.push(format!("the site failed ({status})"));
@@ -266,25 +468,24 @@ pub(super) fn held(args: &[String]) -> Result<(), String> {
         wrong.push(format!("the folder does not restore whole ({posts} posts)"));
     }
     let said = format!(
-        "held ({store}): pass 2 held after write {when} of its log ({per:?} per pass), a restore begun \
-         beside it with the record's last {IN_FLIGHT} bytes not yet written"
+        "held ({store}, {name}): pass 2 stopped before write {when} of its log ({per:?} per \
+         pass), a restore begun beside it with the record's last {IN_FLIGHT} bytes not yet written"
     );
     if wrong.is_empty() {
         println!(
             "{said}; the restore {}, nothing was cut, and the passes after it are whole",
-            match &restore {
-                Ok(()) => "waited for the pass".to_owned(),
-                Err(e) => format!("refused: {}", e.chars().take(120).collect::<String>()),
+            if order == Order::Waits {
+                "waited for the pass and is whole".to_owned()
+            } else {
+                restored.chars().take(170).collect::<String>()
             }
         );
-        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     } else {
-        Err(format!(
-            "{said}; it failed:\n  {}\nwhat the site said:\n{site}\n(the folders are kept in {})",
-            wrong.join("\n  "),
-            root.display()
-        ))
+        Err(fault(format!(
+            "{said}; it failed:\n  {}\nwhat the site said:\n{site}",
+            wrong.join("\n  ")
+        )))
     }
 }
 
@@ -317,11 +518,22 @@ fn failures() -> u64 {
         .map_or(0, |(_, v)| *v)
 }
 
-/// A pass that found a restore reading the folder and did nothing.
+/// A pass that found a restore or a check reading the folder and did
+/// nothing, said so.
 fn skipped(pass: &wasp::backup::Pass) -> bool {
-    !pass.finished
+    pass.skipped
+        && !pass.finished
         && matches!(&pass.made, Err(e)
-            if e.contains("restore") && (e.contains("lock") || e.contains("skipped") || e.contains("busy")))
+            if e.contains("is being read by a restore or a check") && e.contains("this pass is skipped"))
+}
+
+/// The prints of the folder's files, its lock file left out: a pass may
+/// make that, and nothing else, while a restore reads.
+fn prints_but_lock(to: &Path) -> std::collections::BTreeMap<String, u64> {
+    super::all_prints(to)
+        .into_iter()
+        .filter(|(f, _)| !f.ends_with(wasp::backup::LOCK))
+        .collect()
 }
 
 /// `held --restore [--sealed] [DIR]`: a restore stopped (SIGSTOP from
@@ -388,12 +600,16 @@ pub(super) fn held_restore(args: &[String]) -> Result<(), String> {
             if let Some(line) = t.lines().find(|l| l.contains("SIGSTOP")) {
                 break line.split_whitespace().next().unwrap_or("").to_owned();
             }
-            if began.elapsed() > Duration::from_secs(120) {
-                return Err("the restore never reached its first read of the log".to_owned());
+            if began.elapsed() > FAILSAFE {
+                eprintln!(
+                    "held --restore: the test timed out and proves nothing: the restore never \
+                     reached its first read of the log"
+                );
+                std::process::exit(2);
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        let before = super::all_prints(&to);
+        let before = prints_but_lock(&to);
         let failed_before = failures();
         for (k, r) in (2..5).enumerate() {
             race_round(&site, r)?;
@@ -405,25 +621,31 @@ pub(super) fn held_restore(args: &[String]) -> Result<(), String> {
                 skipped(&p),
                 p.made.as_ref().map(|_| ())
             ));
-            if !skipped(&p) {
-                wrong.push(format!(
-                    "pass {r} was not skipped beside the stopped restore"
-                ));
-            }
             let counted = now > failed_before;
-            if k < 2 && counted {
-                wrong.push(format!(
-                    "pass {r}, skipped number {}, counted as a failure",
-                    k + 1
-                ));
-            }
-            if k == 2 && !counted {
-                wrong.push(format!(
-                    "pass {r}, skipped the third time, was not counted as a failure"
-                ));
+            if k < 2 {
+                if !skipped(&p) {
+                    wrong.push(format!(
+                        "pass {r} was not skipped beside the stopped restore"
+                    ));
+                }
+                if counted {
+                    wrong.push(format!(
+                        "pass {r}, skipped number {}, counted as a failure",
+                        k + 1
+                    ));
+                }
+            } else {
+                let said_so =
+                    matches!(&p.made, Err(e) if e.contains("3 backup passes in a row skipped"));
+                if p.skipped || p.finished || !said_so || now != failed_before + 1 {
+                    wrong.push(format!(
+                        "pass {r}, the third in a row beside the restore, was not a failure counted \
+                         once and said as 3 passes in a row skipped"
+                    ));
+                }
             }
         }
-        let after = super::all_prints(&to);
+        let after = prints_but_lock(&to);
         if after != before {
             let changed: Vec<&String> = after
                 .iter()
@@ -433,7 +655,7 @@ pub(super) fn held_restore(args: &[String]) -> Result<(), String> {
                 .take(12)
                 .collect();
             wrong.push(format!(
-                "a skipped pass changed the backup folder: {changed:?}"
+                "a pass beside the restore changed the backup folder (its lock file aside): {changed:?}"
             ));
         }
         Command::new("kill")
@@ -480,7 +702,8 @@ pub(super) fn held_restore(args: &[String]) -> Result<(), String> {
     );
     if wrong.is_empty() {
         println!(
-            "{what}; skipped, the third counted, the restore whole, the pass after it as usual"
+            "{what}; two skipped, the third a failure said as such, nothing changed, the restore \
+             whole, the pass after it as usual"
         );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

@@ -168,30 +168,48 @@ while the database's backup is written; two restore and one checks with
   last one or this one, and hold what that one held.
 
 Every restore and check is counted by the part of the pass it began in.
-nex-db 0.9.55 takes no lock when it restores a backup, so a restore that
-reads the log while the pass appends to it can fail or come back short at
-the log's end: those are counted apart, and fail with `--strict-race`.
+A pass takes the folder's lock (`BACKUP-LOCK`) before it writes its running
+mark, and a restore or check takes it too: one begun while a pass writes
+waits for it up to 30 s, then refuses, and a pass begun while a restore or
+check reads is skipped, the next one trying again. Readers begin only once
+their part of the pass has begun, so they wait rather than have the pass
+skipped; a skipped pass and a refusal after 30 s are counted apart and
+printed. A restore that fails or comes back short at the log's end, which
+nex-db 0.9.55 alone allowed, fails with `--strict-race`.
 
 Such a restore can do worse: open the log while a record is part written,
 cut that record off, and leave the pass to write on past the cut. The pass
 reports success; from then on the backup neither restores nor takes the
 next pass, which puts it aside as `nex.<time>.unreadable` and begins a new
 base. Chance finds that rarely, so `held` forces it every time. `strace`
-holds pass 2 right after one of its writes into the backup's log (a first
-run without the hold counts the writes, so the hold falls in the middle of
-the pass). While it is held, the record's last 100 bytes are taken off, as a
-restore reading during that write sees it, and a restore begins. It must
-wait for the pass or refuse, cutting nothing; the bytes go back, the pass
-goes on, and passes 2 and 3 must add to the backup as usual, with
-`--verify` clean and the folder restoring whole. nex-db 0.9.55 fails it
-(the restore cuts the record, and pass 3 begins a new base); with nex-db
-0.9.56's lock the restore waits.
+stops pass 2 (`SIGSTOP`) as it begins one of its writes into the backup's
+log (a first run without the stop counts the writes, so the stop falls in
+the middle of the pass). While it is stopped, the record's last 100 bytes
+are taken off, as a restore reading during that write sees it, and a
+restore begins in a process of its own, also under `strace`. Nothing after
+goes by a clock: the restore is seen waiting when it first finds the
+folder's lock taken, and seen ending when it exits. It is done twice. Once
+the pass goes on as soon as the restore is seen waiting, and the restore
+must be let in when the pass ends and be whole at pass 2. Once the pass
+stays stopped until the restore ends, and the restore must refuse, saying
+it waited, its folder left empty. Either way nothing may be cut, the bytes
+go back before the pass goes on, pass 3 begins only once the restore has
+ended, and passes 2 and 3 must add to the backup as usual, with `--verify`
+clean and the folder restoring whole. Without a lock the restore never
+waits: it cuts the record, and pass 3 begins a new base. A step not seen
+within 15 minutes ends the test with exit code 2, saying it proves
+nothing; so does a restore let go on that still refused because the rest
+of the pass outlasted its wait.
 
 `held --restore` stops a restore (`SIGSTOP` from `strace`) at its first read
-of the log and runs three passes beside it. Each must be skipped, changing
-nothing in the folder; only the third counts as a failure. Then the restore
-goes on and must be whole, and the next pass adds to the backup as usual,
-the failures back at 0. Both need `strace` and run on Linux.
+of the log and runs three passes beside it. The first two must be skipped
+(`Pass.skipped`, saying the folder is being read by a restore or a check)
+and not counted; the third is a failure, counted once and said as three
+passes in a row skipped. None may change anything in the folder, its
+running mark included; the lock file is the one file a pass may make. Then
+the restore goes on and must be whole, and the next pass adds to the
+backup as usual, the failures back at 0. Both need `strace` and run on
+Linux.
 
 `--plant aside-unreadable` leaves a new base cut short beside the only
 finished copy, set aside as `nex.100.unreadable` with its log damaged in the

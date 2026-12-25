@@ -617,17 +617,17 @@ fn race_in(
             let running = AtomicBool::new(true);
             let began = std::time::Instant::now();
             type Seen = Vec<(String, Result<Tally, String>)>;
-            let (pass, seen) = std::thread::scope(|scope| {
+            let (pass, seen, skipped) = std::thread::scope(|scope| {
                 // Reader 0 restores while the database's backup is written
                 // (marked running, no new file copied yet); readers 1 and 3
                 // restore and reader 2 checks with --verify while the new
-                // files are copied. Each waits for its part, so
-                // its tries land there; in the first pass, which has
-                // nothing finished to restore, all of them try throughout.
+                // files are copied. Each waits for its part, so its tries
+                // land there, the first pass's too: a pass takes the
+                // folder's lock before it writes its running mark, so a
+                // reader begun before it would only have the pass skipped.
                 let readers: Vec<_> = (0..if no_readers { 0 } else { 4u32 })
                     .map(|n| {
                         let (running, to, secret) = (&running, &to, &secret);
-                        let first = r == 0;
                         scope.spawn(move || {
                             std::thread::sleep(Duration::from_millis(u64::from(n) * 2));
                             let mut seen: Seen = Vec::new();
@@ -648,7 +648,7 @@ fn race_in(
                                     0 => "marked running, no new file copied yet",
                                     _ => "while the new files are copied",
                                 };
-                                if !first && part != mine {
+                                if part != mine {
                                     std::thread::sleep(Duration::from_millis(1));
                                     continue;
                                 }
@@ -688,16 +688,32 @@ fn race_in(
                     })
                     .collect();
                 say(format!("round {r} pass begins"));
-                let pass = site.pass(dir);
-                say(format!("round {r} pass ends: finished {}", pass.finished));
+                let mut pass = site.pass(dir);
+                // A pass that finds a restore or check reading the folder
+                // is skipped; the next one tries again.
+                let mut skipped = 0;
+                while pass.skipped && skipped < 2 {
+                    skipped += 1;
+                    std::thread::sleep(Duration::from_millis(200));
+                    pass = site.pass(dir);
+                }
+                say(format!(
+                    "round {r} pass ends: finished {}, after {skipped} skipped",
+                    pass.finished
+                ));
                 running.store(false, Ordering::Relaxed);
                 let seen: Seen = readers
                     .into_iter()
                     .flat_map(|r| r.join().unwrap_or_default())
                     .collect();
-                (pass, seen)
+                (pass, seen, skipped)
             });
             took = began.elapsed();
+            if skipped > 0 {
+                *counts
+                    .entry("passes skipped while a restore or check read the folder".to_owned())
+                    .or_default() += skipped;
+            }
             *counts
                 .entry(format!("pass {r} took {} ms", took.as_millis()))
                 .or_default() += 1;
@@ -733,6 +749,12 @@ fn race_in(
                             format!(
                                 "--verify refused, its temporary folder's name taken by another \
                                  open in this process, begun {part}"
+                            )
+                        } else if e.contains("a backup pass is writing")
+                            && e.contains("still after")
+                        {
+                            format!(
+                                "refused, a pass writing the folder for over 30 s, begun {part}"
                             )
                         } else if last.is_none()
                             && (e.contains("holds no backup") || e.contains("ran to its end"))
@@ -2995,6 +3017,12 @@ fn plant_in(dir: &Path, acked: &[Ack], sealed: bool, what: &str) -> Result<(), S
             // change nothing, and name that copy.
             let nex = to.join("nex");
             let old = to.join(UNREADABLE_ASIDE);
+            if old.exists() {
+                return Err(
+                    "--plant aside-unreadable needs a start with no copy set aside (not --from aside)"
+                        .to_owned(),
+                );
+            }
             std::fs::rename(&nex, &old).map_err(text)?;
             sync_dir(&to);
             copy_dir_synced(&old, &nex)?;
@@ -3016,6 +3044,11 @@ fn plant_in(dir: &Path, acked: &[Ack], sealed: bool, what: &str) -> Result<(), S
             // mark taken away, or one of its files, it must fail.
             let nex = to.join("nex");
             let old = to.join("nex.100.old");
+            if old.exists() {
+                return Err(format!(
+                    "--plant {what} needs a start with no copy set aside (not --from aside)"
+                ));
+            }
             std::fs::rename(&nex, &old).map_err(text)?;
             sync_dir(&to);
             copy_dir_synced(&old, &nex)?;

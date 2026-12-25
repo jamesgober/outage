@@ -69,19 +69,24 @@ jobs:
           done
       - name: Restores and checks beside a running pass
         run: |
-          cargo run --release --manifest-path "$CASE" -- race --rounds 6
-          cargo run --release --manifest-path "$CASE" -- race --sealed --rounds 6
+          # With the backup folder's lock, a restore that fails or comes
+          # back short at the log's end fails the step; skipped passes and
+          # refusals after 30 s are counted apart.
+          cargo run --release --manifest-path "$CASE" -- race --rounds 6 --strict-race
+          cargo run --release --manifest-path "$CASE" -- race --sealed --rounds 6 --strict-race
       - name: A restore beside a held pass, passes beside a held restore
         run: |
-          # strace holds a pass right after it wrote part of a record into
-          # the backup's log while a restore begins (it must wait or refuse,
-          # cutting nothing), then stops a restore at its first read while
-          # three passes run (skipped, the third counted as a failure).
+          # strace stops a pass as it writes into the backup's log while a
+          # restore begins: let go once the restore is seen waiting, the
+          # restore must be whole; kept stopped until the restore ends, it
+          # must refuse; nothing cut either way. Then strace stops a restore
+          # at its first read while three passes run (two skipped, the third
+          # a failure, none changing the folder). Exit code 2 means a step
+          # timed out and the test proves nothing.
           sudo apt-get install -y strace >/dev/null
-          cargo build --release --manifest-path "$CASE"
           for store in "" "--sealed"; do
-            cases/wasp-backups/target/release/wasp-backups-case held $store
-            cases/wasp-backups/target/release/wasp-backups-case held --restore $store
+            cargo run --release --manifest-path "$CASE" -- held $store
+            cargo run --release --manifest-path "$CASE" -- held --restore $store
           done
       - name: A restore leaves what a copy cut short left in a store copy
         run: |
