@@ -24,9 +24,9 @@ How the folder starts (`--from`):
   differs). Then a round and the first pass that finds it.
 - `unreadable`: the same, with one of the backup's base files taken out:
   nex-db can't read it and says so as a file it can't read, not as damage
-  (the workload checks that). The first pass after it fails reading it and
-  leaves it; the second puts it aside as `nex.<time>.unreadable` and
-  begins a new base.
+  (the workload checks that). wasp counts a file missing from a backup as
+  damage, so the first pass after it puts it aside as
+  `nex.<time>.unreadable` and begins a new base.
 - `aside`: a round and a pass, then five copies of its backup set aside:
   `nex.100.old` with its finished mark (whole), `nex.200.old` noted as
   finished but not known to be whole, and `nex.300.old` to `nex.500.old`

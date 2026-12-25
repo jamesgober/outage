@@ -1160,13 +1160,17 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(), String
                 },
             )?;
             round(&site, dir, acks, &mut made)?;
-            if from() == UNREADABLE {
-                // The first read fails and leaves it; the second puts it
-                // aside and begins a new base.
-                pass(&site, dir, acks, 1, made, false)?;
-                pass(&site, dir, acks, 2, made, true)?;
-            } else {
-                pass(&site, dir, acks, 1, made, true)?;
+            // The unreadable one is damaged as nex-db sees it: the first
+            // read puts it aside at once and begins a new base.
+            pass(&site, dir, acks, 1, made, true)?;
+            if from() == UNREADABLE
+                && !to.read_dir().map_err(text)?.any(|e| {
+                    e.is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".unreadable"))
+                })
+            {
+                return Err(
+                    "pass 1 finished without putting the unreadable backup aside".to_owned(),
+                );
             }
         }
         ASIDE => {
