@@ -173,13 +173,14 @@ fn dry(args: &[String]) -> Result<(), String> {
                     "restore-torn-audit",
                     "restore-no-key",
                     "restore-half-db",
+                    "reading-left",
                 ]
                 .contains(&what.as_str())
                 {
                     return Err(format!(
                         "--plant half-good|missing-file|blob-tmp|old-window|mark-lost|aside-cut|\
                          aside-no-good|aside-missing-file|aside-older|restore-left|\
-                         restore-torn-audit|restore-no-key|restore-half-db, not {what}"
+                         restore-torn-audit|restore-no-key|restore-half-db|reading-left, not {what}"
                     ));
                 }
                 *PLANT.lock().unwrap_or_else(|p| p.into_inner()) = Some(what);
@@ -2668,6 +2669,30 @@ fn plant_in(dir: &Path, acked: &[Ack], sealed: bool, what: &str) -> Result<(), S
                 break_old(&to.join("nex"), &victim)?;
             }
         }
+        "reading-left" => {
+            // With --from unreadable, --stop-after 11: pass 0's mark and the
+            // base file out, as the workload said, and the folder a first
+            // read restores into left beside them, as a stop while reading
+            // leaves it. The next pass must not take the old backup as
+            // read: --verify after it must be clean.
+            let Some(Some(victim)) = m.mark_try.clone().filter(|_| m.base_try) else {
+                return Err(
+                    "--plant reading-left needs --from unreadable cut taking a base file out"
+                        .to_owned(),
+                );
+            };
+            let nex = to.join("nex");
+            let good = nex.join(wasp::backup::GOOD);
+            if good.exists() {
+                remove_synced(&good)?;
+            }
+            if nex.join(&victim).exists() {
+                break_old(&nex, &victim)?;
+            }
+            let reading = to.join("nex.reading");
+            std::fs::create_dir_all(reading.join("log")).map_err(text)?;
+            write_synced(&reading.join("log").join("part"), "part of a read")?;
+        }
         "aside-older" => {
             // With --from aside, after pass 1: the newest finished backup
             // gone, a new base cut short in its place, and only the older
@@ -2750,7 +2775,14 @@ fn plant_in(dir: &Path, acked: &[Ack], sealed: bool, what: &str) -> Result<(), S
                         if what == "restore-torn-audit" && name == wasp::audit::FILE {
                             bytes.truncate(bytes.len() / 2);
                         }
+                        // With the file's own mode: the master secret is
+                        // owner-only, as wasp moves it in.
                         std::fs::write(data.join(&name), &bytes).map_err(text)?;
+                        std::fs::set_permissions(
+                            data.join(&name),
+                            std::fs::metadata(&path).map_err(text)?.permissions(),
+                        )
+                        .map_err(text)?;
                     }
                 }
                 Ok::<(), String>(())

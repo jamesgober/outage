@@ -180,6 +180,10 @@ a mark gone without its word is a mark the cut lost, and fails.
 `--plant old-window` at `--stop-after 10` (or 11) leaves them gone after
 their words: the check must accept it. `--plant mark-lost` at
 `--stop-after 9` takes the mark away before: the check must fail it.
+`--plant reading-left` at `--stop-after 11` with `--from unreadable` leaves,
+beside the old backup with its mark and base file gone, the folder a first
+read restores into, as a stop while reading leaves it: the next pass must
+not take the old backup as read, and `--verify` after it must be clean.
 
 ## Running it
 

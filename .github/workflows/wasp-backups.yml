@@ -85,6 +85,12 @@ jobs:
             cargo run --manifest-path "$CASE" -- dry $store --from unreadable --stop-after 10 --plant old-window --twice
             cargo run --manifest-path "$CASE" -- dry $store --from unreadable --stop-after 11 --plant old-window --twice
           done
+          # With the old backup unreadable and a first read of it stopped
+          # part way (its folder left), the next pass must not take it as
+          # read: the check accepts only a clean --verify after it.
+          for store in "" "--sealed"; do
+            cargo run --manifest-path "$CASE" -- dry $store --from unreadable --stop-after 11 --plant reading-left --strict-restore
+          done
           # Without it, a mark gone is a mark lost: the check must fail it.
           for from in old unreadable; do
             if out=$(cargo run --manifest-path "$CASE" -- dry --from $from --stop-after 9 --plant mark-lost 2>&1); then
