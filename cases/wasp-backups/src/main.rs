@@ -1567,6 +1567,7 @@ fn restore_leg(
     let before_files = file_prints(&to);
     let before_bytes = all_prints(&to);
     let wal_before = wal_bytes(&to);
+    let wal_times_before = wal_times(&to);
     let point_before = wasp::backup::restore_point(&to).ok();
     let verified = wasp::backup::verify(&to, secret.as_deref());
     let scratch = scratch_dir();
@@ -1591,6 +1592,29 @@ fn restore_leg(
                  restore point and the database restored the same",
             );
             WAL_CUT_BYTES.fetch_add(cut, Ordering::Relaxed);
+        }
+        // The fingerprints above read bytes only: a log file with the same
+        // bytes and a new time was written back as it was, counted apart
+        // from one shortened.
+        let wal_now = wal_bytes(&to);
+        let times_now = wal_times(&to);
+        let rewritten = wal_before
+            .iter()
+            .filter(|(f, b)| {
+                wal_now.get(*f) == Some(b) && times_now.get(*f) != wal_times_before.get(*f)
+            })
+            .count();
+        if rewritten > 0 && READ_ONLY_RESTORE.load(Ordering::Relaxed) {
+            return Err(
+                "a restore or its check wrote the backup's log back, the same bytes at a new time"
+                    .to_owned(),
+            );
+        }
+        if rewritten > 0 {
+            outcome(
+                "a restore or its check wrote the backup's log back with the same bytes, a new \
+                 time (nex-db)",
+            );
         }
         let after_bytes = all_prints(&to);
         let others = |m: &BTreeMap<String, u64>| -> BTreeMap<String, u64> {
@@ -1775,6 +1799,22 @@ static WAL_CUT_BYTES: AtomicU64 = AtomicU64::new(0);
 /// A file of the backup's log, as a path inside the backup folder.
 fn is_wal(f: &str) -> bool {
     f.starts_with("nex/log/") && f.ends_with(".wal")
+}
+
+/// When each file of the backup's log was last written.
+fn wal_times(to: &Path) -> BTreeMap<String, std::time::SystemTime> {
+    files_under(&to.join("nex").join("log"))
+        .into_iter()
+        .filter_map(|p| {
+            let rel = p
+                .strip_prefix(to)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let at = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+            is_wal(&rel).then_some((rel, at))
+        })
+        .collect()
 }
 
 /// The bytes of each file of the backup's log.

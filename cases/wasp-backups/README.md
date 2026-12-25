@@ -109,7 +109,10 @@ go to that pass once its mark landed.
   with no pass running, each log file afterwards an exact prefix of what
   it was, the restore point the same, and a copy of the folder as it was
   restoring to the same database as the folder now. Anything else fails,
-  and with `--read-only-restore` every change does. `log-rule` tries the
+  and with `--read-only-restore` every change does. A log file written
+  back with the same bytes at a new time is counted apart from one cut
+  short (the fingerprints read bytes only, so this compares times).
+  `log-rule` tries the
   rule: a torn record's bytes cut off the end are counted; a byte changed
   in the middle, a longer file and a cut into the last whole record fail.
 
