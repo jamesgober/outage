@@ -67,6 +67,15 @@ jobs:
             cargo run --manifest-path "$CASE" -- dry $from --twice
             cargo run --manifest-path "$CASE" -- dry --sealed $from --twice
           done
+      - name: Restores and checks beside a running pass
+        run: |
+          cargo run --release --manifest-path "$CASE" -- race --rounds 39
+          cargo run --release --manifest-path "$CASE" -- race --sealed --rounds 39
+      - name: A restore leaves what a copy cut short left in a store copy
+        run: |
+          # The check passes only if the restore and --verify leave the file
+          # in the store copy's tmp/ where it is.
+          cargo run --manifest-path "$CASE" -- dry --plant blob-tmp
       - name: The check finds a faulty backup
         run: |
           # A finished mark on a base with a file gone, the folder marked as

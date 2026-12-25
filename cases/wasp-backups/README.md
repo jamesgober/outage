@@ -47,11 +47,11 @@ not, and nothing else.
 `wasp restore --verify`, then `wasp restore` into a new folder off the
 device.
 
-- Neither changes the folder, and the two agree. Two writes they make
-  today are counted when they happen: nex-db's `LOCK` and `synced` files,
-  and wasp removing what a copy cut short left in a store copy's `tmp/`.
-  With `--read-only-restore` any change fails. `--plant blob-tmp` leaves a
-  file there.
+- Neither changes the folder, and the two agree. nex-db's `LOCK` and
+  `synced` files, which a restore from a backup writes in it today, are
+  counted when they change; with `--read-only-restore` any change fails.
+  `--plant blob-tmp` leaves a file in a store copy's `tmp/`, as a copy cut
+  short does: the check passes only if the restore leaves it there.
 - With no pass finished, a restore may refuse; when the newest pass was cut
   short, with its "no backup before it ran to its end" message, and it
   leaves no database behind. A restore of the unreadable backup from
@@ -91,6 +91,18 @@ In every state, before and after the start leg:
 The check's own writes (the start leg's pass) can be cut by a second power
 cut; the check then runs again on what that left, and a restore may also
 go to that pass once its mark landed.
+
+## Restores beside a running pass
+
+`race` makes three items, then runs one pass while three other threads
+restore the folder and check it with `--verify` over and over, starting a
+few milliseconds apart; 39 times. Each pass must finish whole, and a restore
+after it go to its commit and hold every item the site holds. A restore
+during the pass that works must go to a finished pass, the last one or this
+one, whole. nex-db 0.9.55 takes no lock when it restores a backup, so a
+restore that reads the log while the pass appends to it can fail or come
+back short at the log's end: those are counted apart, and fail with
+`--strict-race`.
 
 ## Running it
 
