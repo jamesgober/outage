@@ -71,6 +71,18 @@ jobs:
         run: |
           cargo run --release --manifest-path "$CASE" -- race --rounds 6
           cargo run --release --manifest-path "$CASE" -- race --sealed --rounds 6
+      - name: A restore beside a held pass, passes beside a held restore
+        run: |
+          # strace holds a pass right after it wrote part of a record into
+          # the backup's log while a restore begins (it must wait or refuse,
+          # cutting nothing), then stops a restore at its first read while
+          # three passes run (skipped, the third counted as a failure).
+          sudo apt-get install -y strace >/dev/null
+          cargo build --release --manifest-path "$CASE"
+          for store in "" "--sealed"; do
+            cases/wasp-backups/target/release/wasp-backups-case held $store
+            cases/wasp-backups/target/release/wasp-backups-case held --restore $store
+          done
       - name: A restore leaves what a copy cut short left in a store copy
         run: |
           # The check passes only if the restore and --verify leave the file
@@ -135,6 +147,9 @@ jobs:
         run: |
           for store in "" "--sealed"; do
             cargo run --manifest-path "$CASE" -- dry $store --plant aside-cut --twice
+            # The only finished copy set aside as damaged: the refusal must
+            # name it.
+            cargo run --manifest-path "$CASE" -- dry $store --plant aside-unreadable
           done
           # With that copy's mark taken away, or one of its files, the check
           # must fail.

@@ -53,13 +53,16 @@ use wasp::{
     originals::{DiskGuard, OriginalKey, OriginalRecords, OriginalStores, Originals},
 };
 
+mod held;
+
 const USAGE: &str =
     "usage: wasp-backups-case dry [--sealed] [--from old|unreadable|aside|restore] \
 [--stop-after N] [--twice] [--plant NAME] [--big-old] [--strict-restore] [--read-only-restore] [DIR]
-       wasp-backups-case race [--sealed] [--rounds N] [--strict-race] [DIR]
+       wasp-backups-case race [--sealed] [--rounds N] [--strict-race] [--no-readers] [--trace] [DIR]
        wasp-backups-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] \
 [--from old|unreadable|aside|restore] [--subsets N] [--block BYTES] [--second N] [--failures FILE] \
-[--strict-restore] [--read-only-restore]";
+[--strict-restore] [--read-only-restore]
+       wasp-backups-case held [--restore] [--sealed] [DIR]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -67,6 +70,10 @@ fn main() -> ExitCode {
         Some("dry") => dry(&args[1..]),
         Some("kernel") => Options::parse(&args[1..]).and_then(|o| kernel(&o)),
         Some("race") => race(&args[1..]),
+        Some("held") if args.iter().any(|a| a == "--restore") => held::held_restore(&args[1..]),
+        Some("held") => held::held(&args[1..]),
+        Some("held-restore") => held::restore_child(&args[1..]),
+        Some("held-site") => held::site(&args[1..]),
         Some("log-rule") => log_rule(args.get(1).is_some_and(|a| a == "--sealed")),
         _ => Err(USAGE.to_owned()),
     };
@@ -168,6 +175,7 @@ fn dry(args: &[String]) -> Result<(), String> {
                     "old-window",
                     "mark-lost",
                     "aside-cut",
+                    "aside-unreadable",
                     "aside-no-good",
                     "aside-missing-file",
                     "aside-older",
@@ -422,11 +430,14 @@ const RACE_BODY: usize = 24_000;
 /// fail.
 fn race(args: &[String]) -> Result<(), String> {
     let (mut sealed, mut rounds, mut strict, mut dir) = (false, 6usize, false, None);
+    let (mut no_readers, mut trace) = (false, false);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--sealed" => sealed = true,
             "--strict-race" => strict = true,
+            "--no-readers" => no_readers = true,
+            "--trace" => trace = true,
             "--rounds" => {
                 rounds = args
                     .next()
@@ -450,7 +461,7 @@ fn race(args: &[String]) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(text)?;
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let result = race_in(&dir, sealed, rounds, strict, &mut counts);
+    let result = race_in(&dir, sealed, rounds, strict, no_readers, trace, &mut counts);
     if ours {
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -579,8 +590,16 @@ fn race_in(
     sealed: bool,
     rounds: usize,
     strict: bool,
+    no_readers: bool,
+    trace: bool,
     counts: &mut BTreeMap<String, usize>,
 ) -> Result<(), String> {
+    let t0 = std::time::Instant::now();
+    let say = |what: String| {
+        if trace {
+            eprintln!("[{:>9.3} ms] {what}", t0.elapsed().as_secs_f64() * 1000.0);
+        }
+    };
     if sealed {
         new_secret(&dir.join("gate.key"))?;
     }
@@ -605,7 +624,7 @@ fn race_in(
                 // files are copied. Each waits for its part, so
                 // its tries land there; in the first pass, which has
                 // nothing finished to restore, all of them try throughout.
-                let readers: Vec<_> = (0..4u32)
+                let readers: Vec<_> = (0..if no_readers { 0 } else { 4u32 })
                     .map(|n| {
                         let (running, to, secret) = (&running, &to, &secret);
                         let first = r == 0;
@@ -633,6 +652,7 @@ fn race_in(
                                     std::thread::sleep(Duration::from_millis(1));
                                     continue;
                                 }
+                                say(format!("round {r} reader {n} begins, {part}"));
                                 let got = if n == 2 {
                                     wasp::backup::verify(to, secret.as_deref())
                                         .map(|_| None)
@@ -650,6 +670,13 @@ fn race_in(
                                     let _ = std::fs::remove_dir_all(&scratch);
                                     got
                                 };
+                                say(format!(
+                                    "round {r} reader {n} ends: {}",
+                                    match &got {
+                                        Ok(_) => "ok".to_owned(),
+                                        Err(e) => e.chars().take(120).collect(),
+                                    }
+                                ));
                                 match got {
                                     Ok(None) => seen.push((part.to_owned(), Err(String::new()))),
                                     Ok(Some(t)) => seen.push((part.to_owned(), Ok(t))),
@@ -660,7 +687,9 @@ fn race_in(
                         })
                     })
                     .collect();
+                say(format!("round {r} pass begins"));
                 let pass = site.pass(dir);
+                say(format!("round {r} pass ends: finished {}", pass.finished));
                 running.store(false, Ordering::Relaxed);
                 let seen: Seen = readers
                     .into_iter()
@@ -1769,6 +1798,26 @@ fn restore_leg(
         let said = match (&verified, restored) {
             (Ok(_), Ok(said)) => said,
             (Err(v), Err(r)) => {
+                if planted("aside-unreadable") {
+                    if all_prints(&to) != before_bytes {
+                        return Err("a restore that refused changed the backup folder".to_owned());
+                    }
+                    if scratch.read_dir().is_ok_and(|mut d| d.next().is_some()) {
+                        return Err(
+                            "a restore that refused left something in the new folder".to_owned()
+                        );
+                    }
+                    for (who, said) in [("the restore", &r), ("--verify", v)] {
+                        if !said.contains(UNREADABLE_ASIDE) {
+                            return Err(format!(
+                                "{who} refused without naming the copy set aside as damaged, \
+                                 {UNREADABLE_ASIDE}: {said}"
+                            ));
+                        }
+                    }
+                    outcome("refused, naming the copy set aside as damaged");
+                    return Ok(());
+                }
                 if let Some(copy) = aside_refusal(
                     dir,
                     &to,
@@ -2324,6 +2373,9 @@ fn restored_whole(
 
 /// The name of the set-aside copy a message names (`nex.<digits>.old`),
 /// if it names one.
+/// The copy `--plant aside-unreadable` sets aside as damaged.
+const UNREADABLE_ASIDE: &str = "nex.100.unreadable";
+
 fn named_aside(text: &str) -> Option<String> {
     let mut rest = text;
     while let Some(i) = rest.find("nex.") {
@@ -2934,6 +2986,30 @@ fn plant_in(dir: &Path, acked: &[Ack], sealed: bool, what: &str) -> Result<(), S
             }
             write_synced(&to.join(wasp::backup::RUNNING), "100\n")?;
         }
+        "aside-unreadable" => {
+            // A new base cut short before any mark, and the only finished
+            // copy beside it set aside as one a pass found damaged
+            // (`nex.<time>.unreadable`), its log damaged in the middle with
+            // whole records after, as a restore cutting a record a pass
+            // was writing leaves it. Restore and --verify must refuse,
+            // change nothing, and name that copy.
+            let nex = to.join("nex");
+            let old = to.join(UNREADABLE_ASIDE);
+            std::fs::rename(&nex, &old).map_err(text)?;
+            sync_dir(&to);
+            copy_dir_synced(&old, &nex)?;
+            for mark in [wasp::backup::GOOD, wasp::backup::ENDED] {
+                if nex.join(mark).exists() {
+                    remove_synced(&nex.join(mark))?;
+                }
+            }
+            write_synced(&to.join(wasp::backup::RUNNING), "100\n")?;
+            let seg = old.join("log").join("00000000000000000000.wal");
+            let mut bytes = std::fs::read(&seg).map_err(text)?;
+            let at = bytes.len() / 2;
+            bytes[at..at + 64].fill(0);
+            write_synced_bytes(&seg, &bytes)?;
+        }
         "aside-cut" | "aside-no-good" | "aside-missing-file" => {
             // A new base cut short before any mark, with the finished copy
             // set aside beside it: `aside-cut` must pass; with that copy's
@@ -3204,9 +3280,13 @@ fn sync_dir(dir: &Path) {
 }
 
 fn write_synced(path: &Path, text: &str) -> Result<(), String> {
+    write_synced_bytes(path, text.as_bytes())
+}
+
+fn write_synced_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write as _;
     let mut f = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(text.as_bytes())
+    f.write_all(bytes)
         .and_then(|()| f.sync_all())
         .map_err(|e| format!("{}: {e}", path.display()))?;
     if let Some(parent) = path.parent() {
