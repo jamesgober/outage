@@ -151,8 +151,10 @@ fn dry(args: &[String]) -> Result<(), String> {
             }
             "--plant" => {
                 let what = value()?.clone();
-                if what != "half-good" && what != "missing-file" {
-                    return Err(format!("--plant half-good|missing-file, not {what}"));
+                if !["half-good", "missing-file", "blob-tmp"].contains(&what.as_str()) {
+                    return Err(format!(
+                        "--plant half-good|missing-file|blob-tmp, not {what}"
+                    ));
                 }
                 *PLANT.lock().unwrap_or_else(|p| p.into_inner()) = Some(what);
             }
@@ -1095,9 +1097,21 @@ fn restore_leg(
                 .map(|(f, _)| f)
                 .chain(after.keys().filter(|f| !before_files.contains_key(*f)))
                 .collect();
-            return Err(format!(
-                "a restore or its check changed the backup folder: {changed:?}"
-            ));
+            // wasp opening the backup's copy of a store clears what a copy
+            // cut short left in its `tmp/`: counted until restores read
+            // without writing, any other change fails.
+            let temps_cleared = changed
+                .iter()
+                .all(|f| f.starts_with("blobs/") && f.contains("/tmp/") && !after.contains_key(*f));
+            if !temps_cleared || READ_ONLY_RESTORE.load(Ordering::Relaxed) {
+                return Err(format!(
+                    "a restore or its check changed the backup folder: {changed:?}"
+                ));
+            }
+            outcome(
+                "a restore or its check removed files a cut-short copy left in the backup's \
+                 blobs tmp/",
+            );
         }
         let after_bytes = all_prints(&to);
         if after_bytes != before_bytes {
@@ -1389,6 +1403,13 @@ fn plant_in(dir: &Path, acked: &[Ack], sealed: bool, what: &str) -> Result<(), S
     };
     let to = dir.join("backup");
     match what {
+        "blob-tmp" => {
+            // What a copy into the backup cut short leaves: a file in the
+            // copy's `tmp/`.
+            let tmp = to.join("blobs").join("users.originals").join("tmp");
+            std::fs::create_dir_all(&tmp).map_err(text)?;
+            write_synced(&tmp.join("9c2418bc3981db0f8555ef51"), "part of a copy")?;
+        }
         "half-good" => {
             let victim = files_under(&to.join("nex"))
                 .into_iter()

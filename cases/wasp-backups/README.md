@@ -47,9 +47,11 @@ not, and nothing else.
 `wasp restore --verify`, then `wasp restore` into a new folder off the
 device.
 
-- Neither changes the folder, and the two agree. nex-db's `LOCK` and
-  `synced` files, which a restore from a backup writes in it today, are
-  counted when they change; with `--read-only-restore` any change fails.
+- Neither changes the folder, and the two agree. Two writes they make
+  today are counted when they happen: nex-db's `LOCK` and `synced` files,
+  and wasp removing what a copy cut short left in a store copy's `tmp/`.
+  With `--read-only-restore` any change fails. `--plant blob-tmp` leaves a
+  file there.
 - With no pass finished, a restore may refuse; when the newest pass was cut
   short, with its "no backup before it ran to its end" message, and it
   leaves no database behind. A restore of the unreadable backup from
