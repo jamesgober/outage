@@ -154,9 +154,10 @@ fn dry(args: &[String]) -> Result<(), String> {
             "--plant" => {
                 let what = value()?.clone();
                 if !["half-good", "missing-file", "blob-tmp", "old-window"].contains(&what.as_str())
+                    && what != "mark-lost"
                 {
                     return Err(format!(
-                        "--plant half-good|missing-file|blob-tmp|old-window, not {what}"
+                        "--plant half-good|missing-file|blob-tmp|old-window|mark-lost, not {what}"
                     ));
                 }
                 *PLANT.lock().unwrap_or_else(|p| p.into_inner()) = Some(what);
@@ -732,6 +733,13 @@ enum Ack {
     PassTry { n: u32, items: usize, position: u64 },
     /// Pass `n` returned, finished whole or not.
     Pass { n: u32, finished: bool },
+    /// With `--from old|unreadable`, after pass 0: the workload is about to
+    /// take pass 0's mark away; with `--from unreadable` the base file it
+    /// will take out next, as a path inside `nex`.
+    MarkTry { victim: Option<String> },
+    /// With `--from unreadable`: the mark is gone, and the workload is
+    /// about to take that base file out.
+    BaseTry,
     /// The backup from before marks is in the folder: pass 0's, its marks
     /// taken away (and with `--from unreadable` a file of it gone). What
     /// its files hold, as one number.
@@ -1065,10 +1073,22 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(), String
         OLD | UNREADABLE => {
             pass(&site, dir, acks, 0, made, true)?;
             // As a release before marks left it: the same backup with no
-            // marks (the same nex-db, which wrote all of it).
-            remove_synced(&to.join("nex").join(wasp::backup::GOOD))?;
-            if from() == UNREADABLE {
-                break_old(&to.join("nex"))?;
+            // marks (the same nex-db, which wrote all of it). Each removal
+            // is said first, so the check knows what may be gone.
+            let nex = to.join("nex");
+            let victim = (from() == UNREADABLE)
+                .then(|| victim_in(&nex))
+                .transpose()?;
+            push(
+                acks,
+                Ack::MarkTry {
+                    victim: victim.clone(),
+                },
+            )?;
+            remove_synced(&nex.join(wasp::backup::GOOD))?;
+            if let Some(victim) = victim {
+                push(acks, Ack::BaseTry)?;
+                break_old(&nex, &victim)?;
             }
             push(
                 acks,
@@ -1108,7 +1128,9 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(), String
 /// Takes one file out of the database backup `nex`, one a restore copies
 /// as it is: nex-db then can't read it, and says so as a file it can't
 /// read, not as damage.
-fn break_old(nex: &Path) -> Result<(), String> {
+/// The base file `--from unreadable` takes out of the backup: the largest,
+/// as a path inside `nex`.
+fn victim_in(nex: &Path) -> Result<String, String> {
     let victim = files_under(nex)
         .into_iter()
         .filter(|p| {
@@ -1117,7 +1139,12 @@ fn break_old(nex: &Path) -> Result<(), String> {
         })
         .max_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
         .ok_or("the backup holds no base file to take out")?;
-    remove_synced(&victim)?;
+    let inside = victim.strip_prefix(nex).map_err(text)?;
+    Ok(inside.to_string_lossy().replace('\\', "/"))
+}
+
+fn break_old(nex: &Path, victim: &str) -> Result<(), String> {
+    remove_synced(&nex.join(victim))?;
     let probe = env::temp_dir().join(format!("outage-wasp-probe-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&probe);
     let read = nex_db::restore(nex, &probe, nex_db::RestorePoint::Latest);
@@ -1182,6 +1209,14 @@ struct Model {
     passes: Vec<(u32, usize, u64, Option<bool>)>,
     /// What the backup from before marks held, once it was in place.
     old: Option<u64>,
+    /// The workload said it was taking pass 0's mark away, and named the
+    /// base file it would take out (`--from unreadable`).
+    mark_try: Option<Option<String>>,
+    /// The workload said it was taking that base file out.
+    base_try: bool,
+    /// `--from unreadable`, and the old backup has that base file out: it
+    /// can't be read. Until then it is an old backup like `--from old`'s.
+    broken: bool,
     /// The copies set aside, once they were in place.
     asides: Option<Vec<(u64, u64)>>,
 }
@@ -1193,6 +1228,9 @@ impl Model {
             under_way: None,
             passes: Vec::new(),
             old: None,
+            mark_try: None,
+            base_try: false,
+            broken: false,
             asides: None,
         };
         for a in acked {
@@ -1210,7 +1248,12 @@ impl Model {
                         p.3 = Some(*finished);
                     }
                 }
-                Ack::Old { print } => m.old = Some(*print),
+                Ack::Old { print } => {
+                    m.old = Some(*print);
+                    m.broken = from() == UNREADABLE;
+                }
+                Ack::MarkTry { victim } => m.mark_try = Some(victim.clone()),
+                Ack::BaseTry => m.base_try = true,
                 Ack::Asides(a) => m.asides = Some(a.clone()),
                 Ack::Ready | Ack::Closed => {}
             }
@@ -1225,7 +1268,7 @@ impl Model {
         self.passes
             .iter()
             .filter(|p| p.3 == Some(true))
-            .filter(|p| !(from() == UNREADABLE && self.old.is_some() && p.0 == 0))
+            .filter(|p| !(self.broken && self.old.is_some() && p.0 == 0))
             .map(|p| (p.0, p.1, p.2))
             .next_back()
     }
@@ -1277,6 +1320,8 @@ fn phase(acked: &[Ack]) -> String {
         Some(Ack::PassTry { n, .. }) => format!("during pass {n}"),
         Some(Ack::Pass { n, .. }) => format!("after pass {n}"),
         Some(Ack::Old { .. }) => "after the backup from before marks was in place".to_owned(),
+        Some(Ack::MarkTry { .. }) => "taking pass 0's mark away".to_owned(),
+        Some(Ack::BaseTry) => "taking a base file out".to_owned(),
         Some(Ack::Asides(_)) => "after the copies were set aside".to_owned(),
         Some(Ack::Closed) => "after the close".to_owned(),
     }
@@ -1309,31 +1354,44 @@ fn check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
         return Ok(());
     }
     let mut m = Model::of(acked);
-    // With --from old or unreadable, between pass 0's acknowledgement and
-    // the old backup's, the workload takes pass 0's mark away and (for
-    // unreadable) a base file out, each synced in that order. A cut there
-    // with the mark gone leaves the old backup as the workload made it,
-    // even before its acknowledgement: what the folder held at the first
-    // check is kept beside it, for a second crash to find.
+    // With --from old or unreadable, after pass 0 the workload says it is
+    // taking pass 0's mark away, then (unreadable) a base file out, each
+    // synced after it says so. A mark or file is gone only after its own
+    // acknowledgement; with the mark gone, the folder holds the old backup
+    // as the workload made it, kept beside it for a second crash to find.
     let old_print = dir.join("outage-old-print");
     if matches!(from(), OLD | UNREADABLE) && m.old.is_none() {
+        let nex = dir.join("backup").join("nex");
         if second {
-            m.old = std::fs::read_to_string(&old_print)
-                .ok()
-                .and_then(|t| t.trim().parse().ok());
-        } else if m.passes.iter().any(|p| p.0 == 0 && p.3 == Some(true))
-            && !dir
-                .join("backup")
-                .join("nex")
-                .join(wasp::backup::GOOD)
-                .exists()
-        {
-            let print = fingerprint(&dir.join("backup").join("nex"));
-            write_synced(&old_print, &format!("{print}\n"))?;
-            m.old = Some(print);
-            outcome(
-                "cut after pass 0, with its mark taken away and the old backup's acknowledgement not given",
-            );
+            let kept = std::fs::read_to_string(&old_print).unwrap_or_default();
+            let mut kept = kept.split_whitespace();
+            m.old = kept.next().and_then(|t| t.parse().ok());
+            m.broken = kept.next() == Some("broken");
+        } else if m.passes.iter().any(|p| p.0 == 0 && p.3 == Some(true)) {
+            let good_gone = !nex.join(wasp::backup::GOOD).exists();
+            if good_gone && m.mark_try.is_none() {
+                return Err(
+                    "pass 0 finished, and its mark is gone with the workload not taking it away"
+                        .to_owned(),
+                );
+            }
+            if let Some(Some(victim)) = &m.mark_try {
+                if !m.base_try && !nex.join(victim).exists() {
+                    return Err(format!(
+                        "the backup's {victim} is gone with the workload not taking it out"
+                    ));
+                }
+            }
+            if good_gone {
+                let print = fingerprint(&nex);
+                m.broken = matches!(&m.mark_try, Some(Some(v)) if !nex.join(v).exists());
+                let broken = if m.broken { " broken" } else { "" };
+                write_synced(&old_print, &format!("{print}{broken}\n"))?;
+                m.old = Some(print);
+                outcome("cut taking pass 0's mark away, with the mark gone");
+            } else if m.mark_try.is_some() {
+                outcome("cut taking pass 0's mark away, with the mark still there");
+            }
         }
     }
     write_synced(&marker, "1\n")?;
@@ -1379,7 +1437,7 @@ fn data_holds(m: &Model, items: &BTreeSet<usize>) -> Result<(), String> {
 /// - the copies set aside that a prune must keep are there as they were:
 ///   the newest whole one, the newest noted, and the newest two.
 fn invariants(to: &Path, m: &Model) -> Result<(), String> {
-    if let Some(old) = m.old.filter(|_| from() == UNREADABLE) {
+    if let Some(old) = m.old.filter(|_| m.broken) {
         let mut seen = false;
         for (name, path) in entries(to) {
             if name.starts_with("nex.") && name.ends_with(".unreadable") {
@@ -1538,7 +1596,7 @@ fn restore_leg(
                     ));
                 }
                 if running
-                    && from() != UNREADABLE
+                    && !m.broken
                     && !r.contains("ran to its end")
                     && !r.contains("holds no backup")
                 {
@@ -1554,7 +1612,7 @@ fn restore_leg(
                     // nex-db failing partway through a backup it can't
                     // read: counted, and told apart from a refusal by the
                     // marks, which must leave nothing.
-                    if from() == UNREADABLE
+                    if m.broken
                         && good.is_none()
                         && !running
                         && !STRICT_RESTORE.load(Ordering::Relaxed)
@@ -1701,7 +1759,7 @@ fn start_leg(
     sealed: bool,
 ) -> Result<(), String> {
     let to = dir.join("backup");
-    let first_read_left = from() == UNREADABLE
+    let first_read_left = m.broken
         && m.old.is_some_and(|old| fingerprint(&to.join("nex")) == old)
         && !to.join("nex.read-tries").exists()
         && !to.join("nex.reading").exists()
@@ -1790,19 +1848,31 @@ fn plant_in(dir: &Path, acked: &[Ack], sealed: bool, what: &str) -> Result<(), S
     let to = dir.join("backup");
     match what {
         "old-window" => {
-            // A cut after pass 0's acknowledgement with what the workload
-            // does next on the disk and the old backup's acknowledgement
-            // not given (--from old or unreadable, --stop-after at pass 0):
-            // the check must accept it.
-            if !matches!(from(), OLD | UNREADABLE) || m.old.is_some() {
+            // A cut after the workload said it was taking pass 0's mark
+            // away (and, after its next acknowledgement, the base file
+            // out), with each removal on the disk: the check must accept
+            // it. --from old|unreadable, --stop-after at that
+            // acknowledgement.
+            let Some(victim) = m.mark_try.clone().filter(|_| m.old.is_none()) else {
+                return Err("--plant old-window needs a cut taking pass 0's mark away".to_owned());
+            };
+            let good = to.join("nex").join(wasp::backup::GOOD);
+            if good.exists() {
+                remove_synced(&good)?;
+            }
+            if let Some(victim) = victim.filter(|_| m.base_try) {
+                break_old(&to.join("nex"), &victim)?;
+            }
+        }
+        "mark-lost" => {
+            // Pass 0's mark gone in a cut before the workload said it was
+            // taking it away: the check must fail it.
+            if !matches!(from(), OLD | UNREADABLE) || m.mark_try.is_some() || m.old.is_some() {
                 return Err(
-                    "--plant old-window needs --from old|unreadable, cut after pass 0".to_owned(),
+                    "--plant mark-lost needs --from old|unreadable, cut after pass 0".to_owned(),
                 );
             }
             remove_synced(&to.join("nex").join(wasp::backup::GOOD))?;
-            if from() == UNREADABLE {
-                break_old(&to.join("nex"))?;
-            }
         }
         "blob-tmp" => {
             // What a copy into the backup cut short leaves: a file in the

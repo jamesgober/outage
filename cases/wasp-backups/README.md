@@ -110,10 +110,14 @@ nex-db 0.9.55 takes no lock when it restores a backup, so a restore that
 reads the log while the pass appends to it can fail or come back short at
 the log's end: those are counted apart, and fail with `--strict-race`.
 
-`--plant old-window`, with `--from old` or `--from unreadable` and
-`--stop-after 9`, puts the folder in the state a cut leaves after pass 0
-when the workload has already taken its mark away (and a base file out)
-but not yet said so: the check must accept it.
+With `--from old` and `--from unreadable`, the workload says it is taking
+pass 0's mark away (naming the base file `unreadable` will take out) before
+it does, and says it is taking that file out before it does. The check lets
+the mark be gone only after the first, and the file only after the second;
+a mark gone without its word is a mark the cut lost, and fails.
+`--plant old-window` at `--stop-after 10` (or 11) leaves them gone after
+their words: the check must accept it. `--plant mark-lost` at
+`--stop-after 9` takes the mark away before: the check must fail it.
 
 ## Running it
 

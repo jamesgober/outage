@@ -76,12 +76,21 @@ jobs:
           # The check passes only if the restore and --verify leave the file
           # in the store copy's tmp/ where it is.
           cargo run --manifest-path "$CASE" -- dry --plant blob-tmp
-      - name: A cut between pass 0 and the old backup's preparation
+      - name: A cut taking pass 0's mark away
         run: |
+          # With the workload's word first, the mark (and the base file) may
+          # be gone: the check accepts it.
+          for store in "" "--sealed"; do
+            cargo run --manifest-path "$CASE" -- dry $store --from old --stop-after 10 --plant old-window --twice
+            cargo run --manifest-path "$CASE" -- dry $store --from unreadable --stop-after 10 --plant old-window --twice
+            cargo run --manifest-path "$CASE" -- dry $store --from unreadable --stop-after 11 --plant old-window --twice
+          done
+          # Without it, a mark gone is a mark lost: the check must fail it.
           for from in old unreadable; do
-            for store in "" "--sealed"; do
-              cargo run --manifest-path "$CASE" -- dry $store --from $from --stop-after 9 --plant old-window --twice
-            done
+            if out=$(cargo run --manifest-path "$CASE" -- dry --from $from --stop-after 9 --plant mark-lost 2>&1); then
+              echo "$out"; echo "the check took a lost mark"; exit 1
+            fi
+            echo "$out" | grep -q "its mark is gone with the workload not taking it away" || { echo "$out"; exit 1; }
           done
       - name: The check finds a faulty backup
         run: |
