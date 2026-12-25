@@ -1,0 +1,1523 @@
+//! The crash scenario of wasp's backup passes, run on outage's kernel
+//! backend.
+//!
+//! ```text
+//! wasp-backups-case dry [--sealed] [--from old|unreadable|aside] [--stop-after N] [--twice]
+//!                       [--plant half-good|missing-file] [DIR]
+//! wasp-backups-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed]
+//!                          [--from old|unreadable|aside] [--subsets N] [--block BYTES]
+//!                          [--second N] [--failures FILE]
+//! ```
+//!
+//! A site with accounts, posts and originals, and backup passes
+//! (`back_up_once`, as the running site makes them) into one folder, with
+//! more of each between the passes. `--from` starts the folder another
+//! way first: `old` with a backup from before the passes marked their
+//! folder, `unreadable` with such a backup that can't be read (one of its
+//! files gone, which is not damage), `aside` with five copies set aside.
+//!
+//! On every crash state, two legs. The restore leg reads the backup folder
+//! as the cut left it: `wasp restore --verify`, then `wasp restore` into a
+//! new folder off the device. The start leg opens the site again and runs
+//! the next pass, which must finish, and restores that. The folder's
+//! README says what each checks.
+//!
+//! `dry` runs the workload in a plain directory and the check once on what
+//! it left (`--twice`: a second time on what the first left). `kernel`
+//! runs it on a real file system over `dm-log-writes`; it needs Linux, root
+//! or passwordless `sudo`, and the `dm-log-writes` module. With
+//! `--failures FILE`, the report of a crash state that fails goes to that
+//! file and only the fact is printed.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime},
+};
+
+use outage::{
+    Acks, Budget, Outage,
+    kernel::{FileSystem, Kernel},
+};
+use wasp::{
+    backup::Blobs,
+    blob::{BlobKeys, LocalFiles, Objects},
+    content::{Content, ContentStore, Draft, Kind, Manifest, Meta, Publish},
+    nex::{Added, NexAuth, NexDb, NexStore},
+    originals::{DiskGuard, OriginalKey, OriginalRecords, OriginalStores, Originals},
+};
+
+const USAGE: &str = "usage: wasp-backups-case dry [--sealed] [--from old|unreadable|aside] \
+[--stop-after N] [--twice] [--plant half-good|missing-file] [DIR]
+       wasp-backups-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] \
+[--from old|unreadable|aside] [--subsets N] [--block BYTES] [--second N] [--failures FILE]";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let outcome = match args.first().map(String::as_str) {
+        Some("dry") => dry(&args[1..]),
+        Some("kernel") => Options::parse(&args[1..]).and_then(|o| kernel(&o)),
+        _ => Err(USAGE.to_owned()),
+    };
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+// ----- how the folder starts ----------------------------------------------------
+
+/// How the backup folder starts.
+static FROM: AtomicU8 = AtomicU8::new(PLAIN);
+/// Empty: the passes make it.
+const PLAIN: u8 = 0;
+/// A backup from before marks (a release before them made it).
+const OLD: u8 = 1;
+/// The same, unreadable: one of its files is gone.
+const UNREADABLE: u8 = 2;
+/// Five copies set aside beside it.
+const ASIDE: u8 = 3;
+
+fn from() -> u8 {
+    FROM.load(Ordering::Relaxed)
+}
+
+fn from_name() -> &'static str {
+    match from() {
+        OLD => "a backup from before marks",
+        UNREADABLE => "an unreadable backup from before marks",
+        ASIDE => "copies set aside",
+        _ => "an empty folder",
+    }
+}
+
+fn set_from(name: &str) -> Result<(), String> {
+    FROM.store(
+        match name {
+            "old" => OLD,
+            "unreadable" => UNREADABLE,
+            "aside" => ASIDE,
+            other => return Err(format!("--from old|unreadable|aside, not {other}")),
+        },
+        Ordering::Relaxed,
+    );
+    Ok(())
+}
+
+// ----- dry and kernel ----------------------------------------------------------
+
+/// `dry --plant`: what is done to the backup folder before the first check.
+static PLANT: Mutex<Option<String>> = Mutex::new(None);
+
+/// The workload and the check once, with no power cut.
+fn dry(args: &[String]) -> Result<(), String> {
+    let mut sealed = false;
+    let mut twice = false;
+    let mut dir = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--sealed" => sealed = true,
+            "--twice" => twice = true,
+            "--from" => set_from(value()?)?,
+            "--stop-after" => {
+                STOP_AFTER.store(value()?.parse().map_err(text)?, Ordering::Relaxed);
+            }
+            "--plant" => {
+                let what = value()?.clone();
+                if what != "half-good" && what != "missing-file" {
+                    return Err(format!("--plant half-good|missing-file, not {what}"));
+                }
+                *PLANT.lock().unwrap_or_else(|p| p.into_inner()) = Some(what);
+            }
+            other if !other.starts_with("--") => dir = Some(PathBuf::from(other)),
+            other => return Err(format!("unknown argument {other}\n{USAGE}")),
+        }
+    }
+    let (dir, ours) = match dir {
+        Some(dir) => (dir, false),
+        None => (
+            env::temp_dir().join(format!("outage-wasp-backups-{}", std::process::id())),
+            true,
+        ),
+    };
+    let result = outage::dry_run(
+        &dir,
+        |dir: &Path, acks: &mut Acks<Ack>| run_workload(dir, acks, sealed),
+        |dir: &Path, acked: &[Ack]| {
+            let plant = PLANT.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(what) = plant {
+                plant_in(dir, acked, sealed, &what)?;
+            }
+            check(dir, acked, sealed)?;
+            if twice {
+                check(dir, acked, sealed)?;
+            }
+            Ok::<(), String>(())
+        },
+    );
+    if ours {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let pushed = result.map_err(text)?;
+    println!(
+        "no power cut ({}, from {}): the workload pushed {pushed} acknowledgements and \
+         attempts, and the check accepts what it left",
+        if sealed { "sealed" } else { "plain" },
+        from_name()
+    );
+    print_counts();
+    Ok(())
+}
+
+/// What `kernel` was asked for.
+struct Options {
+    fs: FileSystem,
+    work: PathBuf,
+    mount: PathBuf,
+    sealed: bool,
+    subsets: usize,
+    block: u64,
+    second: usize,
+    failures: Option<String>,
+}
+
+impl Options {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let (mut fs, mut work, mut mount, mut failures) = (None, None, None, None);
+        let (mut subsets, mut block, mut second, mut sealed) = (32usize, 4096u64, 2000usize, false);
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+            match arg.as_str() {
+                "--fs" => fs = Some(value()?.clone()),
+                "--work" => work = Some(value()?.clone()),
+                "--mount" => mount = Some(value()?.clone()),
+                "--sealed" => sealed = true,
+                "--from" => set_from(value()?)?,
+                "--subsets" => subsets = value()?.parse().map_err(text)?,
+                "--block" => block = value()?.parse().map_err(text)?,
+                "--second" => second = value()?.parse().map_err(text)?,
+                "--failures" => failures = Some(value()?.clone()),
+                other => return Err(format!("unknown argument {other}\n{USAGE}")),
+            }
+        }
+        Ok(Self {
+            fs: match fs.as_deref() {
+                Some("ext4") => FileSystem::Ext4,
+                Some("xfs") => FileSystem::Xfs,
+                other => return Err(format!("--fs ext4|xfs, not {other:?}")),
+            },
+            work: work.ok_or("--work DIR is missing")?.into(),
+            mount: mount.ok_or("--mount DIR is missing")?.into(),
+            sealed,
+            subsets,
+            block,
+            second,
+            failures,
+        })
+    }
+
+    /// A failing state's report goes to the `--failures` file when there is
+    /// one, and only the fact is returned.
+    fn failed(&self, what: &str, report: &str) -> String {
+        match &self.failures {
+            Some(path) => match append(path, &format!("{what}\n{report}\n")) {
+                Ok(()) => format!("a crash state fails the check; its report is in {path}"),
+                Err(e) => format!("a crash state fails the check; {path}: {e}"),
+            },
+            None => format!("{what}\n{report}"),
+        }
+    }
+}
+
+fn append(path: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(text.as_bytes())
+}
+
+/// The workload on a logged device, the check on every crash state.
+fn kernel(options: &Options) -> Result<(), String> {
+    let kernel = Kernel::new(&options.work, &options.mount)
+        .file_system(options.fs)
+        .subsets(options.subsets)
+        .block(options.block);
+    let outage = Outage::new().kernel(kernel);
+    let outage = match options.second {
+        0 => outage.without_recovery_crashes(),
+        states => outage.recovery(Budget::new(8, states)),
+    };
+    let sealed = options.sealed;
+    let result = outage.run(
+        |dir: &Path, acks: &mut Acks<Ack>| run_workload(dir, acks, sealed),
+        |dir: &Path, acked: &[Ack]| check(dir, acked, sealed),
+    );
+    let report = match result {
+        Ok(report) => report,
+        Err(outage::Error::Failed(failure)) => {
+            return Err(options.failed("power cut", &failure.to_string()));
+        }
+        Err(other) => return Err(text(other)),
+    };
+    println!(
+        "{} ({}, from {})",
+        report,
+        if sealed { "sealed" } else { "plain" },
+        from_name()
+    );
+    println!(
+        "{} crash states checked, {} more after a second crash during recovery \
+         ({} crash points in recovery), exhaustive at each crash point: {}, in recovery: {}",
+        report.states_checked,
+        report.recovery_states_checked,
+        report.recovery_crash_points,
+        report.exhaustive,
+        report.recovery_exhaustive
+    );
+    print_counts();
+    Ok(())
+}
+
+fn print_counts() {
+    println!(
+        "first-crash states, told apart by what their files hold: {}",
+        FIRSTS.lock().unwrap_or_else(|p| p.into_inner()).len()
+    );
+    println!(
+        "by where the first crash fell: first-crash states, then checks after a second crash:"
+    );
+    for (phase, (firsts, seconds)) in PHASES.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        println!("  {:>7} {:>7}  {phase}", firsts.len(), seconds);
+    }
+    println!("what the restore leg found, in checks:");
+    for (what, n) in OUTCOMES.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        println!("  {n:>7}  {what}");
+    }
+}
+
+// ----- the workload ------------------------------------------------------------
+
+/// What the workload tells the check. An attempt is pushed before a change
+/// a power cut may leave done or not done; the acknowledgement after it
+/// says the call returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ack {
+    /// The site is open: database, originals store, audit file.
+    Ready,
+    /// Item `k` is about to be made: an account, a post or an original
+    /// ([`item_kind`]).
+    ItemTry(usize),
+    /// Item `k` is made.
+    Item(usize),
+    /// Pass `n` is about to start, with `items` made and the database at
+    /// `position`.
+    PassTry { n: u32, items: usize, position: u64 },
+    /// Pass `n` returned, finished whole or not.
+    Pass { n: u32, finished: bool },
+    /// The backup from before marks is in the folder: pass 0's, its marks
+    /// taken away (and with `--from unreadable` a file of it gone). What
+    /// its files hold, as one number.
+    Old { print: u64 },
+    /// The copies set aside are in the folder: `nex.<at>.old`, and what
+    /// each holds.
+    Asides(Vec<(u64, u64)>),
+    /// The site is closed.
+    Closed,
+}
+
+/// Items made before each pass: an account, a post and an original each
+/// time.
+const PER_ROUND: usize = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ItemKind {
+    Account,
+    Post,
+    Original,
+}
+
+fn item_kind(k: usize) -> ItemKind {
+    match k % PER_ROUND {
+        0 => ItemKind::Account,
+        1 => ItemKind::Post,
+        _ => ItemKind::Original,
+    }
+}
+
+fn email(k: usize) -> String {
+    format!("user{k}@example.com")
+}
+
+fn slug(k: usize) -> String {
+    format!("post-{k}")
+}
+
+const PASSWORD: &str = "a long password for the case 7";
+const DATE: &str = "2026-12-25";
+
+/// Original `k`'s bytes: a JPEG's first bytes, then a pattern of its own,
+/// from one block to many.
+fn image(k: usize) -> Vec<u8> {
+    let size = [3_000usize, 70_000, 200_000][k / PER_ROUND % 3];
+    let mut v = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    v.extend((0..size).map(|j| ((j * (k + 3) + k * 17) % 251) as u8));
+    v
+}
+
+fn key(k: usize) -> OriginalKey {
+    OriginalKey::of(&image(k))
+}
+
+/// `dry --stop-after N`: the workload stops once it has pushed `N`, and the
+/// check runs on what that left.
+static STOP_AFTER: AtomicUsize = AtomicUsize::new(usize::MAX);
+static PUSHED: AtomicUsize = AtomicUsize::new(0);
+const STOPPED: &str = "stopped by --stop-after";
+
+fn push(acks: &mut Acks<Ack>, ack: Ack) -> Result<(), String> {
+    acks.push(ack);
+    if PUSHED.fetch_add(1, Ordering::Relaxed) + 1 >= STOP_AFTER.load(Ordering::Relaxed) {
+        return Err(STOPPED.to_owned());
+    }
+    Ok(())
+}
+
+fn run_workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(), String> {
+    match workload(dir, acks, sealed) {
+        Err(e) if e == STOPPED => Ok(()),
+        other => other,
+    }
+}
+
+/// One site as wasp opens it at boot: the database, the realm's originals
+/// (their files sealed when there is a master secret) and the audit file
+/// beside the database.
+struct Site {
+    db: NexDb,
+    files: Arc<LocalFiles>,
+    originals: Originals,
+}
+
+impl Site {
+    fn open(dir: &Path, sealed: bool) -> Result<Site, String> {
+        let (db_key, keys) = if sealed {
+            let master = wasp::secret::read(&dir.join("gate.key"))?;
+            let db_key = wasp::secret::derive(&master, wasp::secret::DATABASE_KEY)?;
+            (
+                Some(db_key),
+                Some(Arc::new(BlobKeys::from_master(&master)?)),
+            )
+        } else {
+            (None, None)
+        };
+        let db = NexDb::open_keyed(&dir.join("nex"), Duration::ZERO, db_key.as_deref())
+            .map_err(|e| format!("the database does not open: {e}"))?;
+        let root = dir.join("blobs").join("users.originals");
+        let files = Arc::new(LocalFiles::open(&root).map_err(text)?);
+        if keys.is_some()
+            && !files.sealed().map_err(text)?
+            && files.list().map_err(text)?.is_empty()
+        {
+            files.set_sealed(true).map_err(text)?;
+        }
+        let records: Arc<dyn OriginalRecords> = Arc::new(NexAuth::new(db.clone()));
+        let originals = Originals::new(files.clone(), keys, records, "users")
+            .map_err(text)?
+            .with_disk(DiskGuard::new(&root));
+        Ok(Site {
+            db,
+            files,
+            originals,
+        })
+    }
+
+    fn close(self) -> Result<(), String> {
+        let Site {
+            db,
+            files,
+            originals,
+        } = self;
+        drop((files, originals));
+        db.close(Duration::from_secs(30))
+            .map_err(|held| format!("the database did not close: {held} handle(s) held"))
+    }
+
+    /// Makes item `k`.
+    fn make(&self, dir: &Path, k: usize) -> Result<(), String> {
+        match item_kind(k) {
+            ItemKind::Account => {
+                match NexAuth::new(self.db.clone())
+                    .add_account(&email(k), &format!("User {k}"), "member", Some(PASSWORD))
+                    .map_err(text)?
+                {
+                    Added::Made(_) => {}
+                    other => return Err(format!("account {k}: {other:?}")),
+                }
+            }
+            ItemKind::Post => {
+                let store = Arc::new(NexStore::new(self.db.clone()));
+                let content =
+                    Content::new(Manifest::open(store, "", false).map_err(|e| format!("{e:?}"))?);
+                let (slug, title, body) = (slug(k), format!("Post {k}"), body(k));
+                let draft = Draft {
+                    kind: Kind::Post,
+                    slug: &slug,
+                    title: &title,
+                    summary: "",
+                    body: &body,
+                    date: DATE,
+                    meta: Meta::default(),
+                    fields: Vec::new(),
+                    publish: Publish::default(),
+                };
+                content
+                    .save(&draft, None)
+                    .map_err(|e| format!("post {k}: {e:?}"))?;
+            }
+            ItemKind::Original => {
+                let added = self
+                    .originals
+                    .put(&mut image(k).as_slice(), Some(7))
+                    .map_err(|e| format!("original {k}: {e}"))?;
+                if !added.new || added.original.key != key(k) {
+                    return Err(format!("original {k}: {added:?}"));
+                }
+            }
+        }
+        // A line in the audit file, as the site writes one for each change.
+        wasp::audit::append(
+            &dir.join(wasp::audit::FILE),
+            &format!("item {k} made by the case\n"),
+        )
+    }
+
+    /// The items the database holds, each checked whole: accounts by their
+    /// email, posts by their slug and text, originals by their record and
+    /// their file read back against its SHA-256.
+    fn items(&self) -> Result<BTreeSet<usize>, String> {
+        let mut found = BTreeSet::new();
+        let auth = NexAuth::new(self.db.clone());
+        for row in auth.account_rows().map_err(text)? {
+            match row
+                .identifier
+                .strip_prefix("user")
+                .and_then(|r| r.strip_suffix("@example.com"))
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                Some(k) if item_kind(k) == ItemKind::Account => {
+                    found.insert(k);
+                }
+                _ => return Err(format!("an account no item made: {}", row.identifier)),
+            }
+        }
+        let stored = NexStore::new(self.db.clone())
+            .load()
+            .map_err(|e| format!("the content does not load: {e:?}"))?;
+        for s in stored {
+            let Some(k) = s
+                .slug
+                .strip_prefix("post-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|k| item_kind(*k) == ItemKind::Post)
+            else {
+                return Err(format!("a post no item made: {}", s.slug));
+            };
+            if s.title != format!("Post {k}") || s.body != body(k) {
+                return Err(format!("post {k} is not whole"));
+            }
+            found.insert(k);
+        }
+        let files: Arc<dyn Objects> = self.files.clone();
+        for r in self.originals.records()? {
+            let Some(k) = (0..ROUNDS * PER_ROUND)
+                .filter(|k| item_kind(*k) == ItemKind::Original)
+                .find(|k| key(*k) == r.key)
+            else {
+                return Err(format!("an original no item made: {}", r.key));
+            };
+            self.originals
+                .verify_copy(files.clone(), &r)
+                .map_err(|e| format!("original {k} is not whole: {e}"))?;
+            found.insert(k);
+        }
+        Ok(found)
+    }
+
+    /// One backup pass into `dir/backup`, the site's own.
+    fn pass(&self, dir: &Path) -> wasp::backup::Pass {
+        let stores: OriginalStores = Arc::new(Mutex::new(vec![(
+            "users".to_owned(),
+            self.originals.clone(),
+        )]));
+        let files: Arc<dyn Objects> = self.files.clone();
+        let blobs: Blobs = vec![("users.originals".to_owned(), files)];
+        wasp::backup::back_up_once(&self.db, &dir.join("backup"), Some(dir), &blobs, &stores)
+    }
+}
+
+fn body(k: usize) -> String {
+    format!("The text of post {k}. ").repeat(40)
+}
+
+/// The rounds of items, the most any workload makes.
+const ROUNDS: usize = 4;
+
+/// One round: an account, a post and an original, and a line in the audit
+/// file after each.
+fn round(site: &Site, dir: &Path, acks: &mut Acks<Ack>, made: &mut usize) -> Result<(), String> {
+    for _ in 0..PER_ROUND {
+        let k = *made;
+        push(acks, Ack::ItemTry(k))?;
+        site.make(dir, k)?;
+        push(acks, Ack::Item(k))?;
+        *made += 1;
+    }
+    Ok(())
+}
+
+/// Pass `n`, which must finish whole, or with `expect_whole` false must
+/// fail, having been unable to read the backup from before marks.
+fn pass(
+    site: &Site,
+    dir: &Path,
+    acks: &mut Acks<Ack>,
+    n: u32,
+    made: usize,
+    expect_whole: bool,
+) -> Result<(), String> {
+    push(
+        acks,
+        Ack::PassTry {
+            n,
+            items: made,
+            position: site.db.position(),
+        },
+    )?;
+    let pass = site.pass(dir);
+    if pass.finished != expect_whole {
+        return Err(format!(
+            "pass {n} finished: {}, and should have: {expect_whole}; {:?}; files: {:?}",
+            pass.finished, pass.made, pass.blobs
+        ));
+    }
+    if !expect_whole {
+        match &pass.made {
+            Err(e) if e.contains("could not be read") => {}
+            other => return Err(format!("pass {n} failed another way: {other:?}")),
+        }
+    }
+    push(
+        acks,
+        Ack::Pass {
+            n,
+            finished: pass.finished,
+        },
+    )
+}
+
+fn workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(), String> {
+    if sealed {
+        new_secret(&dir.join("gate.key"))?;
+    }
+    let site = Site::open(dir, sealed)?;
+    push(acks, Ack::Ready)?;
+    let mut made = 0;
+    round(&site, dir, acks, &mut made)?;
+    let to = dir.join("backup");
+    match from() {
+        OLD | UNREADABLE => {
+            pass(&site, dir, acks, 0, made, true)?;
+            // As a release before marks left it: the same backup with no
+            // marks (the same nex-db, which wrote all of it).
+            remove_synced(&to.join("nex").join(wasp::backup::GOOD))?;
+            if from() == UNREADABLE {
+                break_old(&to.join("nex"))?;
+            }
+            push(
+                acks,
+                Ack::Old {
+                    print: fingerprint(&to.join("nex")),
+                },
+            )?;
+            round(&site, dir, acks, &mut made)?;
+            if from() == UNREADABLE {
+                // The first read fails and leaves it; the second puts it
+                // aside and begins a new base.
+                pass(&site, dir, acks, 1, made, false)?;
+                pass(&site, dir, acks, 2, made, true)?;
+            } else {
+                pass(&site, dir, acks, 1, made, true)?;
+            }
+        }
+        ASIDE => {
+            pass(&site, dir, acks, 0, made, true)?;
+            let asides = make_asides(&to)?;
+            push(acks, Ack::Asides(asides))?;
+            round(&site, dir, acks, &mut made)?;
+            pass(&site, dir, acks, 1, made, true)?;
+        }
+        _ => {
+            pass(&site, dir, acks, 1, made, true)?;
+            round(&site, dir, acks, &mut made)?;
+            pass(&site, dir, acks, 2, made, true)?;
+            round(&site, dir, acks, &mut made)?;
+            pass(&site, dir, acks, 3, made, true)?;
+        }
+    }
+    site.close()?;
+    push(acks, Ack::Closed)
+}
+
+/// Takes one file out of the database backup `nex`, one a restore copies
+/// as it is: nex-db then can't read it, and says so as a file it can't
+/// read, not as damage.
+fn break_old(nex: &Path) -> Result<(), String> {
+    let victim = files_under(nex)
+        .into_iter()
+        .filter(|p| {
+            let s = p.to_string_lossy().replace('\\', "/");
+            s.contains("/base/") && !s.contains(".dump/")
+        })
+        .max_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .ok_or("the backup holds no base file to take out")?;
+    remove_synced(&victim)?;
+    let probe = env::temp_dir().join(format!("outage-wasp-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&probe);
+    let read = nex_db::restore(nex, &probe, nex_db::RestorePoint::Latest);
+    let _ = std::fs::remove_dir_all(&probe);
+    match read {
+        Ok(_) => Err("the backup still reads with a base file taken out".to_owned()),
+        Err(
+            e @ (nex_db::Error::Corrupt { .. }
+            | nex_db::Error::LogDamaged { .. }
+            | nex_db::Error::StoreDamaged { .. }
+            | nex_db::Error::NewerFormat { .. }),
+        ) => Err(format!(
+            "the backup with a base file taken out reads as damaged: {e}"
+        )),
+        Err(_) => Ok(()),
+    }
+}
+
+/// The times of the copies set aside: one whole (its pass finished), one
+/// noted as finished but not known to be whole, and three newer with no
+/// marks.
+const ASIDE_AT: [u64; 5] = [100, 200, 300, 400, 500];
+
+/// Copies the database backup in `to` five times, set aside as
+/// `nex.<at>.old`, every file and folder synced.
+fn make_asides(to: &Path) -> Result<Vec<(u64, u64)>, String> {
+    let nex = to.join("nex");
+    let position = std::fs::read_to_string(nex.join(wasp::backup::GOOD))
+        .map_err(text)?
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    let mut out = Vec::new();
+    for at in ASIDE_AT {
+        let old = to.join(format!("nex.{at}.old"));
+        copy_dir_synced(&nex, &old)?;
+        match at {
+            100 => {}
+            200 => write_synced(
+                &old.join(wasp::backup::GOOD),
+                &format!("{position}\nnot known to be whole\n"),
+            )?,
+            _ => remove_synced(&old.join(wasp::backup::GOOD))?,
+        }
+        out.push((at, fingerprint(&old)));
+    }
+    sync_dir(to);
+    Ok(out)
+}
+
+// ----- the check ---------------------------------------------------------------
+
+/// What the acknowledgements say.
+struct Model {
+    /// Items made.
+    made: BTreeSet<usize>,
+    /// The item under way, if one is.
+    under_way: Option<usize>,
+    /// Each pass tried, in order: its number, the items made before it,
+    /// the database's position, and whether it returned finished.
+    passes: Vec<(u32, usize, u64, Option<bool>)>,
+    /// What the backup from before marks held, once it was in place.
+    old: Option<u64>,
+    /// The copies set aside, once they were in place.
+    asides: Option<Vec<(u64, u64)>>,
+}
+
+impl Model {
+    fn of(acked: &[Ack]) -> Model {
+        let mut m = Model {
+            made: BTreeSet::new(),
+            under_way: None,
+            passes: Vec::new(),
+            old: None,
+            asides: None,
+        };
+        for a in acked {
+            match a {
+                Ack::ItemTry(k) => m.under_way = Some(*k),
+                Ack::Item(k) => {
+                    m.made.insert(*k);
+                    m.under_way = None;
+                }
+                Ack::PassTry { n, items, position } => {
+                    m.passes.push((*n, *items, *position, None));
+                }
+                Ack::Pass { n, finished } => {
+                    if let Some(p) = m.passes.iter_mut().find(|p| p.0 == *n) {
+                        p.3 = Some(*finished);
+                    }
+                }
+                Ack::Old { print } => m.old = Some(*print),
+                Ack::Asides(a) => m.asides = Some(a.clone()),
+                Ack::Ready | Ack::Closed => {}
+            }
+        }
+        m
+    }
+
+    /// The newest pass that returned finished and whose backup a restore
+    /// can still read: with `--from unreadable`, not pass 0, whose backup
+    /// was then made unreadable.
+    fn last_good(&self) -> Option<(u32, usize, u64)> {
+        self.passes
+            .iter()
+            .filter(|p| p.3 == Some(true))
+            .filter(|p| !(from() == UNREADABLE && self.old.is_some() && p.0 == 0))
+            .map(|p| (p.0, p.1, p.2))
+            .next_back()
+    }
+
+    /// Whether a pass that finished left a mark not noted (one known to be
+    /// whole): with `--from old`, pass 0's was taken away.
+    fn whole_exists(&self) -> bool {
+        self.passes
+            .iter()
+            .filter(|p| p.3 == Some(true))
+            .any(|p| !(matches!(from(), OLD | UNREADABLE) && self.old.is_some() && p.0 == 0))
+    }
+
+    /// The pass under way, if one is.
+    fn pass_under_way(&self) -> Option<(u32, usize, u64)> {
+        self.passes
+            .last()
+            .filter(|p| p.3.is_none())
+            .map(|p| (p.0, p.1, p.2))
+    }
+}
+
+/// First-crash states seen, by what their files hold.
+static FIRSTS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+/// By where the first crash fell: the first-crash states, and the checks
+/// after a second crash.
+#[allow(clippy::type_complexity)]
+static PHASES: Mutex<BTreeMap<String, (BTreeSet<u64>, usize)>> = Mutex::new(BTreeMap::new());
+/// What the restore leg found.
+static OUTCOMES: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+static SCRATCH: AtomicUsize = AtomicUsize::new(0);
+/// Whether this check runs on a state a second crash left.
+static SECOND: AtomicBool = AtomicBool::new(false);
+
+fn outcome(what: impl Into<String>) {
+    *OUTCOMES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(what.into())
+        .or_default() += 1;
+}
+
+/// Where the crash fell, by the last mark before it.
+fn phase(acked: &[Ack]) -> String {
+    match acked.last() {
+        None => "before the site opened".to_owned(),
+        Some(Ack::Ready) => "after the site opened".to_owned(),
+        Some(Ack::ItemTry(k) | Ack::Item(k)) => format!("in round {}", k / PER_ROUND),
+        Some(Ack::PassTry { n, .. }) => format!("during pass {n}"),
+        Some(Ack::Pass { n, .. }) => format!("after pass {n}"),
+        Some(Ack::Old { .. }) => "after the backup from before marks was in place".to_owned(),
+        Some(Ack::Asides(_)) => "after the copies were set aside".to_owned(),
+        Some(Ack::Closed) => "after the close".to_owned(),
+    }
+}
+
+/// Each crash state: the site's data, then the restore leg on the backup
+/// folder as the cut left it, then the start leg.
+fn check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
+    let marker = dir.join("outage-check-ran");
+    let second = marker.exists();
+    SECOND.store(second, Ordering::Relaxed);
+    let print = (!second).then(|| fingerprint(dir));
+    let p = phase(acked);
+    {
+        let mut phases = PHASES.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = phases.entry(p).or_default();
+        match print {
+            Some(print) => {
+                entry.0.insert(print);
+                FIRSTS
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(print);
+            }
+            None => entry.1 += 1,
+        }
+    }
+    if !acked.contains(&Ack::Ready) {
+        return Ok(());
+    }
+    write_synced(&marker, "1\n")?;
+    let m = Model::of(acked);
+    let site = Site::open(dir, sealed)?;
+    let outcome_of = (|| {
+        let now = site.db.position();
+        let items = site.items()?;
+        data_holds(&m, &items)?;
+        let to = dir.join("backup");
+        invariants(&to, &m)?;
+        if !m.passes.is_empty() {
+            restore_leg(dir, &m, now, &items, sealed)?;
+        }
+        start_leg(&site, dir, &m, &items, sealed)?;
+        invariants(&to, &m)
+    })();
+    let closed = site.close();
+    outcome_of?;
+    closed
+}
+
+/// The site's own data after the crash: every item made is there whole,
+/// the one under way there or not, and nothing else.
+fn data_holds(m: &Model, items: &BTreeSet<usize>) -> Result<(), String> {
+    if let Some(k) = m.made.iter().find(|k| !items.contains(k)) {
+        return Err(format!(
+            "item {k} was made, and the site no longer holds it"
+        ));
+    }
+    if let Some(k) = items
+        .iter()
+        .find(|k| !m.made.contains(k) && m.under_way != Some(**k))
+    {
+        return Err(format!("the site holds item {k}, never made"));
+    }
+    Ok(())
+}
+
+/// What holds in the folder in every state:
+/// - a backup set aside as unreadable is never written into: it holds what
+///   the backup from before marks held; and that backup is never lost: in
+///   `nex` as it was, set aside as unreadable, or set aside as `.old`;
+/// - the copies set aside that a prune must keep are there as they were:
+///   the newest whole one, the newest noted, and the newest two.
+fn invariants(to: &Path, m: &Model) -> Result<(), String> {
+    if let Some(old) = m.old.filter(|_| from() == UNREADABLE) {
+        let mut seen = false;
+        for (name, path) in entries(to) {
+            if name.starts_with("nex.") && name.ends_with(".unreadable") {
+                if fingerprint(&path) != old {
+                    return Err(format!("{name} was written into"));
+                }
+                seen = true;
+            } else if (name == "nex" || name.starts_with("nex.") && name.ends_with(".old"))
+                && fingerprint(&path) == old
+            {
+                seen = true;
+            }
+        }
+        if !seen {
+            return Err("the backup from before marks is gone from the folder".to_owned());
+        }
+    }
+    if let Some(asides) = &m.asides {
+        // The copies set aside now, newest first: time, whether it holds a
+        // backup, a finished mark, and one known to be whole.
+        let mut now: Vec<(u64, bool, bool)> = entries(to)
+            .into_iter()
+            .filter_map(|(name, path)| {
+                let at: u64 = name
+                    .strip_prefix("nex.")?
+                    .strip_suffix(".old")?
+                    .parse()
+                    .ok()?;
+                path.join("BACKUP").exists().then(|| {
+                    let good = std::fs::read_to_string(path.join(wasp::backup::GOOD)).ok();
+                    let whole = good
+                        .as_ref()
+                        .is_some_and(|g| !g.lines().any(|l| l.trim() == "not known to be whole"));
+                    (at, good.is_some(), whole)
+                })
+            })
+            .collect();
+        now.sort_by_key(|c| std::cmp::Reverse(c.0));
+        let newer = |at: u64, kind: &dyn Fn(&(u64, bool, bool)) -> bool| {
+            now.iter().filter(|c| c.0 > at && kind(c)).count()
+        };
+        for (at, print) in asides {
+            let old = to.join(format!("nex.{at}.old"));
+            if old.exists() {
+                // Changed only by a prune that has it going (`.pruning`).
+                if fingerprint(&old) != *print {
+                    return Err(format!("nex.{at}.old changed and is still there"));
+                }
+                continue;
+            }
+            // Gone: a prune may remove it only when it is not the newest
+            // known to be whole, the newest with a finished mark, nor one
+            // of the newest two.
+            let kept_for = match at {
+                100 if newer(100, &|c| c.2) == 0 => Some("the newest known to be whole"),
+                200 if newer(200, &|c| c.1) == 0 => Some("the newest with a finished mark"),
+                _ if newer(*at, &|_| true) < 2 => Some("one of the newest two"),
+                _ => None,
+            };
+            if let Some(why) = kept_for {
+                return Err(format!(
+                    "nex.{at}.old is gone, and a prune keeps it ({why})"
+                ));
+            }
+        }
+        // A copy known to be whole is always left: the folder's own, or one
+        // set aside.
+        let own = read_good(to).is_some_and(|(_, noted)| !noted)
+            && to.join("nex").join("BACKUP").exists();
+        if !own && !now.iter().any(|c| c.2) {
+            return Err("no copy known to be whole is left in the folder".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// The restore leg, on the backup folder exactly as the cut left it:
+/// `wasp restore --verify`, then `wasp restore` into a new folder off the
+/// device. Neither changes the folder.
+///
+/// - With no pass finished (and no backup from before marks that reads),
+///   a restore may refuse; when the newest pass was cut short, with its
+///   "no backup before it ran to its end" message, and the new folder gets
+///   no database.
+/// - Else it restores a finished pass: the newest whose mark landed. That
+///   is the newest pass that returned finished, or the one under way when
+///   its mark landed (or, after a second crash, the start leg's), never a
+///   pass cut short before it. The restored site opens and holds every
+///   item made before that pass began, each whole, and nothing never made.
+/// - Once a pass finished whole, no restore says "not known to be whole".
+/// - `wasp account cleanup`, then `--clear`, run clean on what it restored.
+fn restore_leg(
+    dir: &Path,
+    m: &Model,
+    now: u64,
+    items_now: &BTreeSet<usize>,
+    sealed: bool,
+) -> Result<(), String> {
+    let to = dir.join("backup");
+    let secret = sealed.then(|| dir.join("gate.key"));
+    let before = fingerprint(&to);
+    let before_files = file_prints(&to);
+    let verified = wasp::backup::verify(&to, secret.as_deref());
+    let scratch = scratch_dir();
+    let restored = wasp::backup::restore(&to, &scratch, secret.as_deref());
+    let result = (|| {
+        if fingerprint(&to) != before {
+            let after = file_prints(&to);
+            let changed: Vec<&String> = before_files
+                .iter()
+                .filter(|(f, p)| after.get(*f) != Some(p))
+                .map(|(f, _)| f)
+                .chain(after.keys().filter(|f| !before_files.contains_key(*f)))
+                .collect();
+            return Err(format!(
+                "a restore or its check changed the backup folder: {changed:?}"
+            ));
+        }
+        let good = read_good(&to);
+        let running = to.join(wasp::backup::RUNNING).exists();
+        let said = match (&verified, restored) {
+            (Ok(_), Ok(said)) => said,
+            (Err(v), Err(r)) => {
+                if m.last_good().is_some() {
+                    return Err(format!(
+                        "pass {} finished, and the folder refuses a restore: {r} (and \
+                         --verify: {v})",
+                        m.last_good().map_or(0, |g| g.0)
+                    ));
+                }
+                if good.is_some() && to.join("nex").join("BACKUP").exists() {
+                    return Err(format!(
+                        "the folder holds a finished mark, and refuses a restore: {r}"
+                    ));
+                }
+                if running
+                    && from() != UNREADABLE
+                    && !r.contains("ran to its end")
+                    && !r.contains("holds no backup")
+                {
+                    return Err(format!(
+                        "the newest pass was cut short, and the restore refuses another way: {r}"
+                    ));
+                }
+                if scratch
+                    .join("nex")
+                    .read_dir()
+                    .is_ok_and(|mut d| d.next().is_some())
+                {
+                    // nex-db failing partway through a backup it can't
+                    // read: counted, and told apart from a refusal by the
+                    // marks, which must leave nothing.
+                    if from() == UNREADABLE && good.is_none() && !running {
+                        outcome(
+                            "refused, failing to read the backup from before marks, and left \
+                             a half-restored database in the new folder",
+                        );
+                        return Ok(());
+                    }
+                    return Err("a restore that refused left a database behind".to_owned());
+                }
+                outcome("refused, with no finished pass");
+                return Ok(());
+            }
+            (Ok(v), Err(r)) => {
+                return Err(format!(
+                    "--verify accepts the folder ({v}), and a restore refuses it: {r}"
+                ));
+            }
+            (Err(v), Ok(said)) => {
+                return Err(format!(
+                    "a restore takes the folder ({said}), and --verify refuses it: {v}"
+                ));
+            }
+        };
+        if m.whole_exists() && said.contains("not known to be whole") {
+            return Err(format!(
+                "a pass finished whole, and the restore went to one not known to be whole: {said}"
+            ));
+        }
+        let site = Site::open(&scratch, sealed).map_err(|e| format!("the restored site: {e}"))?;
+        let opened = (|| {
+            let at = site.db.position();
+            let items = site.items().map_err(|e| format!("restored: {e}"))?;
+            // Where it may go, and what it must hold there.
+            let mut may: Vec<(String, u64, BTreeSet<usize>)> = Vec::new();
+            if let Some((n, made, position)) = m.last_good() {
+                may.push((format!("pass {n}"), position, (0..made).collect()));
+            }
+            let mark_at = good.as_ref().map(|g| g.0);
+            if let Some((n, made, position)) = m.pass_under_way()
+                && mark_at == Some(position)
+            {
+                may.push((
+                    format!("pass {n}, under way"),
+                    position,
+                    (0..made).collect(),
+                ));
+            }
+            if SECOND.load(Ordering::Relaxed) && mark_at == Some(now) {
+                may.push(("the start leg's pass".to_owned(), now, items_now.clone()));
+            }
+            let Some((which, _, must)) = may.iter().find(|(_, p, _)| *p == at) else {
+                return Err(format!(
+                    "the restore went to commit {at}; the finished passes it may go to are \
+                     {:?} (the folder's mark: {mark_at:?}, its running mark: {running})",
+                    may.iter().map(|(w, p, _)| (w, p)).collect::<Vec<_>>()
+                ));
+            };
+            if let Some(mark) = mark_at
+                && mark != at
+            {
+                return Err(format!(
+                    "the restore went to commit {at}, and the folder's newest mark is {mark}"
+                ));
+            }
+            if let Some(k) = must.iter().find(|k| !items.contains(k)) {
+                return Err(format!(
+                    "the restore went to {which}, and lacks item {k}, made before it began"
+                ));
+            }
+            if let Some(k) = items
+                .iter()
+                .find(|k| !m.made.contains(k) && m.under_way != Some(**k))
+            {
+                return Err(format!("the restore holds item {k}, never made"));
+            }
+            cleanup_clean(&site)?;
+            outcome(format!(
+                "restored {}{}",
+                if which.contains("under way") {
+                    "the pass under way, its mark landed"
+                } else if which.contains("start leg") {
+                    "the start leg's pass, its mark landed"
+                } else if m.pass_under_way().is_some() {
+                    "the pass before the one cut short"
+                } else {
+                    "the newest pass"
+                },
+                if said.contains("not known to be whole") {
+                    ", noted as not known to be whole"
+                } else {
+                    ""
+                }
+            ));
+            Ok(())
+        })();
+        let closed = site.close();
+        opened?;
+        closed
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+/// `wasp account cleanup`, then `--clear`, on a restored site: both run,
+/// and after them nothing is left to clear.
+fn cleanup_clean(site: &Site) -> Result<(), String> {
+    let auth = NexAuth::new(site.db.clone());
+    auth.cleanup(false, false)
+        .map_err(|e| format!("`wasp account cleanup` on the restore: {e:?}"))?;
+    let cleared = auth
+        .cleanup(true, false)
+        .map_err(|e| format!("`wasp account cleanup --clear` on the restore: {e:?}"))?;
+    if let Some(why) = cleared.refusal() {
+        return Err(format!(
+            "`wasp account cleanup --clear` on the restore refused: {why}"
+        ));
+    }
+    let left = auth
+        .cleanup(false, false)
+        .map_err(|e| format!("`wasp account cleanup` after --clear: {e:?}"))?;
+    if left.found() != 0 {
+        return Err(format!(
+            "`wasp account cleanup --clear` on the restore left {} to clear",
+            left.found()
+        ));
+    }
+    Ok(())
+}
+
+/// The start leg: the site, opened again, runs its next pass, which must
+/// finish. Then `wasp restore --verify` of the folder is clean, and a
+/// restore of it opens with every item the site holds, and cleanup runs
+/// clean on it. With `--from unreadable`, while the backup from before
+/// marks is still in `nex` and has not failed a read yet, the next pass
+/// fails reading it and leaves it; the one after must finish.
+fn start_leg(
+    site: &Site,
+    dir: &Path,
+    m: &Model,
+    items: &BTreeSet<usize>,
+    sealed: bool,
+) -> Result<(), String> {
+    let to = dir.join("backup");
+    let first_read_left = from() == UNREADABLE
+        && m.old.is_some_and(|old| fingerprint(&to.join("nex")) == old)
+        && !to.join("nex.read-tries").exists()
+        && !to.join("nex.reading").exists()
+        && !to.join(wasp::backup::RUNNING).exists();
+    let now = site.db.position();
+    let mut pass = site.pass(dir);
+    if first_read_left && !pass.finished {
+        match &pass.made {
+            Err(e) if e.contains("could not be read") => {}
+            other => {
+                return Err(format!(
+                    "after the crash, the first read of the backup from before marks \
+                     failed another way: {other:?}"
+                ));
+            }
+        }
+        pass = site.pass(dir);
+    }
+    if !pass.finished {
+        return Err(format!(
+            "after the crash, the next pass did not finish: {:?}; files: {:?}",
+            pass.made, pass.blobs
+        ));
+    }
+    let secret = sealed.then(|| dir.join("gate.key"));
+    wasp::backup::verify(&to, secret.as_deref())
+        .map_err(|e| format!("after the next pass, --verify refuses the folder: {e}"))?;
+    let scratch = scratch_dir();
+    let result = (|| {
+        let said = wasp::backup::restore(&to, &scratch, secret.as_deref())
+            .map_err(|e| format!("after the next pass, the folder does not restore: {e}"))?;
+        if said.contains("not known to be whole") {
+            return Err(format!(
+                "after the next pass finished, a restore is not known to be whole: {said}"
+            ));
+        }
+        let restored = Site::open(&scratch, sealed)
+            .map_err(|e| format!("the restore after the next pass: {e}"))?;
+        let opened = (|| {
+            let at = restored.db.position();
+            if at != now {
+                return Err(format!(
+                    "the next pass backed up commit {now}, and its restore went to {at}"
+                ));
+            }
+            let held = restored
+                .items()
+                .map_err(|e| format!("restored after the next pass: {e}"))?;
+            if held != *items {
+                return Err(format!(
+                    "the site holds items {items:?}, and the restore after the next pass {held:?}"
+                ));
+            }
+            cleanup_clean(&restored)
+        })();
+        let closed = restored.close();
+        opened?;
+        closed
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+/// The position on the first line of the folder's finished mark, and
+/// whether it is noted as not known to be whole.
+fn read_good(to: &Path) -> Option<(u64, bool)> {
+    let text = std::fs::read_to_string(to.join("nex").join(wasp::backup::GOOD)).ok()?;
+    let mut lines = text.lines();
+    let position = lines.next()?.trim().parse().ok()?;
+    Some((position, lines.any(|l| l.trim() == "not known to be whole")))
+}
+
+/// `dry --plant`, before the first check, on a folder whose last pass
+/// finished: `half-good` takes a base file out of the database backup,
+/// marks the folder as running and writes a finished mark at its last
+/// commit (a restore must refuse it); `missing-file` takes out a file of
+/// an original (`--verify` must refuse the folder).
+fn plant_in(dir: &Path, acked: &[Ack], sealed: bool, what: &str) -> Result<(), String> {
+    if SECOND.load(Ordering::Relaxed) || dir.join("outage-check-ran").exists() {
+        return Ok(());
+    }
+    let m = Model::of(acked);
+    let Some((_, _, position)) = m.last_good() else {
+        return Err("--plant needs a finished pass".to_owned());
+    };
+    let to = dir.join("backup");
+    match what {
+        "half-good" => {
+            let victim = files_under(&to.join("nex"))
+                .into_iter()
+                .filter(|p| {
+                    let s = p.to_string_lossy().replace('\\', "/");
+                    s.contains("/base/") && !s.contains(".dump/")
+                })
+                .max_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                .ok_or("no base file to take out")?;
+            remove_synced(&victim)?;
+            write_synced(&to.join(wasp::backup::RUNNING), "1\n")?;
+            write_synced(
+                &to.join("nex").join(wasp::backup::GOOD),
+                &format!("{position}\n"),
+            )?;
+        }
+        _ => {
+            let k = (0..ROUNDS * PER_ROUND)
+                .filter(|k| item_kind(*k) == ItemKind::Original && m.made.contains(k))
+                .min()
+                .ok_or("no original made")?;
+            let site = Site::open(dir, sealed)?;
+            let record = site
+                .originals
+                .records()?
+                .into_iter()
+                .find(|r| r.key == key(k))
+                .ok_or("the original's record is gone")?;
+            let names = site.originals.copy_names(std::slice::from_ref(&record));
+            site.close()?;
+            let copies = to.join("blobs").join("users.originals");
+            let mut gone = 0;
+            for path in files_under(&copies) {
+                let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if names.iter().any(|n| n.to_string() == file) {
+                    remove_synced(&path)?;
+                    gone += 1;
+                }
+            }
+            if gone == 0 {
+                return Err(format!(
+                    "the backup holds no file of original {k} ({names:?})"
+                ));
+            }
+            println!(
+                "planted: the backup's copy of original {} taken out",
+                record.key
+            );
+        }
+    }
+    Ok(())
+}
+
+// ----- files -------------------------------------------------------------------
+
+/// A new master secret in `path`, on the device before the workload
+/// begins.
+fn new_secret(path: &Path) -> Result<(), String> {
+    let _ = wasp::secret::read_or_create(path)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(text)?;
+    if let Some(parent) = path.parent() {
+        sync_dir(parent);
+    }
+    Ok(())
+}
+
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+fn write_synced(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut f = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(text.as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(parent) = path.parent() {
+        sync_dir(parent);
+    }
+    Ok(())
+}
+
+fn remove_synced(path: &Path) -> Result<(), String> {
+    std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(parent) = path.parent() {
+        sync_dir(parent);
+    }
+    Ok(())
+}
+
+/// Copies the folder `from` to `to`, every file and folder synced.
+fn copy_dir_synced(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    for (name, path) in entries(from) {
+        let into = to.join(&name);
+        if path.is_dir() {
+            copy_dir_synced(&path, &into)?;
+        } else {
+            std::fs::copy(&path, &into).map_err(|e| format!("{}: {e}", path.display()))?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&into)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| format!("{}: {e}", into.display()))?;
+        }
+    }
+    sync_dir(to);
+    Ok(())
+}
+
+/// The entries of the folder `dir`, by name.
+fn entries(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
+        .map(|d| {
+            d.flatten()
+                .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// The files under `dir`, sorted.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for (_, path) in entries(&d) {
+            if path.is_dir() {
+                todo.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// What the files under `dir` hold, as one number: their paths and bytes.
+/// Left out: a `nex.unsure` mark (wasp writes it into a backup just
+/// before it puts that backup aside), and nex-db's `LOCK` and `synced`
+/// files, which a restore from a backup writes in it.
+fn fingerprint(dir: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for f in files_under(dir) {
+        if f.file_name()
+            .is_some_and(|n| n == wasp::backup::UNSURE || n == "LOCK" || n == "synced")
+        {
+            continue;
+        }
+        f.strip_prefix(dir)
+            .unwrap_or(&f)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .hash(&mut h);
+        std::fs::read(&f).unwrap_or_default().hash(&mut h);
+    }
+    h.finish()
+}
+
+/// What each file under `dir` holds, by its path there.
+fn file_prints(dir: &Path) -> BTreeMap<String, u64> {
+    use std::hash::{Hash, Hasher};
+    files_under(dir)
+        .into_iter()
+        .filter(|f| f.file_name().is_none_or(|n| n != "LOCK" && n != "synced"))
+        .map(|f| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::fs::read(&f).unwrap_or_default().hash(&mut h);
+            (
+                f.strip_prefix(dir)
+                    .unwrap_or(&f)
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+                h.finish(),
+            )
+        })
+        .collect()
+}
+
+/// A new folder off the device for a restore.
+fn scratch_dir() -> PathBuf {
+    let scratch = env::temp_dir().join(format!(
+        "outage-wasp-backups-restore-{}-{}-{}",
+        std::process::id(),
+        SCRATCH.fetch_add(1, Ordering::Relaxed),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&scratch);
+    scratch
+}
+
+fn text(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}

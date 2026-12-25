@@ -1,0 +1,19 @@
+# The crash scenario of wasp's backup passes (crates/wasp/src/backup.rs in
+# jamesgober/gateway-io) on outage's kernel backend. Not part of the outage
+# crate: `cargo run --manifest-path cases/wasp-backups/Cargo.toml -- dry`.
+[package]
+name = "wasp-backups-case"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+outage = { path = "../.." }
+# The code this case is about, at the commit it was written for.
+wasp = { git = "https://github.com/jamesgober/gateway-io", rev = "3e4121877c1390706c95d023237f12d5900697ea", default-features = false, features = ["store-nex"] }
+# To make the backup from before marks unreadable in a way that is not
+# damage, and to check it reads so.
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.55" }
+
+[workspace]

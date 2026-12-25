@@ -1,0 +1,189 @@
+name: Case (wasp backups)
+
+# The crash scenario of wasp's backup passes (cases/wasp-backups): the
+# workload and its check once with no power cut, then every state a power
+# cut could leave on a real ext4 and a real XFS over dm-log-writes, from an
+# empty backup folder plain and sealed, and from three other starting
+# states sealed.
+#
+# Started by hand, against the pinned commit of jamesgober/gateway-io or
+# another one (`rev`), and on a pull request that changes the case.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: "The gateway-io commit to run against (empty: the one in Cargo.lock)"
+        required: false
+        default: ""
+      subsets:
+        description: "Subsets of the cached writes tried at each logged entry"
+        required: false
+        default: "32"
+      second:
+        description: "States of a second power cut during recovery (0: none)"
+        required: false
+        default: "2000"
+  pull_request:
+    paths:
+      - "cases/wasp-backups/**"
+      - ".github/workflows/wasp-backups.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wasp-backups-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CASE: cases/wasp-backups/Cargo.toml
+
+jobs:
+  dry:
+    name: No power cut
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cases/wasp-backups
+      - name: The gateway-io commit
+        if: inputs.rev != ''
+        run: sed -i "s/rev = \"[0-9a-f]*\"/rev = \"${{ inputs.rev }}\"/" cases/wasp-backups/Cargo.toml
+      - name: Format and clippy
+        run: |
+          cargo fmt --manifest-path "$CASE" -- --check
+          cargo clippy --manifest-path "$CASE" -- -D warnings
+      - name: The workload and its check, plain and sealed, from each start
+        run: |
+          for from in "" "--from old" "--from unreadable" "--from aside"; do
+            cargo run --manifest-path "$CASE" -- dry $from --twice
+            cargo run --manifest-path "$CASE" -- dry --sealed $from --twice
+          done
+      - name: The check finds a faulty backup
+        run: |
+          # A finished mark on a base with a file gone, the folder marked as
+          # running: the restore must refuse it, and the check say so.
+          out=$(cargo run -q --manifest-path "$CASE" -- dry --plant half-good 2>&1) && {
+            echo "::error::a finished mark on a half-copied base passed the check"
+            exit 1
+          }
+          grep -q "refuses a restore" <<<"$out" || {
+            echo "::error::the half-copied base failed for another reason"
+            exit 1
+          }
+          # A file of an original taken out of the backup: --verify must
+          # refuse the folder.
+          out=$(cargo run -q --manifest-path "$CASE" -- dry --plant missing-file 2>&1) && {
+            echo "::error::a backup without an original's file passed the check"
+            exit 1
+          }
+          grep -q "verify refuses it: .*have no file in it" <<<"$out" || {
+            echo "::error::--verify did not refuse the backup without an original's file"
+            exit 1
+          }
+
+  kernel:
+    name: Power cuts (${{ matrix.fs }}, ${{ matrix.store }}, ${{ matrix.from }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ext4, xfs]
+        store: [plain, sealed]
+        # empty: three passes into an empty folder, with items between.
+        from: [empty]
+        include:
+          # A backup from before marks; the same, unreadable; copies set
+          # aside for a prune. Sealed, on each file system.
+          - { fs: ext4, store: sealed, from: old }
+          - { fs: xfs, store: sealed, from: old }
+          - { fs: ext4, store: sealed, from: unreadable }
+          - { fs: xfs, store: sealed, from: unreadable }
+          - { fs: ext4, store: sealed, from: aside }
+          - { fs: xfs, store: sealed, from: aside }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cases/wasp-backups
+      - name: The gateway-io commit
+        if: inputs.rev != ''
+        run: sed -i "s/rev = \"[0-9a-f]*\"/rev = \"${{ inputs.rev }}\"/" cases/wasp-backups/Cargo.toml
+      - name: Build
+        run: cargo build --release --manifest-path "$CASE"
+      # Without the module there is nothing to run, and the job says so and
+      # fails: it must never pass by skipping.
+      - name: The device-mapper modules
+        run: bash .github/scripts/dm-log-writes.sh "${{ matrix.fs }}"
+      # The report of a state that fails goes to a file the next step
+      # encrypts, and the log says only that one failed.
+      - name: Crash states on a real file system
+        env:
+          SUBSETS: ${{ inputs.subsets || '32' }}
+          SECOND: ${{ inputs.second || '2000' }}
+        run: |
+          set -uo pipefail
+          sudo mkdir -p /mnt/outage
+          sealed=""
+          [ "${{ matrix.store }}" = sealed ] && sealed="--sealed"
+          from=""
+          [ "${{ matrix.from }}" != empty ] && from="--from ${{ matrix.from }}"
+          cases/wasp-backups/target/release/wasp-backups-case kernel $sealed $from \
+            --fs "${{ matrix.fs }}" \
+            --work "$RUNNER_TEMP/wasp" \
+            --mount /mnt/outage \
+            --subsets "$SUBSETS" \
+            --second "$SECOND" \
+            --failures "$RUNNER_TEMP/failures.txt" | tee "$RUNNER_TEMP/result.txt"
+          status=${PIPESTATUS[0]}
+          {
+            echo "### wasp backups, ${{ matrix.from }}, ${{ matrix.store }}, on ${{ matrix.fs }}, kernel $(uname -r)"
+            echo
+            echo "gateway-io $(grep -A2 'name = "wasp"' cases/wasp-backups/Cargo.lock | grep -o '#[0-9a-f]*' | head -1)"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/result.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # A pass that checked nothing is not a pass.
+          if [ "$status" = 0 ]; then
+            grep -Eq '^[1-9][0-9]* crash states checked' "$RUNNER_TEMP/result.txt"
+            status=$?
+          fi
+          exit "$status"
+      - name: Seal the report of a failure
+        if: always()
+        run: |
+          set -eu
+          [ -s "$RUNNER_TEMP/failures.txt" ] || exit 0
+          cd "$RUNNER_TEMP"
+          openssl rand -hex 32 > report.key
+          openssl enc -aes-256-cbc -pbkdf2 -pass file:report.key -in failures.txt -out report.enc
+          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/survey/report-key.pem" \
+            -pkeyopt rsa_padding_mode:oaep -in report.key -out report.key.enc
+          rm -f failures.txt report.key
+      - name: Keep the sealed report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-report-wasp-backups-${{ matrix.fs }}-${{ matrix.store }}-${{ matrix.from }}
+          path: |
+            ${{ runner.temp }}/report.enc
+            ${{ runner.temp }}/report.key.enc
+          if-no-files-found: ignore
+      - name: Nothing left mounted or mapped
+        if: always()
+        run: |
+          findmnt /mnt/outage && { echo "::error::/mnt/outage is still mounted"; exit 1; } || true
+          sudo dmsetup ls
+          sudo losetup -a

@@ -1,0 +1,118 @@
+# wasp backups
+
+The crash scenario of wasp's backup passes (`back_up_once` in
+`crates/wasp/src/backup.rs` of jamesgober/gateway-io), run on outage's
+kernel backend. It is not part of the outage crate.
+
+## The workload
+
+A site with a database, the originals of one realm (sealed with
+`--sealed`, the database keyed from the same master secret) and its audit
+file. Each round makes an account, a post and an original, with a line in
+the audit file after each. A backup pass goes into `backup/` the way the
+running site makes one: the folder marked as running, the database's
+backup (a new base, or the commits since), the audit files, the originals'
+files and their check against SHA-256, the finished mark, then pruning of
+old copies set aside.
+
+How the folder starts (`--from`):
+
+- empty (the default): a round, then three passes with a round before
+  each of the next two.
+- `old`: a round and a pass, its marks taken away, as a release before
+  marks left its backup (the same nex-db wrote it, so nothing else
+  differs). Then a round and the first pass that finds it.
+- `unreadable`: the same, with one of the backup's base files taken out:
+  nex-db can't read it and says so as a file it can't read, not as damage
+  (the workload checks that). The first pass after it fails reading it and
+  leaves it; the second puts it aside as `nex.<time>.unreadable` and
+  begins a new base.
+- `aside`: a round and a pass, then five copies of its backup set aside:
+  `nex.100.old` with its finished mark (whole), `nex.200.old` noted as
+  finished but not known to be whole, and `nex.300.old` to `nex.500.old`
+  with no marks. Then a round and a pass, whose prune removes
+  `nex.300.old`.
+
+A power cut can fall at every write, sync and rename of all of it.
+
+## The check
+
+Every crash state is checked in two legs.
+
+The site's own data first: every item made is there whole (an original
+with its file, read back against its SHA-256), the one under way there or
+not, and nothing else.
+
+**The restore leg**, on the backup folder exactly as the cut left it:
+`wasp restore --verify`, then `wasp restore` into a new folder off the
+device.
+
+- Neither changes the folder (nex-db's `LOCK` and `synced` files, which a
+  restore from a backup writes in it, aside), and the two agree.
+- With no pass finished, a restore may refuse; when the newest pass was cut
+  short, with its "no backup before it ran to its end" message, and it
+  leaves no database behind. A restore of the unreadable backup from
+  before marks fails while nex-db copies it, and may leave part of a
+  database in the new folder: counted, not failed.
+- Else it restores a finished pass, the one the folder's newest finished
+  mark names: the newest pass that returned finished, or the one under way
+  once its mark landed, never one cut short before that. The restored site
+  opens and holds every item made before that pass began, each whole, and
+  nothing never made.
+- Once a pass has finished whole, no restore says "not known to be whole".
+- `wasp account cleanup`, then `--clear`, run on what it restored, and
+  leave nothing to clear.
+
+**The start leg**: the site opens again and runs its next pass, which must
+finish. `--verify` of the folder is then clean, and a restore goes to that
+pass's commit and holds every item the site holds; cleanup runs clean on
+it. With `--from unreadable`, while the old backup is still in place and
+has not failed a read yet, that pass fails reading it, and the one after
+must finish.
+
+In every state, before and after the start leg:
+
+- a backup set aside as `nex.<time>.unreadable` holds what the old backup
+  held: nothing was written into it, and it is never removed; the old
+  backup is always somewhere in the folder.
+- each copy set aside is there as it was, or gone; and gone only when a
+  prune may remove it: `nex.100.old` once a newer copy known to be whole is
+  set aside, `nex.200.old` once a newer one with a finished mark is, any of
+  them once two newer copies are. (A pass after a crash may find the
+  database's log moved past the backup, set it aside as `nex.<time>.old`
+  and begin a new base; that copy is newer than all five.)
+- a copy known to be whole is always left, the folder's own or one set
+  aside.
+
+The check's own writes (the start leg's pass) can be cut by a second power
+cut; the check then runs again on what that left, and a restore may also
+go to that pass once its mark landed.
+
+## Running it
+
+With no power cut:
+
+```sh
+cargo run --manifest-path cases/wasp-backups/Cargo.toml -- dry
+cargo run --manifest-path cases/wasp-backups/Cargo.toml -- dry --sealed --from unreadable
+```
+
+`--stop-after N` stops the workload after its first `N` marks and checks
+that state. `--twice` runs the check a second time on what its own writes
+left. `--plant half-good` takes a base file out of the finished backup,
+marks the folder as running and writes a finished mark at its last commit:
+the restore must refuse it. `--plant missing-file` takes the backup's copy
+of an original out: `--verify` must refuse the folder. The workflow runs both.
+
+On a real file system over `dm-log-writes` (Linux, root or passwordless
+`sudo`, the `dm-log-writes` module):
+
+```sh
+cargo build --release --manifest-path cases/wasp-backups/Cargo.toml
+cases/wasp-backups/target/release/wasp-backups-case kernel --fs ext4 \
+  --work /tmp/wasp --mount /mnt/outage --sealed --from aside
+```
+
+Each run prints outage's count of crash states, the count of first-crash
+states told apart by what their files hold, those by where the first crash
+fell, and what the restore leg found.
