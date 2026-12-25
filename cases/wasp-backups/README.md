@@ -47,13 +47,15 @@ not, and nothing else.
 `wasp restore --verify`, then `wasp restore` into a new folder off the
 device.
 
-- Neither changes the folder (nex-db's `LOCK` and `synced` files, which a
-  restore from a backup writes in it, aside), and the two agree.
+- Neither changes the folder, and the two agree. nex-db's `LOCK` and
+  `synced` files, which a restore from a backup writes in it today, are
+  counted when they change; with `--read-only-restore` any change fails.
 - With no pass finished, a restore may refuse; when the newest pass was cut
   short, with its "no backup before it ran to its end" message, and it
   leaves no database behind. A restore of the unreadable backup from
   before marks fails while nex-db copies it, and may leave part of a
-  database in the new folder: counted, not failed.
+  database in the new folder: counted, not failed; with `--strict-restore`
+  it fails too.
 - Else it restores a finished pass, the one the folder's newest finished
   mark names: the newest pass that returned finished, or the one under way
   once its mark landed, never one cut short before that. The restored site
@@ -114,5 +116,9 @@ cases/wasp-backups/target/release/wasp-backups-case kernel --fs ext4 \
 ```
 
 Each run prints outage's count of crash states, the count of first-crash
-states told apart by what their files hold, those by where the first crash
-fell, and what the restore leg found.
+states told apart by what their files hold, and by where the first crash
+fell: the states told apart, the first-crash checks run (outage may check
+one state more than once), and the checks after a second crash. Then how
+many passes set the backup aside and began a new base, in the workload and
+after a crash, and the bytes of each new base; and what the restore leg
+found.

@@ -54,9 +54,10 @@ use wasp::{
 };
 
 const USAGE: &str = "usage: wasp-backups-case dry [--sealed] [--from old|unreadable|aside] \
-[--stop-after N] [--twice] [--plant half-good|missing-file] [DIR]
+[--stop-after N] [--twice] [--plant half-good|missing-file] [--strict-restore] [--read-only-restore] [DIR]
        wasp-backups-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] \
-[--from old|unreadable|aside] [--subsets N] [--block BYTES] [--second N] [--failures FILE]";
+[--from old|unreadable|aside] [--subsets N] [--block BYTES] [--second N] [--failures FILE] \
+[--strict-restore] [--read-only-restore]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -115,6 +116,19 @@ fn set_from(name: &str) -> Result<(), String> {
 
 // ----- dry and kernel ----------------------------------------------------------
 
+/// `--strict-restore`: a restore that fails leaves nothing in the new
+/// folder, on every path (once wasp's restore cleans up after itself).
+static STRICT_RESTORE: AtomicBool = AtomicBool::new(false);
+/// `--read-only-restore`: a restore leaves the backup folder byte for byte
+/// as it was, nex-db's `LOCK` and `synced` files too (once nex-db reads a
+/// backup without writing in it). Until then such a change is counted.
+static READ_ONLY_RESTORE: AtomicBool = AtomicBool::new(false);
+
+/// Passes that set the backup aside and began a new base: in the workload,
+/// in the start leg, and the bytes of each new base.
+#[allow(clippy::type_complexity)]
+static NEW_BASES: Mutex<(usize, usize, Vec<u64>)> = Mutex::new((0, 0, Vec::new()));
+
 /// `dry --plant`: what is done to the backup folder before the first check.
 static PLANT: Mutex<Option<String>> = Mutex::new(None);
 
@@ -130,6 +144,8 @@ fn dry(args: &[String]) -> Result<(), String> {
             "--sealed" => sealed = true,
             "--twice" => twice = true,
             "--from" => set_from(value()?)?,
+            "--strict-restore" => STRICT_RESTORE.store(true, Ordering::Relaxed),
+            "--read-only-restore" => READ_ONLY_RESTORE.store(true, Ordering::Relaxed),
             "--stop-after" => {
                 STOP_AFTER.store(value()?.parse().map_err(text)?, Ordering::Relaxed);
             }
@@ -205,6 +221,8 @@ impl Options {
                 "--mount" => mount = Some(value()?.clone()),
                 "--sealed" => sealed = true,
                 "--from" => set_from(value()?)?,
+                "--strict-restore" => STRICT_RESTORE.store(true, Ordering::Relaxed),
+                "--read-only-restore" => READ_ONLY_RESTORE.store(true, Ordering::Relaxed),
                 "--subsets" => subsets = value()?.parse().map_err(text)?,
                 "--block" => block = value()?.parse().map_err(text)?,
                 "--second" => second = value()?.parse().map_err(text)?,
@@ -298,11 +316,24 @@ fn print_counts() {
         FIRSTS.lock().unwrap_or_else(|p| p.into_inner()).len()
     );
     println!(
-        "by where the first crash fell: first-crash states, then checks after a second crash:"
+        "by where the first crash fell: first-crash states told apart, first-crash checks run \
+         (the same state may be checked more than once), checks after a second crash:"
     );
-    for (phase, (firsts, seconds)) in PHASES.lock().unwrap_or_else(|p| p.into_inner()).iter() {
-        println!("  {:>7} {:>7}  {phase}", firsts.len(), seconds);
+    for (phase, (firsts, tried, seconds)) in PHASES.lock().unwrap_or_else(|p| p.into_inner()).iter()
+    {
+        println!("  {:>7} {:>7} {:>7}  {phase}", firsts.len(), tried, seconds);
     }
+    let bases = NEW_BASES.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    println!(
+        "passes that set the backup aside and began a new base: {} in the workload, {} after \
+         a crash; bytes in each new base: {}",
+        bases.0,
+        bases.1,
+        match (bases.2.iter().min(), bases.2.iter().max()) {
+            (Some(lo), Some(hi)) => format!("{lo} to {hi}, {} in all", bases.2.iter().sum::<u64>()),
+            _ => "none".to_owned(),
+        }
+    );
     println!("what the restore leg found, in checks:");
     for (what, n) in OUTCOMES.lock().unwrap_or_else(|p| p.into_inner()).iter() {
         println!("  {n:>7}  {what}");
@@ -565,7 +596,26 @@ impl Site {
         )]));
         let files: Arc<dyn Objects> = self.files.clone();
         let blobs: Blobs = vec![("users.originals".to_owned(), files)];
-        wasp::backup::back_up_once(&self.db, &dir.join("backup"), Some(dir), &blobs, &stores)
+        let to = dir.join("backup");
+        let pass = wasp::backup::back_up_once(&self.db, &to, Some(dir), &blobs, &stores);
+        if let Ok(made) = &pass.made
+            && !made.incremental
+            && made.set_aside.is_some()
+        {
+            let bytes: u64 = files_under(&to.join("nex"))
+                .iter()
+                .filter_map(|f| std::fs::metadata(f).ok())
+                .map(|m| m.len())
+                .sum();
+            let mut bases = NEW_BASES.lock().unwrap_or_else(|p| p.into_inner());
+            if dir.join("outage-check-ran").exists() {
+                bases.1 += 1;
+            } else {
+                bases.0 += 1;
+            }
+            bases.2.push(bytes);
+        }
+        pass
     }
 }
 
@@ -830,7 +880,7 @@ static FIRSTS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// By where the first crash fell: the first-crash states, and the checks
 /// after a second crash.
 #[allow(clippy::type_complexity)]
-static PHASES: Mutex<BTreeMap<String, (BTreeSet<u64>, usize)>> = Mutex::new(BTreeMap::new());
+static PHASES: Mutex<BTreeMap<String, (BTreeSet<u64>, usize, usize)>> = Mutex::new(BTreeMap::new());
 /// What the restore leg found.
 static OUTCOMES: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 static SCRATCH: AtomicUsize = AtomicUsize::new(0);
@@ -873,6 +923,7 @@ fn check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
         match print {
             Some(print) => {
                 entry.0.insert(print);
+                entry.2 += 1;
                 FIRSTS
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -1031,6 +1082,7 @@ fn restore_leg(
     let secret = sealed.then(|| dir.join("gate.key"));
     let before = fingerprint(&to);
     let before_files = file_prints(&to);
+    let before_bytes = all_prints(&to);
     let verified = wasp::backup::verify(&to, secret.as_deref());
     let scratch = scratch_dir();
     let restored = wasp::backup::restore(&to, &scratch, secret.as_deref());
@@ -1046,6 +1098,27 @@ fn restore_leg(
             return Err(format!(
                 "a restore or its check changed the backup folder: {changed:?}"
             ));
+        }
+        let after_bytes = all_prints(&to);
+        if after_bytes != before_bytes {
+            let changed: Vec<&String> = before_bytes
+                .iter()
+                .filter(|(f, p)| after_bytes.get(*f) != Some(p))
+                .map(|(f, _)| f)
+                .chain(
+                    after_bytes
+                        .keys()
+                        .filter(|f| !before_bytes.contains_key(*f)),
+                )
+                .collect();
+            if READ_ONLY_RESTORE.load(Ordering::Relaxed) {
+                return Err(format!(
+                    "a restore or its check wrote in the backup folder: {changed:?}"
+                ));
+            }
+            outcome("a restore or its check rewrote nex-db's LOCK or synced files in the backup");
+        } else {
+            outcome("the backup folder byte for byte as it was after the restore");
         }
         let good = read_good(&to);
         let running = to.join(wasp::backup::RUNNING).exists();
@@ -1081,7 +1154,11 @@ fn restore_leg(
                     // nex-db failing partway through a backup it can't
                     // read: counted, and told apart from a refusal by the
                     // marks, which must leave nothing.
-                    if from() == UNREADABLE && good.is_none() && !running {
+                    if from() == UNREADABLE
+                        && good.is_none()
+                        && !running
+                        && !STRICT_RESTORE.load(Ordering::Relaxed)
+                    {
                         outcome(
                             "refused, failing to read the backup from before marks, and left \
                              a half-restored database in the new folder",
@@ -1490,6 +1567,25 @@ fn file_prints(dir: &Path) -> BTreeMap<String, u64> {
     files_under(dir)
         .into_iter()
         .filter(|f| f.file_name().is_none_or(|n| n != "LOCK" && n != "synced"))
+        .map(|f| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::fs::read(&f).unwrap_or_default().hash(&mut h);
+            (
+                f.strip_prefix(dir)
+                    .unwrap_or(&f)
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+                h.finish(),
+            )
+        })
+        .collect()
+}
+
+/// What each file under `dir` holds, by its path there, every file.
+fn all_prints(dir: &Path) -> BTreeMap<String, u64> {
+    use std::hash::{Hash, Hasher};
+    files_under(dir)
+        .into_iter()
         .map(|f| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             std::fs::read(&f).unwrap_or_default().hash(&mut h);

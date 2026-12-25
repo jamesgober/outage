@@ -258,9 +258,12 @@ fn kernel(options: &Options) -> Result<(), String> {
         "first-crash states, told apart by what their files hold: {}",
         FIRSTS.lock().unwrap_or_else(|p| p.into_inner()).len()
     );
-    println!("by commit: first-crash states, then checks after a second crash in them:");
-    for (part, (firsts, seconds)) in PARTS.lock().unwrap_or_else(|p| p.into_inner()).iter() {
-        println!("  {:>7} {:>7}  {part}", firsts.len(), seconds);
+    println!(
+        "by commit: first-crash states told apart, first-crash checks run (the same state \
+         may be checked more than once), checks after a second crash in them:"
+    );
+    for (part, (firsts, tried, seconds)) in PARTS.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        println!("  {:>7} {:>7} {:>7}  {part}", firsts.len(), tried, seconds);
     }
     Ok(())
 }
@@ -819,7 +822,9 @@ fn check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(print);
             if let Some(part) = part {
-                parts.entry(part).or_default().0.insert(print);
+                let entry = parts.entry(part).or_default();
+                entry.0.insert(print);
+                entry.2 += 1;
             }
         }
         None => {
@@ -865,7 +870,7 @@ static FIRSTS: Mutex<std::collections::BTreeSet<u64>> =
 /// the first-crash states in it, and the checks after a second crash
 /// whose first crash fell in it.
 #[allow(clippy::type_complexity)]
-static PARTS: Mutex<BTreeMap<String, (std::collections::BTreeSet<u64>, usize)>> =
+static PARTS: Mutex<BTreeMap<String, (std::collections::BTreeSet<u64>, usize, usize)>> =
     Mutex::new(BTreeMap::new());
 
 /// Which commit the last mark leaves under way or just returned, and how
