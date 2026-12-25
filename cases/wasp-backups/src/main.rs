@@ -163,12 +163,13 @@ fn dry(args: &[String]) -> Result<(), String> {
                     "aside-cut",
                     "aside-no-good",
                     "aside-missing-file",
+                    "aside-older",
                 ]
                 .contains(&what.as_str())
                 {
                     return Err(format!(
                         "--plant half-good|missing-file|blob-tmp|old-window|mark-lost|aside-cut|\
-                         aside-no-good|aside-missing-file, not {what}"
+                         aside-no-good|aside-missing-file|aside-older, not {what}"
                     ));
                 }
                 *PLANT.lock().unwrap_or_else(|p| p.into_inner()) = Some(what);
@@ -1314,6 +1315,35 @@ impl Model {
             .filter(|p| p.3.is_none())
             .map(|p| (p.0, p.1, p.2))
     }
+
+    /// Where a restore may go, and what it must hold there: the newest
+    /// finished pass; the pass under way when a mark (`mark`) landed at
+    /// its commit; after a second crash, the start leg's pass when its
+    /// mark landed (the site at `now`, holding `items_now`).
+    fn may_go(
+        &self,
+        mark: Option<u64>,
+        now: u64,
+        items_now: &BTreeSet<usize>,
+    ) -> Vec<(String, u64, BTreeSet<usize>)> {
+        let mut may = Vec::new();
+        if let Some((n, made, position)) = self.last_good() {
+            may.push((format!("pass {n}"), position, (0..made).collect()));
+        }
+        if let Some((n, made, position)) = self.pass_under_way()
+            && mark == Some(position)
+        {
+            may.push((
+                format!("pass {n}, under way"),
+                position,
+                (0..made).collect(),
+            ));
+        }
+        if SECOND.load(Ordering::Relaxed) && mark == Some(now) {
+            may.push(("the start leg's pass".to_owned(), now, items_now.clone()));
+        }
+        may
+    }
 }
 
 /// First-crash states seen, by what their files hold.
@@ -1586,7 +1616,12 @@ fn restore_leg(
                     "a restore or its check changed the backup folder: {changed:?}"
                 ));
             }
-            let cut = wal_cut(dir, &to, &wal_before, point_before.as_ref(), sealed)?;
+            let may: Vec<u64> = m
+                .may_go(read_good(&to).map(|g| g.0), now, items_now)
+                .iter()
+                .map(|(_, p, _)| *p)
+                .collect();
+            let cut = wal_cut(dir, &to, &wal_before, point_before.as_ref(), &may, sealed)?;
             outcome(
                 "a restore or its check cut the end off the backup's log (nex-db), with the \
                  restore point and the database restored the same",
@@ -1648,9 +1683,16 @@ fn restore_leg(
         let said = match (&verified, restored) {
             (Ok(_), Ok(said)) => said,
             (Err(v), Err(r)) => {
-                if let Some(copy) =
-                    aside_refusal(dir, &to, &scratch, m, sealed, &before_bytes, &r, v)?
-                {
+                if let Some(copy) = aside_refusal(
+                    dir,
+                    &to,
+                    &scratch,
+                    (m, now, items_now),
+                    sealed,
+                    &before_bytes,
+                    &r,
+                    v,
+                )? {
                     outcome(format!(
                         "refused, naming the set-aside copy; restored from it by its path, \
                          whole ({copy})"
@@ -1723,23 +1765,8 @@ fn restore_leg(
             let at = site.db.position();
             let items = site.items().map_err(|e| format!("restored: {e}"))?;
             // Where it may go, and what it must hold there.
-            let mut may: Vec<(String, u64, BTreeSet<usize>)> = Vec::new();
-            if let Some((n, made, position)) = m.last_good() {
-                may.push((format!("pass {n}"), position, (0..made).collect()));
-            }
             let mark_at = good.as_ref().map(|g| g.0);
-            if let Some((n, made, position)) = m.pass_under_way()
-                && mark_at == Some(position)
-            {
-                may.push((
-                    format!("pass {n}, under way"),
-                    position,
-                    (0..made).collect(),
-                ));
-            }
-            if SECOND.load(Ordering::Relaxed) && mark_at == Some(now) {
-                may.push(("the start leg's pass".to_owned(), now, items_now.clone()));
-            }
+            let may = m.may_go(mark_at, now, items_now);
             let Some((which, _, must)) = may.iter().find(|(_, p, _)| *p == at) else {
                 return Err(format!(
                     "the restore went to commit {at}; the finished passes it may go to are \
@@ -1833,22 +1860,21 @@ fn wal_bytes(to: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// A restore or its check changed the backup's log: counted (and how much
-/// it cut, returned) only with no pass running, each file afterwards an
-/// exact prefix of what it was, the restore point the same, and a restore
-/// of a copy of the folder as it was giving the same database as a
-/// restore of the folder now. Anything else fails.
+/// it cut, returned) only with each file afterwards an exact prefix of what
+/// it was, the restore point the same, and a restore of a copy of the
+/// folder as it was giving the same database as a restore of the folder
+/// now; with a running mark left by a pass a crash cut, that database at
+/// one of `may` (the newest finished pass, or one whose mark landed).
+/// Anything else fails. No pass is under way while the check runs this:
+/// it runs none.
 fn wal_cut(
     dir: &Path,
     to: &Path,
     before: &BTreeMap<String, Vec<u8>>,
     point_before: Option<&wasp::backup::RestorePoint>,
+    may: &[u64],
     sealed: bool,
 ) -> Result<u64, String> {
-    if to.join(wasp::backup::RUNNING).exists() {
-        return Err(
-            "a restore or its check changed the backup's log, with a pass running".to_owned(),
-        );
-    }
     let after = wal_bytes(to);
     let mut cut = 0u64;
     for (f, b) in before {
@@ -1891,6 +1917,13 @@ fn wal_cut(
             return Err(format!(
                 "a restore or its check cut the backup's log: a copy as it was restores to \
                  {was:?}, the folder now to {now:?}"
+            ));
+        }
+        if to.join(wasp::backup::RUNNING).exists() && !may.contains(&now.0) {
+            return Err(format!(
+                "a restore or its check cut the log of a backup a crash cut short, and it \
+                 restores to commit {}, not the newest finished pass ({may:?})",
+                now.0
             ));
         }
         Ok(cut)
@@ -1946,7 +1979,7 @@ fn aside_refusal(
     dir: &Path,
     to: &Path,
     scratch: &Path,
-    m: &Model,
+    (m, now, items_now): (&Model, u64, &BTreeSet<usize>),
     sealed: bool,
     before_bytes: &BTreeMap<String, u64>,
     r: &str,
@@ -2006,17 +2039,26 @@ fn aside_refusal(
             let items = site
                 .items()
                 .map_err(|e| format!("restored from {name}: {e}"))?;
-            let Some((n, made, _, _)) = m.passes.iter().find(|p| p.3 == Some(true) && p.2 == at)
-            else {
+            // The newest finished pass, never an older one: a copy of an
+            // older pass left alone means wasp lost the newer.
+            let mark = std::fs::read_to_string(path.join(wasp::backup::GOOD))
+                .or_else(|_| std::fs::read_to_string(path.join(wasp::backup::ENDED)))
+                .ok()
+                .and_then(|t| t.lines().next()?.trim().parse::<u64>().ok());
+            let may = m.may_go(mark, now, items_now);
+            let Some((n, _, must)) = may.iter().find(|(_, p, _)| *p == at) else {
                 return Err(format!(
-                    "the set-aside copy {name} restores to commit {at}, no finished pass's"
+                    "the set-aside copy {name} restores to commit {at}; the newest finished \
+                     pass is at {:?}",
+                    may.iter().map(|(w, p, _)| (w, p)).collect::<Vec<_>>()
                 ));
             };
-            if let Some(k) = (0..*made).find(|k| !items.contains(k)) {
+            if let Some(k) = must.iter().find(|k| !items.contains(k)) {
                 return Err(format!(
-                    "the set-aside copy {name} restores to pass {n}, and lacks item {k}"
+                    "the set-aside copy {name} restores to {n}, and lacks item {k}"
                 ));
             }
+            let made = &must.len();
             if let Some(k) = items.iter().find(|k| !m.made.contains(k)) {
                 return Err(format!(
                     "the set-aside copy {name} holds item {k}, never made"
@@ -2027,8 +2069,8 @@ fn aside_refusal(
                 .unwrap_or(0);
             if lines < *made {
                 return Err(format!(
-                    "the set-aside copy {name} restores to pass {n} with {lines} audit line(s), \
-                     and {made} item(s) were made before it"
+                    "the set-aside copy {name} restores to {n} with {lines} audit line(s), and \
+                     {made} item(s) were made before it"
                 ));
             }
             cleanup_clean(&site)
@@ -2070,13 +2112,15 @@ fn log_rule(sealed: bool) -> Result<(), String> {
             .max_by_key(|(_, b)| b.len())
             .map(|(f, b)| (f.clone(), b.clone()))
             .ok_or("the backup has no log file")?;
-        let point = wasp::backup::restore_point(&to).ok();
+        let at = restored_tally(&to, sealed.then(|| dir.join("gate.key")).as_deref(), sealed)?.0;
+        let running = to.join(wasp::backup::RUNNING);
         let mut said = Vec::new();
-        let mut try_one = |name: &str, before: Vec<u8>, after: Vec<u8>, pass: bool| {
+        let mut try_one = |name: &str, before: Vec<u8>, after: Vec<u8>, may: &[u64], pass: bool| {
+            let point = wasp::backup::restore_point(&to).ok();
             let mut was = logs.clone();
             was.insert(f.clone(), before);
             let _ = std::fs::write(to.join(&f), &after);
-            let got = wal_cut(&dir, &to, &was, point.as_ref(), sealed);
+            let got = wal_cut(&dir, &to, &was, point.as_ref(), may, sealed);
             let _ = std::fs::write(to.join(&f), &whole);
             let ok = got.is_ok() == pass;
             said.push(format!(
@@ -2091,26 +2135,60 @@ fn log_rule(sealed: bool) -> Result<(), String> {
         };
         let mut torn = whole.clone();
         torn.extend(std::iter::repeat_n(0u8, 300));
+        let newest = [at];
         let mut ok = try_one(
             "a torn record's bytes cut off the end",
-            torn,
+            torn.clone(),
             whole.clone(),
+            &newest,
             true,
         );
         let mut middle = whole.clone();
-        let at = middle.len() / 2;
-        middle[at] ^= 0xFF;
-        ok &= try_one("a byte changed in the middle", whole.clone(), middle, false);
+        let half = middle.len() / 2;
+        middle[half] ^= 0xFF;
+        ok &= try_one(
+            "a byte changed in the middle",
+            whole.clone(),
+            middle,
+            &newest,
+            false,
+        );
         let mut longer = whole.clone();
         longer.extend_from_slice(b"more");
-        ok &= try_one("the file made longer", whole.clone(), longer, false);
+        ok &= try_one(
+            "the file made longer",
+            whole.clone(),
+            longer,
+            &newest,
+            false,
+        );
         let short = whole[..whole.len() - whole.len().min(64)].to_vec();
         ok &= try_one(
             "the end cut into its last whole record",
             whole.clone(),
             short,
+            &newest,
             false,
         );
+        // A running mark left by a pass a crash cut: the same cut is
+        // counted when the folder restores to the newest finished pass,
+        // and fails when that pass is a newer one.
+        write_synced(&running, "1\n")?;
+        ok &= try_one(
+            "a torn record's bytes cut off the end, a running mark left over",
+            torn.clone(),
+            whole.clone(),
+            &newest,
+            true,
+        );
+        ok &= try_one(
+            "the same, with the newest finished pass newer than the folder restores to",
+            torn,
+            whole.clone(),
+            &[at + 1],
+            false,
+        );
+        remove_synced(&running)?;
         for line in &said {
             println!("{line}");
         }
@@ -2268,6 +2346,23 @@ fn plant_in(dir: &Path, acked: &[Ack], sealed: bool, what: &str) -> Result<(), S
             if let Some(victim) = victim.filter(|_| m.base_try) {
                 break_old(&to.join("nex"), &victim)?;
             }
+        }
+        "aside-older" => {
+            // With --from aside, after pass 1: the newest finished backup
+            // gone, a new base cut short in its place, and only the older
+            // copies set aside beside it (pass 0's): the check must fail.
+            if from() != ASIDE {
+                return Err("--plant aside-older needs --from aside".to_owned());
+            }
+            let nex = to.join("nex");
+            std::fs::remove_dir_all(&nex).map_err(text)?;
+            copy_dir_synced(&to.join("nex.100.old"), &nex)?;
+            for mark in [wasp::backup::GOOD, wasp::backup::ENDED] {
+                if nex.join(mark).exists() {
+                    remove_synced(&nex.join(mark))?;
+                }
+            }
+            write_synced(&to.join(wasp::backup::RUNNING), "100\n")?;
         }
         "aside-cut" | "aside-no-good" | "aside-missing-file" => {
             // A new base cut short before any mark, with the finished copy

@@ -99,22 +99,30 @@ go to that pass once its mark landed.
   restore refuses and names that copy. That's taken only when the refused
   restore and its check changed nothing, in the backup or the new folder,
   a copy the message names is that one, and the copy, checked and restored
-  by its path, is whole: at a finished pass's commit, with every item that
-  pass held, every file and the audit file. Any other refusal of a folder
+  by its path, is whole: at the newest finished pass's commit (or a newer
+  one whose mark landed), with every item that pass held, every file and
+  the audit file. A copy of an older pass left alone means wasp lost the
+  newer one. Any other refusal of a folder
   with a finished pass fails. `--plant aside-cut` makes that state and must
   pass; `aside-no-good` and `aside-missing-file` take the copy's mark or
-  one of its files away and must fail.
+  one of its files away and must fail, and `aside-older` (with `--from
+  aside`) leaves only pass 0's copies beside a cut base after pass 1 and
+  must fail.
 - A restore or its check that changes the backup's log (nex-db 0.9.55
   cuts a torn record off its end) is counted, with the bytes it cut, only
-  with no pass running, each log file afterwards an exact prefix of what
-  it was, the restore point the same, and a copy of the folder as it was
-  restoring to the same database as the folder now. Anything else fails,
+  with each log file afterwards an exact prefix of what it was, the
+  restore point the same, and a copy of the folder as it was restoring to
+  the same database as the folder now; with a running mark left by a pass
+  a crash cut, that database must be the newest finished pass. (No pass is
+  under way then: the check runs none.) Anything else fails,
   and with `--read-only-restore` every change does. A log file written
   back with the same bytes at a new time is counted apart from one cut
   short (the fingerprints read bytes only, so this compares times).
   `log-rule` tries the
-  rule: a torn record's bytes cut off the end are counted; a byte changed
-  in the middle, a longer file and a cut into the last whole record fail.
+  rule: a torn record's bytes cut off the end are counted, also with a
+  running mark left over; a byte changed in the middle, a longer file, a
+  cut into the last whole record, and a left-over mark with a newer
+  finished pass fail.
 
 ## Restores beside a running pass
 

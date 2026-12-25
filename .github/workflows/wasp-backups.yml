@@ -104,6 +104,12 @@ jobs:
               echo "$out"; echo "the check took $plant"; exit 1
             fi
           done
+          # Only an older copy left, the newest finished backup gone: the
+          # check must fail.
+          if out=$(cargo run --manifest-path "$CASE" -- dry --sealed --from aside --plant aside-older 2>&1); then
+            echo "$out"; echo "the check took an older copy"; exit 1
+          fi
+          echo "$out" | grep -q "the newest finished pass is at" || { echo "$out"; exit 1; }
       - name: The rule for a restore that changed the backup's log
         run: |
           cargo run --manifest-path "$CASE" -- log-rule
