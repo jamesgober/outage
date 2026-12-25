@@ -15,5 +15,7 @@ wasp = { git = "https://github.com/jamesgober/gateway-io", rev = "5a3a5bf944e0f9
 # To make the backup from before marks unreadable in a way that is not
 # damage, and to check it reads so.
 nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.55" }
+# To see the room a plant leaves on a small file system, as wasp sees it.
+sys-lib = { version = "0.9", default-features = false }
 
 [workspace]

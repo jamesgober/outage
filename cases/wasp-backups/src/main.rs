@@ -53,8 +53,9 @@ use wasp::{
     originals::{DiskGuard, OriginalKey, OriginalRecords, OriginalStores, Originals},
 };
 
-const USAGE: &str = "usage: wasp-backups-case dry [--sealed] [--from old|unreadable|aside|restore] \
-[--stop-after N] [--twice] [--plant half-good|missing-file] [--strict-restore] [--read-only-restore] [DIR]
+const USAGE: &str =
+    "usage: wasp-backups-case dry [--sealed] [--from old|unreadable|aside|restore] \
+[--stop-after N] [--twice] [--plant NAME] [--big-old] [--strict-restore] [--read-only-restore] [DIR]
        wasp-backups-case race [--sealed] [--rounds N] [--strict-race] [DIR]
        wasp-backups-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] \
 [--from old|unreadable|aside|restore] [--subsets N] [--block BYTES] [--second N] [--failures FILE] \
@@ -154,6 +155,7 @@ fn dry(args: &[String]) -> Result<(), String> {
             "--from" => set_from(value()?)?,
             "--strict-restore" => STRICT_RESTORE.store(true, Ordering::Relaxed),
             "--read-only-restore" => READ_ONLY_RESTORE.store(true, Ordering::Relaxed),
+            "--big-old" => BIG_OLD.store(true, Ordering::Relaxed),
             "--stop-after" => {
                 STOP_AFTER.store(value()?.parse().map_err(text)?, Ordering::Relaxed);
             }
@@ -174,13 +176,16 @@ fn dry(args: &[String]) -> Result<(), String> {
                     "restore-no-key",
                     "restore-half-db",
                     "reading-left",
+                    "running-left",
+                    "no-room",
                 ]
                 .contains(&what.as_str())
                 {
                     return Err(format!(
                         "--plant half-good|missing-file|blob-tmp|old-window|mark-lost|aside-cut|\
                          aside-no-good|aside-missing-file|aside-older|restore-left|\
-                         restore-torn-audit|restore-no-key|restore-half-db|reading-left, not {what}"
+                         restore-torn-audit|restore-no-key|restore-half-db|reading-left|running-left|no-room, \
+                         not {what}"
                     ));
                 }
                 *PLANT.lock().unwrap_or_else(|p| p.into_inner()) = Some(what);
@@ -1041,7 +1046,23 @@ impl Site {
     }
 }
 
+/// `--big-old`: the first round's post is 900,000 characters of text that
+/// doesn't compress, so the backup pass 0 makes is far larger than what one
+/// pass after it adds (for `--plant no-room`).
+static BIG_OLD: AtomicBool = AtomicBool::new(false);
+
 fn body(k: usize) -> String {
+    if k == 1 && BIG_OLD.load(Ordering::Relaxed) {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        return (0..900_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                char::from(b'a' + (x % 26) as u8)
+            })
+            .collect();
+    }
     format!("The text of post {k}. ").repeat(40)
 }
 
@@ -1511,6 +1532,11 @@ fn check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
             }
             start_leg(&site, dir, &m, &items, sealed)?;
         }
+        // After the known limit of --plant running-left is reported, what
+        // the pass left is not judged.
+        if planted("running-left") && m.broken {
+            return Ok(());
+        }
         invariants(&to, &m)
     })();
     let closed = site.close();
@@ -1751,6 +1777,24 @@ fn restore_leg(
                         "refused, naming the set-aside copy; restored from it by its path, \
                          whole ({copy})"
                     ));
+                    return Ok(());
+                }
+                // A state wasp no longer makes (see --plant running-left):
+                // a running mark over the old backup that reads, unread. A
+                // restore can't tell it from a new base cut short, so a
+                // refusal naming that, leaving nothing, is taken there only.
+                if planted("running-left")
+                    && !m.broken
+                    && running
+                    && good.is_none()
+                    && r.contains("cut short")
+                    && v.contains("cut short")
+                    && scratch.read_dir().map_or(true, |mut d| d.next().is_none())
+                {
+                    outcome(
+                        "refused the old backup nobody read under a left-over running mark, \
+                         naming it as cut short",
+                    );
                     return Ok(());
                 }
                 if m.last_good().is_some() {
@@ -2564,14 +2608,98 @@ fn start_leg(
     sealed: bool,
 ) -> Result<(), String> {
     let to = dir.join("backup");
-    let first_read_left = m.broken
+    let first_read_left = || {
+        m.broken
+            && m.old.is_some_and(|old| fingerprint(&to.join("nex")) == old)
+            && !to.join("nex.read-tries").exists()
+            && !to.join("nex.reading").exists()
+            && !to.join(wasp::backup::RUNNING).exists()
+    };
+    let mut first_read_left_now = first_read_left();
+    let unread = m.old.is_some_and(|old| fingerprint(&to.join("nex")) == old)
+        && !to.join("nex").join(wasp::backup::GOOD).exists();
+    let no_room = planted("no-room") && dir.join("filler").exists();
+    // The old backup unread, its mark gone and it can't be read: what the
+    // pass after it may leave is a new base beside it, set aside untouched,
+    // or the old one marked as not known to restore, never a plain mark.
+    let unread_broken = m.broken
         && m.old.is_some_and(|old| fingerprint(&to.join("nex")) == old)
-        && !to.join("nex.read-tries").exists()
-        && !to.join("nex.reading").exists()
-        && !to.join(wasp::backup::RUNNING).exists();
+        && !to.join("nex").join(wasp::backup::GOOD).exists();
     let now = site.db.position();
+    if planted("running-left") && m.broken && unread {
+        // A known limit, reported and not judged: a running mark beside an
+        // old backup nobody read looks to wasp exactly like its own first
+        // base cut short, so it can't tell to read it (see the plant).
+        let pass = site.pass(dir);
+        let mark = match read_good(&to) {
+            None => "no finished mark",
+            Some((_, true)) => "a finished mark noted as not known to be whole",
+            Some((_, false)) => "a plain finished mark",
+        };
+        let secret = sealed.then(|| dir.join("gate.key"));
+        let verify = match wasp::backup::verify(&to, secret.as_deref()) {
+            Ok(_) => "--verify clean".to_owned(),
+            Err(e) => format!(
+                "--verify refuses: {}",
+                e.chars().take(160).collect::<String>()
+            ),
+        };
+        println!(
+            "known limit (--plant running-left, the old backup that doesn't read): the next \
+             pass {}, leaving {mark}; {verify}",
+            if pass.finished { "finished" } else { "failed" }
+        );
+        outcome("known limit: a running mark over the old backup that doesn't read, reported only");
+        return Ok(());
+    }
     let mut pass = site.pass(dir);
-    if first_read_left && !pass.finished {
+    if no_room && unread {
+        // With no room to read the old backup: the pass fails, says so,
+        // moves nothing and marks nothing; never one finished on the old
+        // backup unread. Then, with room, the next pass must end clean.
+        if pass.finished && built_on_unread(&to, m) {
+            return Err(
+                "with no room to read the old backup, a pass finished on it unread".to_owned(),
+            );
+        }
+        if !pass.finished {
+            if to.join(wasp::backup::RUNNING).exists()
+                || to.join("nex").join(wasp::backup::GOOD).exists()
+                || to.join("nex").join(wasp::backup::ENDED).exists()
+                || m.old.is_some_and(|old| fingerprint(&to.join("nex")) != old)
+            {
+                return Err(format!(
+                    "with no room to read the old backup, a pass failed and left a mark or \
+                     changed it: {:?}",
+                    pass.made
+                ));
+            }
+            let said = format!("{:?}", pass.made);
+            if !said.contains("there is no room beside it for a copy of it") {
+                return Err(format!(
+                    "with no room to read the old backup, a pass failed without saying so: {said}"
+                ));
+            }
+            outcome("with no room to read the old backup, the pass failed and moved nothing");
+            std::fs::remove_file(dir.join("filler")).map_err(text)?;
+            sync_dir(dir);
+            first_read_left_now = first_read_left();
+            pass = site.pass(dir);
+        }
+    }
+    if planted("running-left") && unread && !pass.finished {
+        // A state wasp no longer makes (see the plant): a pass may refuse
+        // it, never mark the old backup good.
+        if read_good(&to).is_some_and(|(_, noted)| !noted) {
+            return Err(format!(
+                "a pass that refused the old backup nobody read left a plain finished mark: {:?}",
+                pass.made
+            ));
+        }
+        outcome("a running mark left over an old backup nobody read: the next pass refused");
+        return Ok(());
+    }
+    if first_read_left_now && !pass.finished {
         match &pass.made {
             Err(e) if e.contains("could not be read") => {}
             other => {
@@ -2590,8 +2718,41 @@ fn start_leg(
         ));
     }
     let secret = sealed.then(|| dir.join("gate.key"));
-    wasp::backup::verify(&to, secret.as_deref())
-        .map_err(|e| format!("after the next pass, --verify refuses the folder: {e}"))?;
+    if let Err(e) = wasp::backup::verify(&to, secret.as_deref()) {
+        let plain = read_good(&to).is_some_and(|(_, noted)| !noted);
+        if unread_broken && !plain && to.join("nex").join("BACKUP").exists() {
+            let scratch = scratch_dir();
+            let r = restore_whole(&to, &scratch, secret.as_deref());
+            let left = scratch.read_dir().is_ok_and(|mut d| d.next().is_some());
+            let _ = std::fs::remove_dir_all(&scratch);
+            return match r {
+                Ok(said) => Err(format!(
+                    "after the next pass, --verify refuses the old backup nobody could read \
+                     ({e}), and a restore takes it: {said}"
+                )),
+                Err(_) if left => Err(
+                    "after the next pass, a restore of the old backup nobody could read \
+                     refused and left something in the new folder"
+                        .to_owned(),
+                ),
+                Err(_) => {
+                    outcome(
+                        "after the crash, the next pass left the old backup nobody could read \
+                         marked as not known to restore; --verify and a restore refuse it",
+                    );
+                    Ok(())
+                }
+            };
+        }
+        return Err(format!(
+            "after the next pass, --verify refuses the folder: {e}{}",
+            if plain && unread_broken {
+                " (a plain finished mark on the old backup nobody read)"
+            } else {
+                ""
+            }
+        ));
+    }
     let scratch = scratch_dir();
     let result = (|| {
         let said = restore_whole(&to, &scratch, secret.as_deref())
@@ -2669,29 +2830,44 @@ fn plant_in(dir: &Path, acked: &[Ack], sealed: bool, what: &str) -> Result<(), S
                 break_old(&to.join("nex"), &victim)?;
             }
         }
-        "reading-left" => {
-            // With --from unreadable, --stop-after 11: pass 0's mark and the
-            // base file out, as the workload said, and the folder a first
-            // read restores into left beside them, as a stop while reading
-            // leaves it. The next pass must not take the old backup as
-            // read: --verify after it must be clean.
-            let Some(Some(victim)) = m.mark_try.clone().filter(|_| m.base_try) else {
-                return Err(
-                    "--plant reading-left needs --from unreadable cut taking a base file out"
-                        .to_owned(),
-                );
-            };
-            let nex = to.join("nex");
-            let good = nex.join(wasp::backup::GOOD);
-            if good.exists() {
-                remove_synced(&good)?;
+        "reading-left" | "running-left" | "no-room" => {
+            // With --from old (--stop-after 10 or 11) or --from unreadable
+            // (--stop-after 11): pass 0's mark taken away (and the base
+            // file out), as the workload said, so the old backup is one
+            // nobody has read. Then a way the next pass might go on without
+            // reading it: the folder a first read restores into left beside
+            // it, as a stop while reading leaves it (reading-left); a
+            // running mark left by a pass that went on without reading it
+            // (running-left); or too little room on the file system for the
+            // read (no-room, DIR on a small file system). A finished backup
+            // nobody read must never look good: the check holds the next
+            // pass to it.
+            //
+            // running-left makes a state wasp itself can't make: it writes a
+            // running mark only over an old backup it has read and noted. A
+            // rollback to a build without marks could leave it, and the roll
+            // kit renames the running mark away for that. To wasp it looks
+            // exactly like its own first base cut short, so it skips the
+            // read there. Only in this plant may a restore of the old backup
+            // that reads refuse it, naming it as cut short and leaving
+            // nothing, and a pass refuse it; for the one that doesn't read,
+            // what the next pass does is reported as a known limit, neither
+            // a pass nor a failure. The crash jobs stay strict: one that
+            // ever ends in a running mark, no finished mark and the old base
+            // fails there. reading-left and no-room stay strict: with no
+            // room, the restore still goes to pass 0, the pass fails moving
+            // and marking nothing, and the pass after it, with room, ends
+            // clean.
+            unmark_old(&to, &m, what)?;
+            match what {
+                "reading-left" => {
+                    let reading = to.join("nex.reading");
+                    std::fs::create_dir_all(reading.join("log")).map_err(text)?;
+                    write_synced(&reading.join("log").join("part"), "part of a read")?;
+                }
+                "running-left" => write_synced(&to.join(wasp::backup::RUNNING), "1\n")?,
+                _ => leave_little_room(dir, &to)?,
             }
-            if nex.join(&victim).exists() {
-                break_old(&nex, &victim)?;
-            }
-            let reading = to.join("nex.reading");
-            std::fs::create_dir_all(reading.join("log")).map_err(text)?;
-            write_synced(&reading.join("log").join("part"), "part of a read")?;
         }
         "aside-older" => {
             // With --from aside, after pass 1: the newest finished backup
@@ -2860,6 +3036,96 @@ fn plant_in(dir: &Path, acked: &[Ack], sealed: bool, what: &str) -> Result<(), S
             );
         }
     }
+    Ok(())
+}
+
+/// Whether `--plant what` was given (`dry` only).
+fn planted(what: &str) -> bool {
+    PLANT.lock().unwrap_or_else(|p| p.into_inner()).as_deref() == Some(what)
+}
+
+/// A pass finished building on the old backup nobody read: the folder's
+/// backup has it in it, and no copy of it set aside holds it untouched.
+fn built_on_unread(to: &Path, m: &Model) -> bool {
+    let Some(old) = m.old else { return false };
+    let kept_aside = entries(to).into_iter().any(|(name, path)| {
+        name.starts_with("nex.")
+            && (name.ends_with(".old") || name.ends_with(".unreadable"))
+            && fingerprint(&path) == old
+    });
+    !kept_aside && to.join("nex").join("BACKUP").exists()
+}
+
+/// Takes pass 0's mark away, and with `--from unreadable` the base file,
+/// as the workload said it would: the old backup as nobody has read it.
+fn unmark_old(to: &Path, m: &Model, what: &str) -> Result<(), String> {
+    let Some(victim) = m.mark_try.clone() else {
+        return Err(format!(
+            "--plant {what} needs --from old|unreadable cut after the workload said it was \
+             taking pass 0's mark away"
+        ));
+    };
+    if victim.is_some() && !m.base_try {
+        return Err(format!(
+            "--plant {what} with --from unreadable needs --stop-after 11"
+        ));
+    }
+    let nex = to.join("nex");
+    let good = nex.join(wasp::backup::GOOD);
+    if good.exists() {
+        remove_synced(&good)?;
+    }
+    if let Some(victim) = victim
+        && nex.join(&victim).exists()
+    {
+        break_old(&nex, &victim)?;
+    }
+    Ok(())
+}
+
+/// Fills the file system `dir` is on until the room left is just over
+/// what the old backup in `to` takes: less than the read of it needs (its
+/// size and a tenth), more than the next pass's commits.
+fn leave_little_room(dir: &Path, to: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let size: u64 = files_under(&to.join("nex"))
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .sum();
+    let room =
+        || -> Result<u64, String> { Ok(sys_lib::disk::space(dir).map_err(text)?.available.raw()) };
+    let want = size + size / 25;
+    let now = room()?;
+    if now > 1 << 30 {
+        return Err(format!(
+            "--plant no-room needs DIR on a small file system (under 1 GiB free, not {now} \
+             bytes)"
+        ));
+    }
+    if now <= want {
+        return Err(format!(
+            "--plant no-room: the file system has {now} bytes free, and the backup takes {size}"
+        ));
+    }
+    let mut filler = std::fs::File::create(dir.join("filler")).map_err(text)?;
+    let chunk = vec![0x5Au8; 1 << 20];
+    loop {
+        let left = room()?;
+        if left <= want {
+            break;
+        }
+        let n = usize::try_from((left - want).min(chunk.len() as u64)).map_err(text)?;
+        filler.write_all(&chunk[..n]).map_err(text)?;
+        filler.sync_all().map_err(text)?;
+    }
+    let left = room()?;
+    if left * 10 >= size * 11 {
+        return Err(format!(
+            "--plant no-room left {left} bytes free, enough to read a backup of {size}"
+        ));
+    }
+    println!("planted: {left} bytes left free beside an old backup of {size} bytes");
     Ok(())
 }
 

@@ -1471,6 +1471,7 @@ version = "0.0.0"
 dependencies = [
  "nex-db",
  "outage 0.9.4",
+ "sys-lib 0.9.5",
  "wasp",
 ]
 

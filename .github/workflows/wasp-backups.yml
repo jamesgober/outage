@@ -85,12 +85,6 @@ jobs:
             cargo run --manifest-path "$CASE" -- dry $store --from unreadable --stop-after 10 --plant old-window --twice
             cargo run --manifest-path "$CASE" -- dry $store --from unreadable --stop-after 11 --plant old-window --twice
           done
-          # With the old backup unreadable and a first read of it stopped
-          # part way (its folder left), the next pass must not take it as
-          # read: the check accepts only a clean --verify after it.
-          for store in "" "--sealed"; do
-            cargo run --manifest-path "$CASE" -- dry $store --from unreadable --stop-after 11 --plant reading-left --strict-restore
-          done
           # Without it, a mark gone is a mark lost: the check must fail it.
           for from in old unreadable; do
             if out=$(cargo run --manifest-path "$CASE" -- dry --from $from --stop-after 9 --plant mark-lost 2>&1); then
@@ -98,6 +92,38 @@ jobs:
             fi
             echo "$out" | grep -q "its mark is gone with the workload not taking it away" || { echo "$out"; exit 1; }
           done
+      - name: An old backup nobody read
+        run: |
+          # Pass 0's mark taken away (and the base file, unreadable), then a
+          # way the next pass might go on without reading it: a first read
+          # stopped part way, a running mark left (a state wasp no longer
+          # makes), or no room for the read. A finished backup nobody read
+          # must never look good; the readable one ends plain and clean.
+          for store in "" "--sealed"; do
+            for at in "old 10" "old 11" "unreadable 11"; do
+              set -- $at
+              cargo run --manifest-path "$CASE" -- dry $store --from $1 --stop-after $2 --plant reading-left --twice --strict-restore
+              # A running mark left over it: with the old backup that doesn't
+              # read, a known limit, reported once and not judged.
+              twice="--twice"
+              [ "$1" = unreadable ] && twice=""
+              cargo run --manifest-path "$CASE" -- dry $store --from $1 --stop-after $2 --plant running-left $twice --strict-restore
+            done
+          done
+          # No room: on a small file system, with a first round whose
+          # backup is far larger than what one pass adds.
+          cargo build --release --manifest-path "$CASE"
+          sudo mkdir -p /mnt/small
+          sudo mount -t tmpfs -o size=24m,mode=1777 tmpfs /mnt/small
+          for store in "" "--sealed"; do
+            for at in "old 10" "old 11" "unreadable 11"; do
+              set -- $at
+              rm -rf /mnt/small/case /mnt/small/filler
+              cases/wasp-backups/target/release/wasp-backups-case dry $store --from $1 --stop-after $2 \
+                --plant no-room --big-old --twice --strict-restore /mnt/small/case
+            done
+          done
+          sudo umount /mnt/small
       - name: A new base cut short, with the finished copy set aside beside it
         run: |
           for store in "" "--sealed"; do

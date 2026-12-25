@@ -180,10 +180,36 @@ a mark gone without its word is a mark the cut lost, and fails.
 `--plant old-window` at `--stop-after 10` (or 11) leaves them gone after
 their words: the check must accept it. `--plant mark-lost` at
 `--stop-after 9` takes the mark away before: the check must fail it.
-`--plant reading-left` at `--stop-after 11` with `--from unreadable` leaves,
-beside the old backup with its mark and base file gone, the folder a first
-read restores into, as a stop while reading leaves it: the next pass must
-not take the old backup as read, and `--verify` after it must be clean.
+## An old backup nobody read
+
+At `--from old --stop-after 10` (or 11) and `--from unreadable --stop-after
+11`, three plants take pass 0's mark away (and the base file, unreadable) as
+the workload said, so the old backup is one nobody has read, then leave a
+way the next pass might go on without reading it. A finished backup nobody
+read must never look good; the one that reads ends in a plain, clean
+backup, and before the next pass a restore still goes to pass 0.
+
+- `reading-left`: the folder a first read restores into left beside it, as
+  a stop while reading leaves it.
+- `no-room`: too little room on the file system for the read (DIR on a
+  small file system, with `--big-old`, whose first round makes a backup far
+  larger than what a pass adds). The pass must fail, moving and marking
+  nothing; the pass after it, with room, must end clean.
+- `running-left`: a running mark left beside the old backup, as a pass that
+  went on without reading it would leave. wasp itself can't make that state
+  (it writes a running mark only over an old backup it has read and noted);
+  a rollback to a build without marks could, and the roll kit renames the
+  running mark away for that. To wasp it looks exactly like its own first
+  base cut short, so it skips the read there. Only here may a restore of
+  the old backup that reads refuse it, naming it as cut short and leaving
+  nothing, and a pass refuse it. For the one that doesn't read, what the
+  next pass does is printed as a known limit, neither a pass nor a failure.
+  The crash jobs stay strict: one that ends with a running mark, no finished
+  mark and the old base fails.
+
+After the next pass, the unreadable old backup is taken only set aside
+untouched beside a new base whose `--verify` is clean, or with no plain
+finished mark while `--verify` and a restore both refuse it.
 
 ## Running it
 
