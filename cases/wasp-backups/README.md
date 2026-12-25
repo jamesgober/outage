@@ -32,6 +32,9 @@ How the folder starts (`--from`):
   finished but not known to be whole, and `nex.300.old` to `nex.500.old`
   with no marks. Then a round and a pass, whose prune removes
   `nex.300.old`.
+- `restore`: a round and a pass, a round and a pass, the site closed, then
+  `wasp restore` of the backup into `restored/` beside it on the same
+  device.
 
 A power cut can fall at every write, sync and rename of all of it.
 
@@ -56,8 +59,9 @@ device.
   short, with its "no backup before it ran to its end" message, and it
   leaves no database behind. A restore of the unreadable backup from
   before marks fails while nex-db copies it, and may leave part of a
-  database in the new folder: counted, not failed; with `--strict-restore`
-  it fails too.
+  database in the new folder: counted, not failed. With `--strict-restore`
+  (the workflow runs it) that fails too, and so does a refusal that leaves
+  anything at all in the new folder.
 - Else it restores a finished pass, the one the folder's newest finished
   mark names: the newest pass that returned finished, or the one under way
   once its mark landed, never one cut short before that. The restored site
@@ -98,7 +102,8 @@ go to that pass once its mark landed.
   set aside beside it as `nex.<time>.old` (a new base cut short): the
   restore refuses and names that copy. That's taken only when the refused
   restore and its check changed nothing, in the backup or the new folder,
-  a copy the message names is that one, and the copy, checked and restored
+  both messages name that copy by its path with the `wasp restore` command
+  for it, and the copy, checked and restored
   by its path, is whole: at the newest finished pass's commit (or a newer
   one whose mark landed), with every item that pass held, every file and
   the audit file. A copy of an older pass left alone means wasp lost the
@@ -123,6 +128,31 @@ go to that pass once its mark landed.
   running mark left over; a byte changed in the middle, a longer file, a
   cut into the last whole record, and a left-over mark with a newer
   finished pass fail.
+
+## A restore cut part way
+
+With `--from restore`, once the restore began, each state is checked on the
+folders as the cut left them:
+
+- The backup holds what it held when the restore began (a cut of its log's
+  end is counted on the terms above).
+- The new folder's database is there whole or not at all. When it is
+  there, so are the master secret (sealed), every audit file and every
+  file sent in chat the backup holds, byte for byte, and the site opens at
+  the last pass's commit with every item made before it, each original
+  whole.
+- With no database there and the restore's own folder
+  (`nex.restoring-<time>`) left beside it, a start refuses, naming that
+  folder, and makes no database.
+- With no database there, a second restore into the same folder works,
+  keeps what the first moved in, and gives the same whole folder.
+- Once the restore returned, the database is there.
+
+`--plant restore-left` at `--stop-after 19` leaves a restore cut after it
+moved the audit file and the master secret in, with its own folder and the
+database in it: the check must pass. `restore-torn-audit` does the same with
+the audit file torn, `restore-half-db` takes a file out of the restored
+database and `restore-no-key` its master secret: each must fail.
 
 ## Restores beside a running pass
 

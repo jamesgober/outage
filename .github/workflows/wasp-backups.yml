@@ -3,8 +3,8 @@ name: Case (wasp backups)
 # The crash scenario of wasp's backup passes (cases/wasp-backups): the
 # workload and its check once with no power cut, then every state a power
 # cut could leave on a real ext4 and a real XFS over dm-log-writes, from an
-# empty backup folder plain and sealed, and from three other starting
-# states sealed.
+# empty backup folder plain and sealed, from three other starting states
+# sealed, and with a restore after the passes, cut at every write.
 #
 # Started by hand, against the pinned commit of jamesgober/gateway-io or
 # another one (`rev`), and on a pull request that changes the case.
@@ -63,9 +63,9 @@ jobs:
           cargo clippy --manifest-path "$CASE" -- -D warnings
       - name: The workload and its check, plain and sealed, from each start
         run: |
-          for from in "" "--from old" "--from unreadable" "--from aside"; do
-            cargo run --manifest-path "$CASE" -- dry $from --twice
-            cargo run --manifest-path "$CASE" -- dry --sealed $from --twice
+          for from in "" "--from old" "--from unreadable" "--from aside" "--from restore"; do
+            cargo run --manifest-path "$CASE" -- dry $from --twice --strict-restore
+            cargo run --manifest-path "$CASE" -- dry --sealed $from --twice --strict-restore
           done
       - name: Restores and checks beside a running pass
         run: |
@@ -110,6 +110,28 @@ jobs:
             echo "$out"; echo "the check took an older copy"; exit 1
           fi
           echo "$out" | grep -q "the newest finished pass is at" || { echo "$out"; exit 1; }
+      - name: A restore cut part way
+        run: |
+          # Cut after it moved the audit file and the master secret in, its
+          # own folder left with the database in it: a start refuses, and a
+          # second restore into the same folder is whole.
+          for store in "" "--sealed"; do
+            cargo run --manifest-path "$CASE" -- dry $store --from restore --stop-after 19 --plant restore-left --twice --strict-restore
+          done
+          # The same with the audit file torn, a file of the restored
+          # database gone, or the master secret gone: the check must fail.
+          must_fail() {
+            if out=$(cargo run --manifest-path "$CASE" -- dry "$@" --strict-restore 2>&1); then
+              echo "$out"; echo "the check took: $*"; exit 1
+            fi
+            echo "$out" | grep -q "$want" || { echo "$out"; exit 1; }
+          }
+          want="the audit file audit.log is not as the backup holds it"
+          must_fail --sealed --from restore --stop-after 19 --plant restore-torn-audit
+          want="the restored site"
+          must_fail --sealed --from restore --plant restore-half-db
+          want="the master secret is not"
+          must_fail --sealed --from restore --plant restore-no-key
       - name: The rule for a restore that changed the backup's log
         run: |
           cargo run --manifest-path "$CASE" -- log-rule
@@ -127,12 +149,13 @@ jobs:
             exit 1
           }
           # A file of an original taken out of the backup: --verify must
-          # refuse the folder.
+          # refuse the folder, and the restore say it is not whole.
           out=$(cargo run -q --manifest-path "$CASE" -- dry --plant missing-file 2>&1) && {
             echo "::error::a backup without an original's file passed the check"
             exit 1
           }
-          grep -q "verify refuses it: .*have no file in it" <<<"$out" || {
+          { grep -q "the restore is not whole: " <<<"$out" &&
+            grep -q "have no file in it.*--verify: .*have no file in it" <<<"$out"; } || {
             echo "::error::--verify did not refuse the backup without an original's file"
             exit 1
           }
@@ -157,6 +180,11 @@ jobs:
           - { fs: xfs, store: sealed, from: unreadable }
           - { fs: ext4, store: sealed, from: aside }
           - { fs: xfs, store: sealed, from: aside }
+          # After the passes, `wasp restore` into a new folder on the same
+          # device, cut at every write.
+          - { fs: ext4, store: sealed, from: restore }
+          - { fs: xfs, store: sealed, from: restore }
+          - { fs: ext4, store: plain, from: restore }
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -191,6 +219,7 @@ jobs:
             --mount /mnt/outage \
             --subsets "$SUBSETS" \
             --second "$SECOND" \
+            --strict-restore \
             --failures "$RUNNER_TEMP/failures.txt" | tee "$RUNNER_TEMP/result.txt"
           status=${PIPESTATUS[0]}
           {

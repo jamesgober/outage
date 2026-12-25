@@ -5,7 +5,7 @@
 //! wasp-backups-case dry [--sealed] [--from old|unreadable|aside] [--stop-after N] [--twice]
 //!                       [--plant half-good|missing-file] [DIR]
 //! wasp-backups-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed]
-//!                          [--from old|unreadable|aside] [--subsets N] [--block BYTES]
+//!                          [--from old|unreadable|aside|restore] [--subsets N] [--block BYTES]
 //!                          [--second N] [--failures FILE]
 //! ```
 //!
@@ -47,17 +47,17 @@ use outage::{
 };
 use wasp::{
     backup::Blobs,
-    blob::{BlobKeys, LocalFiles, Objects},
+    blob::{BlobKeys, LocalFiles, Objects, ReadObjects},
     content::{Content, ContentStore, Draft, Kind, Manifest, Meta, Publish},
     nex::{Added, NexAuth, NexDb, NexStore},
     originals::{DiskGuard, OriginalKey, OriginalRecords, OriginalStores, Originals},
 };
 
-const USAGE: &str = "usage: wasp-backups-case dry [--sealed] [--from old|unreadable|aside] \
+const USAGE: &str = "usage: wasp-backups-case dry [--sealed] [--from old|unreadable|aside|restore] \
 [--stop-after N] [--twice] [--plant half-good|missing-file] [--strict-restore] [--read-only-restore] [DIR]
        wasp-backups-case race [--sealed] [--rounds N] [--strict-race] [DIR]
        wasp-backups-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] \
-[--from old|unreadable|aside] [--subsets N] [--block BYTES] [--second N] [--failures FILE] \
+[--from old|unreadable|aside|restore] [--subsets N] [--block BYTES] [--second N] [--failures FILE] \
 [--strict-restore] [--read-only-restore]";
 
 fn main() -> ExitCode {
@@ -90,6 +90,9 @@ const OLD: u8 = 1;
 const UNREADABLE: u8 = 2;
 /// Five copies set aside beside it.
 const ASIDE: u8 = 3;
+/// Empty, and after the last pass `wasp restore` of the backup into a new
+/// folder on the same device, cut at every write.
+const RESTORE: u8 = 4;
 
 fn from() -> u8 {
     FROM.load(Ordering::Relaxed)
@@ -100,6 +103,7 @@ fn from_name() -> &'static str {
         OLD => "a backup from before marks",
         UNREADABLE => "an unreadable backup from before marks",
         ASIDE => "copies set aside",
+        RESTORE => "an empty folder, then a restore",
         _ => "an empty folder",
     }
 }
@@ -110,7 +114,8 @@ fn set_from(name: &str) -> Result<(), String> {
             "old" => OLD,
             "unreadable" => UNREADABLE,
             "aside" => ASIDE,
-            other => return Err(format!("--from old|unreadable|aside, not {other}")),
+            "restore" => RESTORE,
+            other => return Err(format!("--from old|unreadable|aside|restore, not {other}")),
         },
         Ordering::Relaxed,
     );
@@ -164,12 +169,17 @@ fn dry(args: &[String]) -> Result<(), String> {
                     "aside-no-good",
                     "aside-missing-file",
                     "aside-older",
+                    "restore-left",
+                    "restore-torn-audit",
+                    "restore-no-key",
+                    "restore-half-db",
                 ]
                 .contains(&what.as_str())
                 {
                     return Err(format!(
                         "--plant half-good|missing-file|blob-tmp|old-window|mark-lost|aside-cut|\
-                         aside-no-good|aside-missing-file|aside-older, not {what}"
+                         aside-no-good|aside-missing-file|aside-older|restore-left|\
+                         restore-torn-audit|restore-no-key|restore-half-db, not {what}"
                     ));
                 }
                 *PLANT.lock().unwrap_or_else(|p| p.into_inner()) = Some(what);
@@ -622,15 +632,14 @@ fn race_in(
                                         .map_err(|v| format!("--verify: {v}"))
                                 } else {
                                     let scratch = scratch_dir();
-                                    let got =
-                                        wasp::backup::restore(to, &scratch, secret.as_deref())
-                                            .map_err(|e| format!("restore: {e}"))
-                                            .and_then(|_| {
-                                                let restored = Site::open(&scratch, sealed)?;
-                                                let t = tally(&restored, true);
-                                                restored.close()?;
-                                                t.map(Some)
-                                            });
+                                    let got = restore_whole(to, &scratch, secret.as_deref())
+                                        .map_err(|e| format!("restore: {e}"))
+                                        .and_then(|_| {
+                                            let restored = Site::open(&scratch, sealed)?;
+                                            let t = tally(&restored, true);
+                                            restored.close()?;
+                                            t.map(Some)
+                                        });
                                     let _ = std::fs::remove_dir_all(&scratch);
                                     got
                                 };
@@ -716,7 +725,7 @@ fn race_in(
                 .map_err(|e| format!("after pass {r}, --verify refuses the folder: {e}"))?;
             let scratch = scratch_dir();
             let after = (|| {
-                wasp::backup::restore(&to, &scratch, secret.as_deref())
+                restore_whole(&to, &scratch, secret.as_deref())
                     .map_err(|e| format!("after pass {r}, the folder does not restore: {e}"))?;
                 let restored = Site::open(&scratch, sealed)?;
                 let t = tally(&restored, false);
@@ -775,6 +784,11 @@ enum Ack {
     Asides(Vec<(u64, u64)>),
     /// The site is closed.
     Closed,
+    /// With `--from restore`, after the close: `wasp restore` of the backup
+    /// into a new folder beside it is about to start.
+    RestoreTry,
+    /// That restore returned, whole.
+    Restored,
 }
 
 /// Items made before each pass: an account, a post and an original each
@@ -1139,6 +1153,11 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(), String
             round(&site, dir, acks, &mut made)?;
             pass(&site, dir, acks, 1, made, true)?;
         }
+        RESTORE => {
+            pass(&site, dir, acks, 1, made, true)?;
+            round(&site, dir, acks, &mut made)?;
+            pass(&site, dir, acks, 2, made, true)?;
+        }
         _ => {
             pass(&site, dir, acks, 1, made, true)?;
             round(&site, dir, acks, &mut made)?;
@@ -1148,7 +1167,23 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(), String
         }
     }
     site.close()?;
-    push(acks, Ack::Closed)
+    push(acks, Ack::Closed)?;
+    if from() == RESTORE {
+        // The backup as the restore finds it, for the check (in this same
+        // process) to hold it to.
+        *RESTORE_FROM.lock().unwrap_or_else(|p| p.into_inner()) = Some((
+            all_prints(&to),
+            wal_bytes(&to),
+            wasp::backup::restore_point(&to).ok(),
+            wal_times(&to),
+        ));
+        push(acks, Ack::RestoreTry)?;
+        let secret = sealed.then(|| dir.join("gate.key"));
+        restore_whole(&to, &dir.join(RESTORED), secret.as_deref())
+            .map_err(|e| format!("the restore: {e}"))?;
+        push(acks, Ack::Restored)?;
+    }
+    Ok(())
 }
 
 /// Takes one file out of the database backup `nex`, one a restore copies
@@ -1245,6 +1280,10 @@ struct Model {
     broken: bool,
     /// The copies set aside, once they were in place.
     asides: Option<Vec<(u64, u64)>>,
+    /// The restore of `--from restore` began.
+    restore_try: bool,
+    /// It returned.
+    restored: bool,
 }
 
 impl Model {
@@ -1258,6 +1297,8 @@ impl Model {
             base_try: false,
             broken: false,
             asides: None,
+            restore_try: false,
+            restored: false,
         };
         for a in acked {
             match a {
@@ -1281,6 +1322,8 @@ impl Model {
                 Ack::MarkTry { victim } => m.mark_try = Some(victim.clone()),
                 Ack::BaseTry => m.base_try = true,
                 Ack::Asides(a) => m.asides = Some(a.clone()),
+                Ack::RestoreTry => m.restore_try = true,
+                Ack::Restored => m.restored = true,
                 Ack::Ready | Ack::Closed => {}
             }
         }
@@ -1379,6 +1422,8 @@ fn phase(acked: &[Ack]) -> String {
         Some(Ack::BaseTry) => "taking a base file out".to_owned(),
         Some(Ack::Asides(_)) => "after the copies were set aside".to_owned(),
         Some(Ack::Closed) => "after the close".to_owned(),
+        Some(Ack::RestoreTry) => "during the restore".to_owned(),
+        Some(Ack::Restored) => "after the restore".to_owned(),
     }
 }
 
@@ -1457,15 +1502,23 @@ fn check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
         data_holds(&m, &items)?;
         let to = dir.join("backup");
         invariants(&to, &m)?;
-        if !m.passes.is_empty() {
-            restore_leg(dir, &m, now, &items, sealed)?;
+        // Once the restore of `--from restore` began, the backup is the
+        // last pass's, closed: the restore cut is what is checked.
+        if !m.restore_try {
+            if !m.passes.is_empty() {
+                restore_leg(dir, &m, now, &items, sealed)?;
+            }
+            start_leg(&site, dir, &m, &items, sealed)?;
         }
-        start_leg(&site, dir, &m, &items, sealed)?;
         invariants(&to, &m)
     })();
     let closed = site.close();
     outcome_of?;
-    closed
+    closed?;
+    if m.restore_try {
+        restore_cut(dir, &m, sealed)?;
+    }
+    Ok(())
 }
 
 /// The site's own data after the crash: every item made is there whole,
@@ -1601,7 +1654,7 @@ fn restore_leg(
     let point_before = wasp::backup::restore_point(&to).ok();
     let verified = wasp::backup::verify(&to, secret.as_deref());
     let scratch = scratch_dir();
-    let restored = wasp::backup::restore(&to, &scratch, secret.as_deref());
+    let restored = restore_whole(&to, &scratch, secret.as_deref());
     let result = (|| {
         if fingerprint(&to) != before {
             let after = file_prints(&to);
@@ -1740,6 +1793,17 @@ fn restore_leg(
                         return Ok(());
                     }
                     return Err("a restore that refused left a database behind".to_owned());
+                }
+                if STRICT_RESTORE.load(Ordering::Relaxed)
+                    && scratch.read_dir().is_ok_and(|mut d| d.next().is_some())
+                {
+                    return Err(format!(
+                        "a restore that refused left {:?} in the new folder",
+                        entries(&scratch)
+                            .into_iter()
+                            .map(|(n, _)| n)
+                            .collect::<Vec<_>>()
+                    ));
                 }
                 outcome("refused, with no finished pass");
                 return Ok(());
@@ -1941,7 +2005,7 @@ fn restored_tally(
 ) -> Result<(u64, BTreeSet<usize>), String> {
     let scratch = scratch_dir();
     let result = (|| {
-        wasp::backup::restore(backup, &scratch, secret)
+        restore_whole(backup, &scratch, secret)
             .map_err(|e| format!("{}: {e}", backup.display()))?;
         let site = Site::open(&scratch, sealed)?;
         let held = site.items().map(|i| (site.db.position(), i));
@@ -1950,6 +2014,253 @@ fn restored_tally(
     })();
     let _ = std::fs::remove_dir_all(&scratch);
     result
+}
+
+/// `wasp restore` of `backup` into `into`, taken only whole: what it said.
+fn restore_whole(backup: &Path, into: &Path, secret: Option<&Path>) -> Result<String, String> {
+    let r = wasp::backup::restore(backup, into, secret)?;
+    if r.whole() {
+        Ok(r.to_string())
+    } else {
+        Err(format!("the restore is not whole: {r}"))
+    }
+}
+
+/// The folder `--from restore` restores into, beside the site's own.
+const RESTORED: &str = "restored";
+
+/// With `--from restore`: the backup folder as the restore found it (what
+/// each file holds, its log's bytes, its restore point), kept by the
+/// workload for the check, which runs in the same process.
+type BackupAsFound = (
+    BTreeMap<String, u64>,
+    BTreeMap<String, Vec<u8>>,
+    Option<wasp::backup::RestorePoint>,
+    BTreeMap<String, SystemTime>,
+);
+static RESTORE_FROM: Mutex<Option<BackupAsFound>> = Mutex::new(None);
+
+/// `--from restore`, once `wasp restore` began, on the folders exactly as
+/// the cut left them:
+/// - the backup is as the restore found it (a cut of its log's end by
+///   nex-db is counted on the terms of [`wal_cut`]);
+/// - the new folder's database is there whole or not there at all: when it
+///   is there, so are the master secret (sealed), every audit file and
+///   every file sent in chat the backup holds, byte for byte, and the site
+///   opens at the last pass's commit with every item made before it, each
+///   original whole;
+/// - with no database there and the restore's own folder left beside it,
+///   a start refuses, naming that folder, and opens nothing;
+/// - with no database there, a second restore into the same folder works
+///   and gives the same whole folder, the backup still as it was;
+/// - once the restore returned, the database is there.
+fn restore_cut(dir: &Path, m: &Model, sealed: bool) -> Result<(), String> {
+    let to = dir.join("backup");
+    let data = dir.join(RESTORED);
+    let secret = sealed.then(|| dir.join("gate.key"));
+    let (prints, wal, point, times) = RESTORE_FROM
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+        .ok_or("no record of the backup as the restore found it")?;
+    let &(n, items, position, _) = m
+        .passes
+        .iter()
+        .rev()
+        .find(|p| p.3 == Some(true))
+        .ok_or("a restore began with no pass finished")?;
+    let unchanged = || {
+        backup_as_found(dir, &to, &prints, &wal, point.as_ref(), position, sealed)?;
+        // Bytes only, above: a log file with the same bytes and a new time
+        // was written back as it was, counted apart from one shortened.
+        let now = wal_bytes(&to);
+        let times_now = wal_times(&to);
+        let rewritten = wal
+            .iter()
+            .any(|(f, b)| now.get(f) == Some(b) && times_now.get(f) != times.get(f));
+        if rewritten && READ_ONLY_RESTORE.load(Ordering::Relaxed) {
+            return Err(
+                "a restore wrote the backup's log back, the same bytes at a new time".to_owned(),
+            );
+        }
+        if rewritten {
+            outcome(
+                "a restore wrote the backup's log back with the same bytes, a new time (nex-db)",
+            );
+        }
+        Ok::<(), String>(())
+    };
+    unchanged()?;
+    let nex = data.join("nex");
+    let has_db = |nex: &Path| nex.read_dir().is_ok_and(|mut d| d.next().is_some());
+    let left: Vec<String> = entries(&data)
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name.starts_with("nex.restoring-"))
+        .collect();
+    if has_db(&nex) {
+        restored_whole(dir, &data, &to, (n, items, position), sealed)?;
+        outcome(if m.restored {
+            "restore returned: the new folder whole"
+        } else {
+            "cut in the restore after its database moved in: the new folder whole"
+        });
+        if !left.is_empty() {
+            outcome("a restore's own folder, from one cut before, left beside a whole one");
+        }
+        return Ok(());
+    }
+    if m.restored {
+        return Err("the restore returned, and the new folder holds no database".to_owned());
+    }
+    if left.is_empty() {
+        outcome("cut in the restore before its own folder was on the disk");
+    } else {
+        let key = match &secret {
+            Some(s) => Some(wasp::secret::derive(
+                &*wasp::secret::read(s)?,
+                wasp::secret::DATABASE_KEY,
+            )?),
+            None => None,
+        };
+        match NexDb::open_keyed(&nex, Duration::ZERO, key.as_deref()) {
+            Ok(db) => {
+                let _ = db.close(Duration::from_secs(30));
+                return Err(format!(
+                    "a restore was cut before its database moved in, {left:?} is left, and a \
+                     start opens the folder"
+                ));
+            }
+            Err(e) => {
+                let e = e.to_string();
+                if !e.contains("didn't finish") || !left.iter().any(|l| e.contains(l.as_str())) {
+                    return Err(format!(
+                        "a restore was cut before its database moved in, {left:?} is left, and \
+                         a start refuses without naming it: {e}"
+                    ));
+                }
+            }
+        }
+        if has_db(&nex) {
+            return Err("a start that refused made a database in the new folder".to_owned());
+        }
+        outcome(
+            "cut in the restore before its database moved in: a start refuses, naming its folder",
+        );
+    }
+    let said = restore_whole(&to, &data, secret.as_deref()).map_err(|e| {
+        format!("after a restore was cut, a second one into the same folder fails: {e}")
+    })?;
+    restored_whole(dir, &data, &to, (n, items, position), sealed)
+        .map_err(|e| format!("after a restore was cut, the second one: {e}"))?;
+    unchanged()?;
+    outcome(if said.contains("kept as it was") {
+        "a second restore into the same folder, keeping what the first moved in: whole"
+    } else {
+        "a second restore into the same folder: whole"
+    });
+    Ok(())
+}
+
+/// The backup folder holds what it held when the restore began: every
+/// file but nex-db's `LOCK` and `synced` the same, and the log the same or
+/// cut on the terms of [`wal_cut`] (counted).
+fn backup_as_found(
+    dir: &Path,
+    to: &Path,
+    prints: &BTreeMap<String, u64>,
+    wal: &BTreeMap<String, Vec<u8>>,
+    point: Option<&wasp::backup::RestorePoint>,
+    position: u64,
+    sealed: bool,
+) -> Result<(), String> {
+    let kept = |m: &BTreeMap<String, u64>| -> BTreeMap<String, u64> {
+        m.iter()
+            .filter(|(f, _)| !f.ends_with("/LOCK") && !f.ends_with("/synced") && *f != "LOCK")
+            .map(|(f, p)| (f.clone(), *p))
+            .collect()
+    };
+    let now = kept(&all_prints(to));
+    let was = kept(prints);
+    if now == was {
+        return Ok(());
+    }
+    let changed: Vec<&String> = was
+        .iter()
+        .filter(|(f, p)| now.get(*f) != Some(p))
+        .map(|(f, _)| f)
+        .chain(now.keys().filter(|f| !was.contains_key(*f)))
+        .collect();
+    if !changed.iter().all(|f| is_wal(f)) || READ_ONLY_RESTORE.load(Ordering::Relaxed) {
+        return Err(format!("a restore changed the backup folder: {changed:?}"));
+    }
+    let cut = wal_cut(dir, to, wal, point, &[position], sealed)?;
+    outcome(
+        "a restore cut the end off the backup's log (nex-db), with the restore point and the \
+         database restored the same",
+    );
+    WAL_CUT_BYTES.fetch_add(cut, Ordering::Relaxed);
+    Ok(())
+}
+
+/// The folder `data` a restore of `to` made is whole: the master secret
+/// (sealed), every audit file and every file sent in chat the backup holds,
+/// byte for byte, and a site that opens at pass `n`'s commit `position`
+/// with the `items` made before it, each original whole.
+fn restored_whole(
+    dir: &Path,
+    data: &Path,
+    to: &Path,
+    (n, items, position): (u32, usize, u64),
+    sealed: bool,
+) -> Result<(), String> {
+    if sealed
+        && std::fs::read(data.join("gate.key")).ok() != std::fs::read(dir.join("gate.key")).ok()
+    {
+        return Err("the restored database is there, and the master secret is not".to_owned());
+    }
+    let audit = to.join(wasp::audit::BACKUP_FOLDER);
+    for (name, path) in entries(&audit) {
+        if path.is_file() && std::fs::read(data.join(&name)).ok() != std::fs::read(&path).ok() {
+            return Err(format!(
+                "the restored database is there, and the audit file {name} is not as the backup \
+                 holds it"
+            ));
+        }
+    }
+    let blobs = to.join("blobs");
+    for f in files_under(&blobs) {
+        let rel = f.strip_prefix(&blobs).map_err(text)?;
+        if rel.components().any(|c| c.as_os_str() == "tmp") {
+            continue;
+        }
+        if std::fs::read(data.join("blobs").join(rel)).ok() != std::fs::read(&f).ok() {
+            return Err(format!(
+                "the restored database is there, and blobs/{} is not as the backup holds it",
+                rel.to_string_lossy().replace('\\', "/")
+            ));
+        }
+    }
+    let site = Site::open(data, sealed).map_err(|e| format!("the restored site: {e}"))?;
+    let held = (|| {
+        let at = site.db.position();
+        if at != position {
+            return Err(format!(
+                "pass {n} backed up commit {position}, and the restored site is at {at}"
+            ));
+        }
+        let want: BTreeSet<usize> = (0..items).collect();
+        let got = site.items()?;
+        if got != want {
+            return Err(format!(
+                "pass {n} held items {want:?}, and the restored site holds {got:?}"
+            ));
+        }
+        tally(&site, false).map(|_| ())
+    })();
+    let closed = site.close();
+    held?;
+    closed
 }
 
 /// The name of the set-aside copy a message names (`nex.<digits>.old`),
@@ -2016,14 +2327,24 @@ fn aside_refusal(
              new folder"
         ));
     }
-    for said in [r, v] {
-        if let Some(named) = named_aside(said)
-            && named != name
-        {
-            return Err(format!(
-                "a restore refused naming the set-aside copy {named}; the newest finished one is \
-                 {name}"
-            ));
+    // The refusal names the copy to restore by its path, with the command,
+    // and that is the newest finished one: the one checked below.
+    let command = format!("wasp restore {} ", path.display());
+    for (who, said) in [("a restore", r), ("--verify", v)] {
+        match named_aside(said) {
+            Some(named) if named != name => {
+                return Err(format!(
+                    "{who} refused naming the set-aside copy {named}; the newest finished one \
+                     is {name}"
+                ));
+            }
+            Some(_) if said.contains(&command) => {}
+            _ => {
+                return Err(format!(
+                    "{who} refused with no command restoring the newest finished set-aside copy \
+                     {name} by its path: {said}"
+                ));
+            }
         }
     }
     let secret = sealed.then(|| dir.join("gate.key"));
@@ -2031,7 +2352,7 @@ fn aside_refusal(
         .map_err(|e| format!("--verify of the set-aside copy {name} by its path refuses: {e}"))?;
     let into = scratch_dir();
     let result = (|| {
-        wasp::backup::restore(&path, &into, secret.as_deref())
+        restore_whole(&path, &into, secret.as_deref())
             .map_err(|e| format!("the set-aside copy {name} does not restore by its path: {e}"))?;
         let site = Site::open(&into, sealed)?;
         let held = (|| {
@@ -2272,7 +2593,7 @@ fn start_leg(
         .map_err(|e| format!("after the next pass, --verify refuses the folder: {e}"))?;
     let scratch = scratch_dir();
     let result = (|| {
-        let said = wasp::backup::restore(&to, &scratch, secret.as_deref())
+        let said = restore_whole(&to, &scratch, secret.as_deref())
             .map_err(|e| format!("after the next pass, the folder does not restore: {e}"))?;
         if said.contains("not known to be whole") {
             return Err(format!(
@@ -2402,6 +2723,60 @@ fn plant_in(dir: &Path, acked: &[Ack], sealed: bool, what: &str) -> Result<(), S
             let tmp = to.join("blobs").join("users.originals").join("tmp");
             std::fs::create_dir_all(&tmp).map_err(text)?;
             write_synced(&tmp.join("9c2418bc3981db0f8555ef51"), "part of a copy")?;
+        }
+        "restore-left" | "restore-torn-audit" => {
+            // With --from restore, --stop-after at the restore's attempt: a
+            // restore cut after it moved the audit file and the master
+            // secret in, its own folder left with the database in it. The
+            // check must accept it; with the audit file torn
+            // (restore-torn-audit) it must fail.
+            if !m.restore_try || m.restored {
+                return Err(format!(
+                    "--plant {what} needs --from restore cut at the restore's attempt"
+                ));
+            }
+            let scratch = scratch_dir();
+            let secret = sealed.then(|| dir.join("gate.key"));
+            let made = (|| {
+                restore_whole(&to, &scratch, secret.as_deref())?;
+                let data = dir.join(RESTORED);
+                copy_dir_synced(
+                    &scratch.join("nex"),
+                    &data.join("nex.restoring-1").join("nex"),
+                )?;
+                for (name, path) in entries(&scratch) {
+                    if path.is_file() {
+                        let mut bytes = std::fs::read(&path).map_err(text)?;
+                        if what == "restore-torn-audit" && name == wasp::audit::FILE {
+                            bytes.truncate(bytes.len() / 2);
+                        }
+                        std::fs::write(data.join(&name), &bytes).map_err(text)?;
+                    }
+                }
+                Ok::<(), String>(())
+            })();
+            let _ = std::fs::remove_dir_all(&scratch);
+            made?;
+        }
+        "restore-no-key" | "restore-half-db" => {
+            // With --from restore, after it returned: the master secret
+            // gone from the new folder (sealed), or a file of its database
+            // gone. The check must fail.
+            if !m.restored {
+                return Err(format!(
+                    "--plant {what} needs --from restore run to its end"
+                ));
+            }
+            let data = dir.join(RESTORED);
+            if what == "restore-no-key" {
+                remove_synced(&data.join("gate.key"))?;
+            } else {
+                let victim = files_under(&data.join("nex"))
+                    .into_iter()
+                    .max_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                    .ok_or("the restored database holds no file")?;
+                remove_synced(&victim)?;
+            }
         }
         "half-good" => {
             let victim = files_under(&to.join("nex"))
