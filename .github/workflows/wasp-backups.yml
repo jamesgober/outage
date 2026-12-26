@@ -1,0 +1,397 @@
+name: Case (wasp backups)
+
+# The crash scenario of wasp's backup passes (cases/wasp-backups): the
+# workload and its check once with no power cut, then every state a power
+# cut could leave on a real ext4 and a real XFS over dm-log-writes, from an
+# empty backup folder plain and sealed, from three other starting states
+# sealed, with a restore after the passes, cut at every write, and with a
+# pass the site's stop cuts short. Then stops of the site in a child
+# process, cut by SIGKILL at each write seen after the SIGTERM.
+#
+# Started by hand, against the pinned commit of jamesgober/gateway-io or
+# another one (`rev`), and on a pull request that changes the case.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: "The gateway-io commit to run against (empty: the one in Cargo.lock)"
+        required: false
+        default: ""
+      subsets:
+        description: "Subsets of the cached writes tried at each logged entry"
+        required: false
+        default: "32"
+      second:
+        description: "States of a second power cut during recovery (0: none)"
+        required: false
+        default: "2000"
+  pull_request:
+    paths:
+      - "cases/wasp-backups/**"
+      - ".github/workflows/wasp-backups.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wasp-backups-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CASE: cases/wasp-backups/Cargo.toml
+
+jobs:
+  dry:
+    name: No power cut
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cases/wasp-backups
+      - name: The gateway-io commit
+        if: inputs.rev != ''
+        run: sed -i "s/rev = \"[0-9a-f]*\"/rev = \"${{ inputs.rev }}\"/" cases/wasp-backups/Cargo.toml
+      - name: Format and clippy
+        run: |
+          cargo fmt --manifest-path "$CASE" -- --check
+          cargo clippy --manifest-path "$CASE" -- -D warnings
+      - name: The workload and its check, plain and sealed, from each start
+        run: |
+          for from in "" "--from old" "--from unreadable" "--from aside" "--from restore" "--from stop"; do
+            cargo run --manifest-path "$CASE" -- dry $from --twice --strict-restore
+            cargo run --manifest-path "$CASE" -- dry --sealed $from --twice --strict-restore
+          done
+      - name: Restores and checks beside a running pass
+        run: |
+          # With the backup folder's lock, a restore that fails or comes
+          # back short at the log's end fails the step; skipped passes and
+          # refusals after 30 s are counted apart.
+          cargo run --release --manifest-path "$CASE" -- race --rounds 6 --strict-race
+          cargo run --release --manifest-path "$CASE" -- race --sealed --rounds 6 --strict-race
+      - name: A restore beside a held pass, passes beside a held restore
+        run: |
+          # strace stops a pass as it writes into the backup's log while a
+          # restore begins: let go once the restore is seen waiting, the
+          # restore must be whole; kept stopped until the restore ends, it
+          # must refuse; nothing cut either way. Then strace stops a restore
+          # at its first read while three passes run (two skipped, the third
+          # a failure, none changing the folder). Exit code 2 means a step
+          # timed out and the test proves nothing.
+          sudo apt-get install -y strace >/dev/null
+          for store in "" "--sealed"; do
+            cargo run --release --manifest-path "$CASE" -- held $store
+            cargo run --release --manifest-path "$CASE" -- held --restore $store
+          done
+      - name: A restore leaves what a copy cut short left in a store copy
+        run: |
+          # The check passes only if the restore and --verify leave the file
+          # in the store copy's tmp/ where it is.
+          cargo run --manifest-path "$CASE" -- dry --plant blob-tmp
+      - name: A cut taking pass 0's mark away
+        run: |
+          # With the workload's word first, the mark (and the base file) may
+          # be gone: the check accepts it.
+          for store in "" "--sealed"; do
+            cargo run --manifest-path "$CASE" -- dry $store --from old --stop-after 10 --plant old-window --twice
+            cargo run --manifest-path "$CASE" -- dry $store --from unreadable --stop-after 10 --plant old-window --twice
+            cargo run --manifest-path "$CASE" -- dry $store --from unreadable --stop-after 11 --plant old-window --twice
+          done
+          # Without it, a mark gone is a mark lost: the check must fail it.
+          for from in old unreadable; do
+            if out=$(cargo run --manifest-path "$CASE" -- dry --from $from --stop-after 9 --plant mark-lost 2>&1); then
+              echo "$out"; echo "the check took a lost mark"; exit 1
+            fi
+            echo "$out" | grep -q "its mark is gone with the workload not taking it away" || { echo "$out"; exit 1; }
+          done
+      - name: An old backup nobody read
+        run: |
+          # Pass 0's mark taken away (and the base file, unreadable), then a
+          # way the next pass might go on without reading it: a first read
+          # stopped part way, a running mark left (a state wasp no longer
+          # makes), or no room for the read. A finished backup nobody read
+          # must never look good; the readable one ends plain and clean.
+          for store in "" "--sealed"; do
+            for at in "old 10" "old 11" "unreadable 11"; do
+              set -- $at
+              cargo run --manifest-path "$CASE" -- dry $store --from $1 --stop-after $2 --plant reading-left --twice --strict-restore
+              # A running mark left over it: with the old backup that doesn't
+              # read, a known limit, reported once and not judged.
+              twice="--twice"
+              [ "$1" = unreadable ] && twice=""
+              cargo run --manifest-path "$CASE" -- dry $store --from $1 --stop-after $2 --plant running-left $twice --strict-restore
+            done
+          done
+          # A trimmed old backup whose content store's first log file is
+          # gone: a restore before any pass must refuse it, naming the
+          # damage, and leave nothing; after the next passes a new base
+          # stands beside it.
+          for store in "" "--sealed"; do
+            cargo run --manifest-path "$CASE" -- dry $store --from old --stop-after 10 --plant log-gone --twice --strict-restore
+          done
+          # No room: on a small file system, with a first round whose
+          # backup is far larger than what one pass adds.
+          cargo build --release --manifest-path "$CASE"
+          sudo mkdir -p /mnt/small
+          sudo mount -t tmpfs -o size=24m,mode=1777 tmpfs /mnt/small
+          for store in "" "--sealed"; do
+            for at in "old 10" "old 11" "unreadable 11"; do
+              set -- $at
+              rm -rf /mnt/small/case /mnt/small/filler
+              cases/wasp-backups/target/release/wasp-backups-case dry $store --from $1 --stop-after $2 \
+                --plant no-room --big-old --twice --strict-restore /mnt/small/case
+            done
+          done
+          sudo umount /mnt/small
+      - name: A new base cut short, with the finished copy set aside beside it
+        run: |
+          for store in "" "--sealed"; do
+            cargo run --manifest-path "$CASE" -- dry $store --plant aside-cut --twice
+            # The only finished copy set aside as damaged: the refusal must
+            # name it.
+            cargo run --manifest-path "$CASE" -- dry $store --plant aside-unreadable
+          done
+          # With that copy's mark taken away, or one of its files, the check
+          # must fail.
+          for plant in aside-no-good aside-missing-file; do
+            if out=$(cargo run --manifest-path "$CASE" -- dry --sealed --plant $plant 2>&1); then
+              echo "$out"; echo "the check took $plant"; exit 1
+            fi
+          done
+          # Only an older copy left, the newest finished backup gone: the
+          # check must fail.
+          if out=$(cargo run --manifest-path "$CASE" -- dry --sealed --from aside --plant aside-older 2>&1); then
+            echo "$out"; echo "the check took an older copy"; exit 1
+          fi
+          echo "$out" | grep -q "the newest finished pass is at" || { echo "$out"; exit 1; }
+      - name: A restore cut part way
+        run: |
+          # Cut after it moved the audit file and the master secret in, its
+          # own folder left with the database in it: a start refuses, and a
+          # second restore into the same folder is whole.
+          for store in "" "--sealed"; do
+            cargo run --manifest-path "$CASE" -- dry $store --from restore --stop-after 19 --plant restore-left --twice --strict-restore
+          done
+          # The same with the audit file torn, a file of the restored
+          # database gone, or the master secret gone: the check must fail.
+          must_fail() {
+            if out=$(cargo run --manifest-path "$CASE" -- dry "$@" --strict-restore 2>&1); then
+              echo "$out"; echo "the check took: $*"; exit 1
+            fi
+            echo "$out" | grep -q "$want" || { echo "$out"; exit 1; }
+          }
+          want="the audit file audit.log is not as the backup holds it"
+          must_fail --sealed --from restore --stop-after 19 --plant restore-torn-audit
+          want="the restored site"
+          must_fail --sealed --from restore --plant restore-half-db
+          want="the master secret is not"
+          must_fail --sealed --from restore --plant restore-no-key
+      - name: The rule for a restore that changed the backup's log
+        run: |
+          cargo run --manifest-path "$CASE" -- log-rule
+          cargo run --manifest-path "$CASE" -- log-rule --sealed
+      - name: The check finds a faulty backup
+        run: |
+          # A finished mark on a base with a file gone, the folder marked as
+          # running: the restore must refuse it, and the check say so.
+          out=$(cargo run -q --manifest-path "$CASE" -- dry --plant half-good 2>&1) && {
+            echo "::error::a finished mark on a half-copied base passed the check"
+            exit 1
+          }
+          grep -q "refuses a restore" <<<"$out" || {
+            echo "::error::the half-copied base failed for another reason"
+            exit 1
+          }
+          # A file of an original taken out of the backup: --verify must
+          # refuse the folder, and the restore say it is not whole.
+          out=$(cargo run -q --manifest-path "$CASE" -- dry --plant missing-file 2>&1) && {
+            echo "::error::a backup without an original's file passed the check"
+            exit 1
+          }
+          { grep -q "the restore is not whole: " <<<"$out" &&
+            grep -q "have no file in it.*--verify: .*have no file in it" <<<"$out"; } || {
+            echo "::error::--verify did not refuse the backup without an original's file"
+            exit 1
+          }
+
+  kill:
+    name: Stops cut by SIGKILL (${{ matrix.store }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [plain, sealed]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cases/wasp-backups
+      - name: The gateway-io commit
+        if: inputs.rev != ''
+        run: sed -i "s/rev = \"[0-9a-f]*\"/rev = \"${{ inputs.rev }}\"/" cases/wasp-backups/Cargo.toml
+      - name: Build
+        run: |
+          sudo apt-get install -y strace >/dev/null
+          cargo build --release --manifest-path "$CASE"
+      # The site in a child process, stopped as a host stops it: a SIGTERM,
+      # another a second later, a SIGKILL at 20 s. One stop runs to its
+      # end; then one for each write seen after the SIGTERM, cut by a
+      # SIGKILL there; then one whose pass hangs in a file read. Each state
+      # goes through the power-cut check. Exit code 2 means a step timed
+      # out and the test proves nothing.
+      - name: Stops cut at each write
+        run: |
+          set -uo pipefail
+          sealed=""
+          [ "${{ matrix.store }}" = sealed ] && sealed="--sealed"
+          cases/wasp-backups/target/release/wasp-backups-case kill $sealed --points 1000 \
+            --failures "$RUNNER_TEMP/failures.txt" "$RUNNER_TEMP/kill" \
+            | grep -v '^{"timestamp"' | tee "$RUNNER_TEMP/result.txt"
+          status=${PIPESTATUS[0]}
+          {
+            echo "### wasp backups, stops cut by SIGKILL, ${{ matrix.store }}"
+            echo
+            echo '```'
+            grep '^kill (${{ matrix.store }}):' "$RUNNER_TEMP/result.txt" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Seal the report of a failure
+        if: always()
+        run: |
+          set -eu
+          [ -s "$RUNNER_TEMP/failures.txt" ] || exit 0
+          cd "$RUNNER_TEMP"
+          openssl rand -hex 32 > report.key
+          openssl enc -aes-256-cbc -pbkdf2 -pass file:report.key -in failures.txt -out report.enc
+          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/survey/report-key.pem" \
+            -pkeyopt rsa_padding_mode:oaep -in report.key -out report.key.enc
+          rm -f failures.txt report.key
+      - name: Keep the sealed report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-report-wasp-backups-kill-${{ matrix.store }}
+          path: |
+            ${{ runner.temp }}/report.enc
+            ${{ runner.temp }}/report.key.enc
+          if-no-files-found: ignore
+  kernel:
+    name: Power cuts (${{ matrix.fs }}, ${{ matrix.store }}, ${{ matrix.from }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ext4, xfs]
+        store: [plain, sealed]
+        # empty: three passes into an empty folder, with items between.
+        from: [empty]
+        include:
+          # A backup from before marks; the same, unreadable; copies set
+          # aside for a prune. Sealed, on each file system.
+          - { fs: ext4, store: sealed, from: old }
+          - { fs: xfs, store: sealed, from: old }
+          - { fs: ext4, store: sealed, from: unreadable }
+          - { fs: xfs, store: sealed, from: unreadable }
+          - { fs: ext4, store: sealed, from: aside }
+          - { fs: xfs, store: sealed, from: aside }
+          # After the passes, `wasp restore` into a new folder on the same
+          # device, cut at every write.
+          - { fs: ext4, store: sealed, from: restore }
+          - { fs: xfs, store: sealed, from: restore }
+          - { fs: ext4, store: plain, from: restore }
+          # The site run as wasp runs it and stopped while the stop's own
+          # pass copies: the stop cuts the pass short and closes the
+          # database, cut at every write.
+          - { fs: ext4, store: plain, from: stop }
+          - { fs: ext4, store: sealed, from: stop }
+          - { fs: xfs, store: plain, from: stop }
+          - { fs: xfs, store: sealed, from: stop }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cases/wasp-backups
+      - name: The gateway-io commit
+        if: inputs.rev != ''
+        run: sed -i "s/rev = \"[0-9a-f]*\"/rev = \"${{ inputs.rev }}\"/" cases/wasp-backups/Cargo.toml
+      - name: Build
+        run: cargo build --release --manifest-path "$CASE"
+      # Without the module there is nothing to run, and the job says so and
+      # fails: it must never pass by skipping.
+      - name: The device-mapper modules
+        run: bash .github/scripts/dm-log-writes.sh "${{ matrix.fs }}"
+      # The report of a state that fails goes to a file the next step
+      # encrypts, and the log says only that one failed.
+      - name: Crash states on a real file system
+        env:
+          SUBSETS: ${{ inputs.subsets || '32' }}
+          SECOND: ${{ inputs.second || '2000' }}
+        run: |
+          set -uo pipefail
+          sudo mkdir -p /mnt/outage
+          sealed=""
+          [ "${{ matrix.store }}" = sealed ] && sealed="--sealed"
+          from=""
+          [ "${{ matrix.from }}" != empty ] && from="--from ${{ matrix.from }}"
+          cases/wasp-backups/target/release/wasp-backups-case kernel $sealed $from \
+            --fs "${{ matrix.fs }}" \
+            --work "$RUNNER_TEMP/wasp" \
+            --mount /mnt/outage \
+            --subsets "$SUBSETS" \
+            --second "$SECOND" \
+            --strict-restore \
+            --failures "$RUNNER_TEMP/failures.txt" | grep -v '^{"timestamp"' | tee "$RUNNER_TEMP/result.txt"
+          status=${PIPESTATUS[0]}
+          {
+            echo "### wasp backups, ${{ matrix.from }}, ${{ matrix.store }}, on ${{ matrix.fs }}, kernel $(uname -r)"
+            echo
+            echo "gateway-io $(grep -A2 'name = "wasp"' cases/wasp-backups/Cargo.lock | grep -o '#[0-9a-f]*' | head -1)"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/result.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # A pass that checked nothing is not a pass.
+          if [ "$status" = 0 ]; then
+            grep -Eq '^[1-9][0-9]* crash states checked' "$RUNNER_TEMP/result.txt"
+            status=$?
+          fi
+          exit "$status"
+      - name: Seal the report of a failure
+        if: always()
+        run: |
+          set -eu
+          [ -s "$RUNNER_TEMP/failures.txt" ] || exit 0
+          cd "$RUNNER_TEMP"
+          openssl rand -hex 32 > report.key
+          openssl enc -aes-256-cbc -pbkdf2 -pass file:report.key -in failures.txt -out report.enc
+          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/survey/report-key.pem" \
+            -pkeyopt rsa_padding_mode:oaep -in report.key -out report.key.enc
+          rm -f failures.txt report.key
+      - name: Keep the sealed report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-report-wasp-backups-${{ matrix.fs }}-${{ matrix.store }}-${{ matrix.from }}
+          path: |
+            ${{ runner.temp }}/report.enc
+            ${{ runner.temp }}/report.key.enc
+          if-no-files-found: ignore
+      - name: Nothing left mounted or mapped
+        if: always()
+        run: |
+          findmnt /mnt/outage && { echo "::error::/mnt/outage is still mounted"; exit 1; } || true
+          sudo dmsetup ls
+          sudo losetup -a
