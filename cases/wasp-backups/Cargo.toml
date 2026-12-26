@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 outage = { path = "../.." }
 # The code this case is about, at the commit it was written for.
-wasp = { git = "https://github.com/jamesgober/gateway-io", rev = "802545c9d423a7f560c78464647ed1b96de6fc6e", default-features = false, features = ["store-nex"] }
+wasp = { git = "https://github.com/jamesgober/gateway-io", rev = "134b7539d0143950b7816bb407ed0bf49d3202c7", default-features = false, features = ["store-nex"] }
 # To make the backup from before marks unreadable in a way that is not
 # damage, and to check it reads so.
 nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.55" }
