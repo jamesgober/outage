@@ -54,7 +54,7 @@ The originals are 3 KB to 300 KB, so a write torn at a block boundary can land i
 1. A and B put, and a backup that finishes whole.
 2. H put, and a pass that can't read H's file, as a permission or a bad sector would stop it: it runs to its end, notes its last commit and H's file in `nex.ended`, and `backup_failures` counts it.
 3. A pass that finishes whole, which takes the counter back to 0.
-4. Three times: the backup put aside as `nex.<n>.old`, with its finished point beside it as `.old.good`, then a pass that can't list the files at all, so it never finishes.
+4. Three times: the backup put aside as `nex.<n>.old`, with its finished point inside it (`nex.good`), then a pass that can't list the files at all: it runs to its end, names the whole store as `users.originals/*` in `nex.ended`, and `backup_failures` counts it.
 5. Once more the backup put aside, and a pass that finishes whole, after which old backups set aside are pruned. The one with a finished point must still be there.
 
 wasp puts a backup aside when the database's log has moved past it. A database this small never trims its log, so the workload makes the same moves itself; pruning and restoring are wasp's. The files are read for the backup through a thin layer over the site's folder that refuses the one file, or the listing, on the passes that need it.

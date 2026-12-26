@@ -56,7 +56,7 @@ use wasp::{
     backup::{Blobs, RestorePoint},
     blob::{
         self, BlobError, BlobId, BlobKeys, BlobStore, BlobUsage, LocalFiles, Name, Objects,
-        Pending, ReadSeek,
+        Pending, ReadObjects, ReadSeek,
     },
     nex::{NexAuth, NexDb},
     originals::{
@@ -314,11 +314,10 @@ enum Ack {
     /// Backup `n` returned: the database backed up, the files copied, and
     /// every original checked in the copy.
     Backup(u32),
-    /// Backup `n` returned having run to its end without one file it could
-    /// not read: marked as ended, the file named.
+    /// Backup `n` returned having run to its end without a file it could
+    /// not read, or a store it could not list: marked as ended, the file
+    /// named, or the store as `<store>/*`.
     Ended(u32),
-    /// Backup `n` returned not finished: it could not list the files.
-    Unfinished(u32),
     /// The backup is about to be put aside before backup `n`, as wasp puts
     /// it aside when the database's log has moved past it.
     SetAside(u32),
@@ -578,24 +577,41 @@ struct Gate {
     refuse: Refuse,
 }
 
-impl Objects for Gate {
-    fn create(&self) -> Result<Box<dyn Pending>, BlobError> {
-        Objects::create(&*self.inner)
-    }
-
+impl ReadObjects for Gate {
     fn open(&self, name: &Name) -> Result<Option<Box<dyn ReadSeek>>, BlobError> {
         if self.refuse == Refuse::Open(*name) {
             return Err(BlobError::Store(format!("{name}: permission denied")));
         }
-        Objects::open(&*self.inner, name)
+        ReadObjects::open(&*self.inner, name)
     }
 
     fn size(&self, name: &Name) -> Result<Option<u64>, BlobError> {
-        Objects::size(&*self.inner, name)
+        ReadObjects::size(&*self.inner, name)
     }
 
     fn touched(&self, name: &Name) -> Result<Option<SystemTime>, BlobError> {
-        Objects::touched(&*self.inner, name)
+        ReadObjects::touched(&*self.inner, name)
+    }
+
+    fn list(&self) -> Result<Vec<Name>, BlobError> {
+        if self.refuse == Refuse::List {
+            return Err(BlobError::Store("the folder can't be read".to_owned()));
+        }
+        ReadObjects::list(&*self.inner)
+    }
+
+    fn usage(&self) -> Result<BlobUsage, BlobError> {
+        ReadObjects::usage(&*self.inner)
+    }
+
+    fn sealed(&self) -> Result<bool, BlobError> {
+        ReadObjects::sealed(&*self.inner)
+    }
+}
+
+impl Objects for Gate {
+    fn create(&self) -> Result<Box<dyn Pending>, BlobError> {
+        Objects::create(&*self.inner)
     }
 
     fn touch(&self, name: &Name) -> Result<bool, BlobError> {
@@ -610,21 +626,6 @@ impl Objects for Gate {
         Objects::remove_untouched(&*self.inner, name, cutoff)
     }
 
-    fn list(&self) -> Result<Vec<Name>, BlobError> {
-        if self.refuse == Refuse::List {
-            return Err(BlobError::Store("the folder can't be read".to_owned()));
-        }
-        Objects::list(&*self.inner)
-    }
-
-    fn usage(&self) -> Result<BlobUsage, BlobError> {
-        Objects::usage(&*self.inner)
-    }
-
-    fn sealed(&self) -> Result<bool, BlobError> {
-        Objects::sealed(&*self.inner)
-    }
-
     fn set_sealed(&self, sealed: bool) -> Result<(), BlobError> {
         Objects::set_sealed(&*self.inner, sealed)
     }
@@ -637,8 +638,6 @@ enum Expect {
     Whole,
     /// Ran to its end without some files, marked as ended.
     Ended,
-    /// Not finished.
-    Unfinished,
 }
 
 fn backup(dir: &Path, site: &Site, acks: &mut Acks<Ack>, n: u32) -> Result<(), String> {
@@ -684,7 +683,7 @@ fn backup_as(
     let pass = wasp::backup::back_up_once(&site.db, &to, None, &blobs, &stores);
     let failures = status("backup_failures");
     let running = to.join(wasp::backup::RUNNING).exists();
-    let ended = to.join(wasp::backup::ENDED).exists();
+    let ended = to.join("nex").join(wasp::backup::ENDED).exists();
     match expect {
         Expect::Whole => {
             pass.made.map_err(|e| format!("backup {n}: {e}"))?;
@@ -704,27 +703,17 @@ fn backup_as(
             let point = pass.point.map_err(|e| format!("backup {n}: {e}"))?;
             if pass.finished || running || !ended || failures == 0 {
                 return Err(format!(
-                    "backup {n} could not read one file, and finished: {}, running mark: \
+                    "backup {n} could not read a file or list a store, and finished: {}, running mark: \
                      {running}, ended mark: {ended}, backup_failures: {failures}",
                     pass.finished
                 ));
             }
             if point.upto.is_some() || point.missing.is_empty() {
                 return Err(format!(
-                    "backup {n} could not read one file, and a restore goes to {point:?}"
+                    "backup {n} could not read a file or list a store, and a restore goes to {point:?}"
                 ));
             }
             push(acks, Ack::Ended(n))?;
-        }
-        Expect::Unfinished => {
-            if pass.finished || !running || failures == 0 || pass.point.is_ok() {
-                return Err(format!(
-                    "backup {n} could not list the files, and finished: {}, running mark: \
-                     {running}, backup_failures: {failures}, restore point: {:?}",
-                    pass.finished, pass.point
-                ));
-            }
-            push(acks, Ack::Unfinished(n))?;
         }
     }
     Ok(())
@@ -733,14 +722,14 @@ fn backup_as(
 /// The backup passes workload: two originals and a backup; H, and a pass
 /// that can't read H's file, so it runs to its end without it; a whole
 /// pass; then three times the backup put aside and a pass that can't list
-/// the files, so none finishes; and once more the backup put aside and a
+/// the files, so it runs to its end naming the whole store; and once more the backup put aside and a
 /// whole pass, after which old set-aside backups are pruned. The one set
 /// aside with a finished point must survive it all.
 ///
 /// wasp puts a backup aside when the database's log has moved past it,
 /// which a database this small never does, so the workload makes the same
-/// moves itself: `nex` to `nex.<n>.old`, with its `nex.good` and
-/// `nex.ended` beside it as `.old.good` and `.old.ended`.
+/// moves itself: `nex` to `nex.<n>.old`, its marks (`nex.good`,
+/// `nex.ended`) inside it.
 fn passes_workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(), String> {
     if sealed {
         new_secret(&dir.join("gate.key"))?;
@@ -752,12 +741,12 @@ fn passes_workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(),
     put(&site, acks, B, true)?;
     backup(dir, &site, acks, 1)?;
 
-    let before: HashSet<Name> = Objects::list(&*site.files)
+    let before: HashSet<Name> = ReadObjects::list(&*site.files)
         .map_err(text)?
         .into_iter()
         .collect();
     put(&site, acks, H, true)?;
-    let new: Vec<Name> = Objects::list(&*site.files)
+    let new: Vec<Name> = ReadObjects::list(&*site.files)
         .map_err(text)?
         .into_iter()
         .filter(|n| !before.contains(n))
@@ -770,13 +759,13 @@ fn passes_workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(),
 
     for n in 4..=6 {
         put_aside(dir, acks, n)?;
-        backup_as(dir, &site, acks, n, Refuse::List, Expect::Unfinished)?;
+        backup_as(dir, &site, acks, n, Refuse::List, Expect::Ended)?;
     }
     put_aside(dir, acks, 7)?;
     backup(dir, &site, acks, 7)?;
     let to = dir.join("backup");
     let aside = set_aside_backups(&to);
-    if !aside.iter().any(|p| p.with_extension("old.good").exists()) {
+    if !aside.iter().any(|p| p.join(wasp::backup::GOOD).exists()) {
         return Err(format!(
             "after backup 7 the backups set aside are {aside:?}: the finished one is gone"
         ));
@@ -793,20 +782,12 @@ fn passes_workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(),
 }
 
 /// Puts the backup aside before backup `n`, as wasp's `make` does when the
-/// database's log has moved past it: `nex` first, then its marks.
+/// database's log has moved past it: `nex` with its marks in it.
 fn put_aside(dir: &Path, acks: &mut Acks<Ack>, n: u32) -> Result<(), String> {
     let to = dir.join("backup");
     let old = to.join(format!("nex.{}.old", 1000 + n));
     push(acks, Ack::SetAside(n))?;
     std::fs::rename(to.join("nex"), &old).map_err(text)?;
-    for (mark, beside) in [
-        (wasp::backup::GOOD, "old.good"),
-        (wasp::backup::ENDED, "old.ended"),
-    ] {
-        if to.join(mark).exists() {
-            std::fs::rename(to.join(mark), old.with_extension(beside)).map_err(text)?;
-        }
-    }
     sync_dir(&to);
     Ok(())
 }
@@ -871,12 +852,7 @@ fn allowed(acked: &[Ack]) -> Allowed {
     let mut sweeping = Vec::new();
     for ack in acked {
         match *ack {
-            Ack::Ready
-            | Ack::OrphanTry(_)
-            | Ack::Orphan(_)
-            | Ack::Closed
-            | Ack::SetAside(_)
-            | Ack::Unfinished(_) => {}
+            Ack::Ready | Ack::OrphanTry(_) | Ack::Orphan(_) | Ack::Closed | Ack::SetAside(_) => {}
             Ack::PutTry(i) => {
                 record[i] |= LIVE;
                 putting = Some(i);
@@ -1166,14 +1142,13 @@ fn check_backup(dir: &Path, allowed: &Allowed, sealed: bool) -> Result<(), Backu
         };
     }
     // A backup finished before: the newest one set aside with a finished
-    // or ended point restores. Only while it is being put aside, its point
-    // still in the folder, may it be one with no point of its own.
+    // or ended point restores. Its marks are inside it, so they move with
+    // it in the one rename that puts it aside.
     let aside = set_aside_backups(&to);
     let marked = aside
         .iter()
-        .find(|p| p.with_extension("old.good").exists() || p.with_extension("old.ended").exists());
-    let moving = to.join(wasp::backup::GOOD).exists() || to.join(wasp::backup::ENDED).exists();
-    let Some(old) = marked.or(if moving { aside.first() } else { None }) else {
+        .find(|p| p.join(wasp::backup::GOOD).exists() || p.join(wasp::backup::ENDED).exists());
+    let Some(old) = marked else {
         return Err(Backup::Acknowledged(format!(
             "backup {} finished, and no backup with a finished point is left to restore: \
              the folder refuses ({refused}), and those set aside are {aside:?}",
@@ -1185,6 +1160,9 @@ fn check_backup(dir: &Path, allowed: &Allowed, sealed: bool) -> Result<(), Backu
         cut_short: false,
         missing: Vec::new(),
         made_at: None,
+        unsure: false,
+        at_least: None,
+        unmarked: false,
     };
     restored(old, &point, allowed, secret.as_deref(), sealed, &|why| {
         Backup::Acknowledged(format!(
@@ -1300,7 +1278,7 @@ fn log_cut_position(to: &Path, secret: Option<&Path>) -> Result<(), String> {
         (Err(_), Err(_)) => return Ok(()),
     };
     for mark in [wasp::backup::GOOD, wasp::backup::ENDED] {
-        let named = std::fs::read_to_string(to.join(mark))
+        let named = std::fs::read_to_string(to.join("nex").join(mark))
             .ok()
             .and_then(|t| t.lines().next()?.trim().parse::<u64>().ok());
         if let Some(at) = named

@@ -590,7 +590,7 @@ dependencies = [
 [[package]]
 name = "gateway-io"
 version = "0.1.0"
-source = "git+https://github.com/jamesgober/gateway-io?branch=main#c29564a8eae4da6300dc31cd6eb8dfeb9454a14b"
+source = "git+https://github.com/jamesgober/gateway-io?branch=main#26ae298855b19b10fb4108b1cbf727d7c8450d37"
 dependencies = [
  "bouncer-io",
  "net-io",
@@ -780,9 +780,9 @@ dependencies = [
 
 [[package]]
 name = "lsm-db"
-version = "1.14.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0bbaeefb5880e711a649e3766a072788edb4eb643c4774dc6be3987be3d4a31"
+checksum = "d863f0889cc9bd0b806aff161e1b0c8d416bda2c65a7232d60fb2f2be8aa3f1c"
 dependencies = [
  "error-forge",
  "outage 0.9.4 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -826,8 +826,8 @@ checksum = "c1ce6aeaf581c70ed93b6fbecf728d84a75be3442a41a9be6e002cef15423a61"
 
 [[package]]
 name = "nex-db"
-version = "0.9.52"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.52#91abd6c0ab0350ebf778480d45e81ba5a5645dcf"
+version = "0.9.55"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.55#27546f75537036c510ef7085e07c5f9a0bd147fc"
 dependencies = [
  "audit-trail",
  "crypt-io",
@@ -1449,7 +1449,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 [[package]]
 name = "wasp"
 version = "0.1.0"
-source = "git+https://github.com/jamesgober/gateway-io?branch=main#c29564a8eae4da6300dc31cd6eb8dfeb9454a14b"
+source = "git+https://github.com/jamesgober/gateway-io?branch=main#26ae298855b19b10fb4108b1cbf727d7c8450d37"
 dependencies = [
  "bison-db",
  "crypt-io",
@@ -1468,7 +1468,7 @@ dependencies = [
 [[package]]
 name = "wasp-core"
 version = "0.1.0"
-source = "git+https://github.com/jamesgober/gateway-io?branch=main#c29564a8eae4da6300dc31cd6eb8dfeb9454a14b"
+source = "git+https://github.com/jamesgober/gateway-io?branch=main#26ae298855b19b10fb4108b1cbf727d7c8450d37"
 dependencies = [
  "id-forge",
  "system-suite",
