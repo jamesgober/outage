@@ -4,7 +4,9 @@ name: Case (wasp backups)
 # workload and its check once with no power cut, then every state a power
 # cut could leave on a real ext4 and a real XFS over dm-log-writes, from an
 # empty backup folder plain and sealed, from three other starting states
-# sealed, and with a restore after the passes, cut at every write.
+# sealed, with a restore after the passes, cut at every write, and with a
+# pass the site's stop cuts short. Then stops of the site in a child
+# process, cut by SIGKILL at each write seen after the SIGTERM.
 #
 # Started by hand, against the pinned commit of jamesgober/gateway-io or
 # another one (`rev`), and on a pull request that changes the case.
@@ -63,7 +65,7 @@ jobs:
           cargo clippy --manifest-path "$CASE" -- -D warnings
       - name: The workload and its check, plain and sealed, from each start
         run: |
-          for from in "" "--from old" "--from unreadable" "--from aside" "--from restore"; do
+          for from in "" "--from old" "--from unreadable" "--from aside" "--from restore" "--from stop"; do
             cargo run --manifest-path "$CASE" -- dry $from --twice --strict-restore
             cargo run --manifest-path "$CASE" -- dry --sealed $from --twice --strict-restore
           done
@@ -219,6 +221,70 @@ jobs:
             exit 1
           }
 
+  kill:
+    name: Stops cut by SIGKILL (${{ matrix.store }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [plain, sealed]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cases/wasp-backups
+      - name: The gateway-io commit
+        if: inputs.rev != ''
+        run: sed -i "s/rev = \"[0-9a-f]*\"/rev = \"${{ inputs.rev }}\"/" cases/wasp-backups/Cargo.toml
+      - name: Build
+        run: |
+          sudo apt-get install -y strace >/dev/null
+          cargo build --release --manifest-path "$CASE"
+      # The site in a child process, stopped as a host stops it: a SIGTERM,
+      # another a second later, a SIGKILL at 20 s. One stop runs to its
+      # end; then one for each write seen after the SIGTERM, cut by a
+      # SIGKILL there; then one whose pass hangs in a file read. Each state
+      # goes through the power-cut check. Exit code 2 means a step timed
+      # out and the test proves nothing.
+      - name: Stops cut at each write
+        run: |
+          set -uo pipefail
+          sealed=""
+          [ "${{ matrix.store }}" = sealed ] && sealed="--sealed"
+          cases/wasp-backups/target/release/wasp-backups-case kill $sealed --points 1000 \
+            --failures "$RUNNER_TEMP/failures.txt" "$RUNNER_TEMP/kill" \
+            | grep -v '^{"timestamp"' | tee "$RUNNER_TEMP/result.txt"
+          status=${PIPESTATUS[0]}
+          {
+            echo "### wasp backups, stops cut by SIGKILL, ${{ matrix.store }}"
+            echo
+            echo '```'
+            grep '^kill (${{ matrix.store }}):' "$RUNNER_TEMP/result.txt" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Seal the report of a failure
+        if: always()
+        run: |
+          set -eu
+          [ -s "$RUNNER_TEMP/failures.txt" ] || exit 0
+          cd "$RUNNER_TEMP"
+          openssl rand -hex 32 > report.key
+          openssl enc -aes-256-cbc -pbkdf2 -pass file:report.key -in failures.txt -out report.enc
+          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/survey/report-key.pem" \
+            -pkeyopt rsa_padding_mode:oaep -in report.key -out report.key.enc
+          rm -f failures.txt report.key
+      - name: Keep the sealed report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-report-wasp-backups-kill-${{ matrix.store }}
+          path: |
+            ${{ runner.temp }}/report.enc
+            ${{ runner.temp }}/report.key.enc
+          if-no-files-found: ignore
   kernel:
     name: Power cuts (${{ matrix.fs }}, ${{ matrix.store }}, ${{ matrix.from }})
     runs-on: ubuntu-latest
@@ -244,6 +310,13 @@ jobs:
           - { fs: ext4, store: sealed, from: restore }
           - { fs: xfs, store: sealed, from: restore }
           - { fs: ext4, store: plain, from: restore }
+          # The site run as wasp runs it and stopped while the stop's own
+          # pass copies: the stop cuts the pass short and closes the
+          # database, cut at every write.
+          - { fs: ext4, store: plain, from: stop }
+          - { fs: ext4, store: sealed, from: stop }
+          - { fs: xfs, store: plain, from: stop }
+          - { fs: xfs, store: sealed, from: stop }
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -279,7 +352,7 @@ jobs:
             --subsets "$SUBSETS" \
             --second "$SECOND" \
             --strict-restore \
-            --failures "$RUNNER_TEMP/failures.txt" | tee "$RUNNER_TEMP/result.txt"
+            --failures "$RUNNER_TEMP/failures.txt" | grep -v '^{"timestamp"' | tee "$RUNNER_TEMP/result.txt"
           status=${PIPESTATUS[0]}
           {
             echo "### wasp backups, ${{ matrix.from }}, ${{ matrix.store }}, on ${{ matrix.fs }}, kernel $(uname -r)"

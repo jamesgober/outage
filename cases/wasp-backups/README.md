@@ -35,6 +35,16 @@ How the folder starts (`--from`):
 - `restore`: a round and a pass, a round and a pass, the site closed, then
   `wasp restore` of the backup into `restored/` beside it on the same
   device.
+- `stop`: a round and a pass, a round and a pass, then the site run as wasp
+  runs it: the database's close started first, so it stops last, then the
+  backups, whose start pass finishes. Two more rounds, then the stop. Each
+  file read of the stop's own pass waits until the stop's time for backups
+  has run out (wasp's `STOP_TIME` less `STOP_RESERVE` and `CLOSE_RESERVE`),
+  so the stop cuts the pass short at the next file, as it cuts one that
+  outlasts its time. The workload checks that the running mark stays, the
+  pass isn't counted as a failure, the status says a restore goes back past
+  it, the database closes in the stop, and the stop ends within
+  `STOP_TIME`.
 
 A power cut can fall at every write, sync and rename of all of it.
 
@@ -262,6 +272,26 @@ backup, and before the next pass a restore still goes to pass 0.
 After the next pass, the unreadable old backup is taken only set aside
 untouched beside a new base whose `--verify` is clean, or with no plain
 finished mark while `--verify` and a restore both refuse it.
+
+## Stops cut by SIGKILL
+
+`kill` runs the `--from stop` site in a child process and stops it the way
+a host stops wasp: a SIGTERM, a second one a second later, and a SIGKILL
+20 s after the first if it is still running. The child writes each
+acknowledgement to a file as it goes.
+
+1. One stop runs to its end. It must end within `STOP_TIME`, with the pass
+   cut short and not counted as a failure, and the database closed in the
+   stop. Its trace (`strace`) counts the writes after the SIGTERM.
+2. Then one stop for each of those writes (or a spread of `--points N` of
+   them), with a SIGKILL sent as soon as that write is seen in the trace.
+3. Then one stop whose pass hangs in a file read past the 20 s SIGKILL.
+
+Each state a stop leaves goes through the same check as a power cut's,
+with the child's acknowledgements. On top of that, the site's record of its
+last run may say it stopped cleanly only if the database's `CLOSED` record
+is there. Exit code 2 means a step timed out and the test proves nothing.
+It needs `strace` and runs on Linux.
 
 ## Running it
 

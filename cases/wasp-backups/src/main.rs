@@ -5,7 +5,7 @@
 //! wasp-backups-case dry [--sealed] [--from old|unreadable|aside] [--stop-after N] [--twice]
 //!                       [--plant half-good|missing-file] [DIR]
 //! wasp-backups-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed]
-//!                          [--from old|unreadable|aside|restore] [--subsets N] [--block BYTES]
+//!                          [--from old|unreadable|aside|restore|stop] [--subsets N] [--block BYTES]
 //!                          [--second N] [--failures FILE]
 //! ```
 //!
@@ -54,15 +54,17 @@ use wasp::{
 };
 
 mod held;
+mod stop;
 
 const USAGE: &str =
-    "usage: wasp-backups-case dry [--sealed] [--from old|unreadable|aside|restore] \
+    "usage: wasp-backups-case dry [--sealed] [--from old|unreadable|aside|restore|stop] \
 [--stop-after N] [--twice] [--plant NAME] [--big-old] [--strict-restore] [--read-only-restore] [DIR]
        wasp-backups-case race [--sealed] [--rounds N] [--strict-race] [--no-readers] [--trace] [DIR]
        wasp-backups-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] \
-[--from old|unreadable|aside|restore] [--subsets N] [--block BYTES] [--second N] [--failures FILE] \
+[--from old|unreadable|aside|restore|stop] [--subsets N] [--block BYTES] [--second N] [--failures FILE] \
 [--strict-restore] [--read-only-restore]
-       wasp-backups-case held [--restore] [--sealed] [DIR]";
+       wasp-backups-case held [--restore] [--sealed] [DIR]
+       wasp-backups-case kill [--sealed] [--points N] [--failures FILE] [DIR]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -74,6 +76,8 @@ fn main() -> ExitCode {
         Some("held") => held::held(&args[1..]),
         Some("held-restore") => held::restore_child(&args[1..]),
         Some("held-site") => held::site(&args[1..]),
+        Some("kill") => stop::kill(&args[1..]),
+        Some("kill-site") => stop::site(&args[1..]),
         Some("log-rule") => log_rule(args.get(1).is_some_and(|a| a == "--sealed")),
         _ => Err(USAGE.to_owned()),
     };
@@ -101,6 +105,9 @@ const ASIDE: u8 = 3;
 /// Empty, and after the last pass `wasp restore` of the backup into a new
 /// folder on the same device, cut at every write.
 const RESTORE: u8 = 4;
+/// Empty, then the site run as wasp runs it and stopped while the stop's
+/// own pass copies: the stop cuts it short and closes the database.
+const STOP: u8 = 5;
 
 fn from() -> u8 {
     FROM.load(Ordering::Relaxed)
@@ -112,6 +119,7 @@ fn from_name() -> &'static str {
         UNREADABLE => "an unreadable backup from before marks",
         ASIDE => "copies set aside",
         RESTORE => "an empty folder, then a restore",
+        STOP => "an empty folder, then a pass the stop cuts short",
         _ => "an empty folder",
     }
 }
@@ -123,7 +131,12 @@ fn set_from(name: &str) -> Result<(), String> {
             "unreadable" => UNREADABLE,
             "aside" => ASIDE,
             "restore" => RESTORE,
-            other => return Err(format!("--from old|unreadable|aside|restore, not {other}")),
+            "stop" => STOP,
+            other => {
+                return Err(format!(
+                    "--from old|unreadable|aside|restore|stop, not {other}"
+                ));
+            }
         },
         Ordering::Relaxed,
     );
@@ -899,6 +912,7 @@ static PUSHED: AtomicUsize = AtomicUsize::new(0);
 const STOPPED: &str = "stopped by --stop-after";
 
 fn push(acks: &mut Acks<Ack>, ack: Ack) -> Result<(), String> {
+    stop::log_ack(&ack);
     acks.push(ack);
     if PUSHED.fetch_add(1, Ordering::Relaxed) + 1 >= STOP_AFTER.load(Ordering::Relaxed) {
         return Err(STOPPED.to_owned());
@@ -1235,6 +1249,12 @@ fn workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(), String
             pass(&site, dir, acks, 1, made, true)?;
             round(&site, dir, acks, &mut made)?;
             pass(&site, dir, acks, 2, made, true)?;
+        }
+        STOP => {
+            pass(&site, dir, acks, 1, made, true)?;
+            round(&site, dir, acks, &mut made)?;
+            pass(&site, dir, acks, 2, made, true)?;
+            return stop::run_and_stop(site, dir, acks, made);
         }
         _ => {
             pass(&site, dir, acks, 1, made, true)?;
