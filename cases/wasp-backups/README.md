@@ -46,7 +46,14 @@ How the folder starts (`--from`):
   it, the database closes in the stop, and the stop ends within
   `STOP_TIME`.
 
-A power cut can fall at every write, sync and rename of all of it.
+A power cut falls after every write, sync and rename of all of it. At each,
+the check runs on the device as written so far, up to 32 subsets of the
+writes still in the device's cache, and each write torn at a block
+boundary: a sample of the states a power cut could leave there, not all of
+them (the report says "a bounded sample"). No run so far has left a crash
+point out unchecked. Up to 2000 more states a run, at most 8 at one point,
+come from a second power cut while the check opens the site again, also a
+sample.
 
 ## The check
 

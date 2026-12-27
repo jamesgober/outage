@@ -1,9 +1,10 @@
 name: Case (wasp accounts)
 
 # The crash scenario of wasp's account writes (cases/wasp-accounts): the
-# workload and its check once with no power cut, then every state a power
-# cut could leave on a real ext4 and a real XFS over dm-log-writes, with
-# the files plain and sealed.
+# workload and its check once with no power cut, then a power cut after
+# every write on a real ext4 and a real XFS over dm-log-writes, with the
+# files plain and sealed. At each write, a sample of the states the
+# device's cache allows (up to 32 subsets, and torn writes), not all.
 #
 # Started by hand, against the pinned commit of jamesgober/gateway-io or
 # another one (`rev`), and on a pull request that changes the case.

@@ -1,6 +1,6 @@
 # wasp originals
 
-The crash scenario of wasp's originals store: the photos and videos a site keeps byte for byte, under the SHA-256 of their bytes (`crates/wasp/src/originals.rs` in [jamesgober/gateway-io](https://github.com/jamesgober/gateway-io)). It runs wasp's own code, unchanged, on a real file system, and checks every state a power cut could leave.
+The crash scenario of wasp's originals store: the photos and videos a site keeps byte for byte, under the SHA-256 of their bytes (`crates/wasp/src/originals.rs` in [jamesgober/gateway-io](https://github.com/jamesgober/gateway-io)). It runs wasp's own code, unchanged, on a real file system, and cuts the power after every write. At each write it checks the device as written so far, up to 32 subsets of the writes still in the device's cache, and each write torn at a block boundary: a sample of the states a power cut could leave there, not all of them (the report says "a bounded sample"). No run so far has left a crash point out unchecked. Up to 2000 more states a run, at most 8 at one point, come from a second power cut while the check opens the store again, also a sample.
 
 Not part of the outage crate. `Cargo.lock` pins the gateway-io commit it is about.
 

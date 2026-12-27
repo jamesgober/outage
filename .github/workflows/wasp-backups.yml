@@ -1,8 +1,10 @@
 name: Case (wasp backups)
 
 # The crash scenario of wasp's backup passes (cases/wasp-backups): the
-# workload and its check once with no power cut, then every state a power
-# cut could leave on a real ext4 and a real XFS over dm-log-writes, from an
+# workload and its check once with no power cut, then a power cut after
+# every write (at each, a sample of the states the device's cache allows:
+# up to 32 subsets, and torn writes) on a real ext4 and a real XFS over
+# dm-log-writes, from an
 # empty backup folder plain and sealed, from three other starting states
 # sealed, with a restore after the passes, cut at every write, and with a
 # pass the site's stop cuts short. Then stops of the site in a child

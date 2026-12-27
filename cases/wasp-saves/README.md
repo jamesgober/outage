@@ -2,9 +2,17 @@
 
 A crash case for the way wasp stores content saves. When several editors
 save at the same moment, wasp gathers the saves that are waiting into one
-nex-db commit (up to 64 saves or about 4 MiB) and tells each editor the save
-is done only after that commit returns. This case cuts the power at every
-point of that and checks what a restart finds.
+nex-db commit (up to 64 saves or about 4 MiB) and tells each editor the
+save is done only after that commit returns. This case cuts the power after
+every write of that and checks what a restart finds. At each write it
+checks the device as written so far, up to 32 subsets of the writes still
+in the device's cache, and each write torn at a block boundary: a sample of
+the states a power cut could leave there, not all of them (the report says
+"a bounded sample"). No run so far has left a crash point out unchecked. Up
+to 2000 more states a run, at most 8 at one point, come from a second power
+cut while the check opens the site again, also a sample. The ext4 run with
+the child writer is split into shards (below) that together check every
+state that sample plans, with no budget cutting it short.
 
 The code under test is `Content::save` and the nex-db content store in
 [gateway-io](https://github.com/jamesgober/gateway-io), at the commit

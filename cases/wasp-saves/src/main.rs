@@ -14,9 +14,11 @@
 //! it left: no power cut.
 //!
 //! `kernel` runs the workload on a real file system over `dm-log-writes`
-//! and the check on every state a power cut could have left the device in:
-//! after each logged entry, with subsets of the writes still in the
-//! device's cache, and with each write torn at a block boundary. Up to
+//! and the check on states a power cut could have left the device in:
+//! after each logged entry, with up to `--subsets` subsets (default 32) of
+//! the writes still in the device's cache, and with each write torn at a
+//! block boundary. That is a sample of the states at each entry, not all
+//! of them. Up to
 //! `--second` more states (default 2000) come from a second power cut
 //! during the writes the check itself does when it opens the database
 //! again. It needs Linux, root or passwordless `sudo`, and the

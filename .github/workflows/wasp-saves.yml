@@ -2,8 +2,11 @@ name: Case (wasp saves)
 
 # The crash scenario of wasp's content saves with several writers at once
 # (cases/wasp-saves): the workload and its check once with no power cut,
-# then every state a power cut could leave on a real ext4 and a real XFS
-# over dm-log-writes, with the database plain and keyed.
+# then a power cut after every write on a real ext4 and a real XFS over
+# dm-log-writes, with the database plain and keyed. At each write, a
+# sample of the states the device's cache allows (up to 32 subsets, and
+# torn writes), not all; the ext4 run with the child writer is split into
+# shards that together check every state that sample plans.
 #
 # Started by hand, against the pinned commit of jamesgober/gateway-io or
 # another one (`rev`), and on a pull request that changes the case.

@@ -4,11 +4,17 @@ A crash case for the writes wasp makes to accounts that touch more than one
 thing at once: a password reset or change that also has to end sessions,
 revoke API keys, forget remembered devices and retire reset links; two-step
 sign-in, which lives in nex-db and on the account page; an account an
-administrator adds; a sign-up held until it is confirmed; and an account
-an administrator removes, with what wasp kept beside it. This case cuts
-the power at every point of those and checks that a restart finds the old
+administrator adds; a sign-up held until it is confirmed; and an account an
+administrator removes, with what wasp kept beside it. This case cuts the
+power after every write of those and checks that a restart finds the old
 state or the new one whole, never a mix, and never a mix that grants more
-than either.
+than either. At each write it checks the device as written so far, up to 32
+subsets of the writes still in the device's cache, and each write torn at a
+block boundary: a sample of the states a power cut could leave there, not
+all of them (the report says "a bounded sample"). No run so far has left a
+crash point out unchecked. Up to 2000 more states a run, at most 8 at one
+point, come from a second power cut while the check opens the site again,
+also a sample.
 
 The code under test is `NexAuth` and its nex-db store in
 [gateway-io](https://github.com/jamesgober/gateway-io), at the commit
