@@ -676,6 +676,9 @@ pub(super) fn kill(args: &[String]) -> Result<(), String> {
         sealed,
         nothing: Vec::new(),
         wrong: Vec::new(),
+        killed_open: 0,
+        killed_closed: 0,
+        never_came: 0,
     };
     let Some(first) = tally.one("no-kill".to_owned(), None, false) else {
         return tally.finish(0, 0, failures.as_deref());
@@ -706,6 +709,13 @@ struct Tally {
     nothing: Vec<String>,
     /// Stops that fail, and why.
     wrong: Vec<(String, String)>,
+    /// Stops cut by a SIGKILL at their write, the database not closed yet.
+    killed_open: usize,
+    /// The same, the database closed by then.
+    killed_closed: usize,
+    /// Stops that ended before their write came: they made fewer writes
+    /// than the first.
+    never_came: usize,
 }
 
 impl Tally {
@@ -716,10 +726,29 @@ impl Tally {
     /// One stop, `name`, judged. Its folder is kept when it fails.
     fn one(&mut self, name: String, kill_at: Option<usize>, hang: bool) -> Option<Stop> {
         let (dir, store) = (self.base.join(&name), self.store());
-        let outcome = one_stop(&dir, self.sealed, kill_at, hang)
-            .and_then(|stop| judge(&dir, self.sealed, &stop, hang).map(|said| (stop, said)));
+        let outcome = one_stop(&dir, self.sealed, kill_at, hang).and_then(|stop| {
+            // Before the check opens the database, which takes its record
+            // of the close away.
+            let closed = dir.join("nex").join("CLOSED").exists();
+            judge(&dir, self.sealed, &stop, hang).map(|said| (stop, said, closed))
+        });
         match outcome {
-            Ok((stop, said)) => {
+            Ok((stop, said, closed)) => {
+                let said = match (kill_at, &stop.killed_at) {
+                    (Some(_), Some(_)) if closed => {
+                        self.killed_closed += 1;
+                        said
+                    }
+                    (Some(_), Some(_)) => {
+                        self.killed_open += 1;
+                        said
+                    }
+                    (Some(j), None) => {
+                        self.never_came += 1;
+                        format!("its write {j} never came; {said}")
+                    }
+                    _ => said,
+                };
                 println!("kill ({store}, {name}): {said}");
                 for what in ["acks", "ready", "began", "result", "strace", "stderr"] {
                     let _ = fs::remove_file(with_suffix(&dir, what));
@@ -740,7 +769,7 @@ impl Tally {
         }
     }
 
-    fn finish(&self, m: usize, kills: usize, failures: Option<&Path>) -> Result<(), String> {
+    fn finish(&self, m: usize, picks: usize, failures: Option<&Path>) -> Result<(), String> {
         let store = self.store();
         if !self.wrong.is_empty() {
             let mut report = format!("kill ({store}): {} stops fail:", self.wrong.len());
@@ -767,9 +796,11 @@ impl Tally {
             std::process::exit(2);
         }
         println!(
-            "kill ({store}): {m} writes after the SIGTERM; one stop let run, {kills} cut by a \
-             SIGKILL at a write, one with a read of its pass that hung; every state checked \
-             as a power cut's"
+            "kill ({store}): {m} writes after the SIGTERM in the first stop, which ran to its \
+             end; of {picks} stops cut at a write, {} were cut there with the database not yet \
+             closed and {} after it closed, {} ended before their write came; one stop with a \
+             read of its pass that hung; every state checked as a power cut's",
+            self.killed_open, self.killed_closed, self.never_came
         );
         Ok(())
     }
