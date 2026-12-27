@@ -8,7 +8,9 @@ name: Case (wasp backups)
 # empty backup folder plain and sealed, from three other starting states
 # sealed, with a restore after the passes, cut at every write, and with a
 # pass the site's stop cuts short. Then stops of the site in a child
-# process, cut by SIGKILL at each write seen after the SIGTERM.
+# process, cut by SIGKILL at each write seen after the SIGTERM. And a site
+# the build of wasp that is live made (cases/wasp-backups/earlier), then
+# the upgrade step and the first pass after it, cut at every write.
 #
 # Started by hand, against the pinned commit of jamesgober/gateway-io or
 # another one (`rev`), and on a pull request that changes the case.
@@ -44,6 +46,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CASE: cases/wasp-backups/Cargo.toml
+  EARLIER: cases/wasp-backups/earlier/Cargo.toml
 
 jobs:
   dry:
@@ -57,7 +60,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: cases/wasp-backups
+          workspaces: |
+            cases/wasp-backups
+            cases/wasp-backups/earlier
       - name: The gateway-io commit
         if: inputs.rev != ''
         run: sed -i "s/rev = \"[0-9a-f]*\"/rev = \"${{ inputs.rev }}\"/" cases/wasp-backups/Cargo.toml
@@ -65,11 +70,24 @@ jobs:
         run: |
           cargo fmt --manifest-path "$CASE" -- --check
           cargo clippy --manifest-path "$CASE" -- -D warnings
+          cargo clippy --manifest-path "$EARLIER" -- -D warnings
       - name: The workload and its check, plain and sealed, from each start
         run: |
           for from in "" "--from old" "--from unreadable" "--from aside" "--from restore" "--from stop"; do
             cargo run --manifest-path "$CASE" -- dry $from --twice --strict-restore
             cargo run --manifest-path "$CASE" -- dry --sealed $from --twice --strict-restore
+          done
+      - name: The upgrade from the build that is live, and the first pass after it
+        run: |
+          # The earlier build makes the site, `wasp db upgrade
+          # --reauthenticate` accepts it, and the first pass puts the old
+          # backup aside marked. Then stopped after each step, the check
+          # run twice on what that left.
+          cargo build --release --manifest-path "$EARLIER"
+          earlier="$PWD/cases/wasp-backups/earlier/target/release/wasp-backups-earlier"
+          cargo run --manifest-path "$CASE" -- dry --sealed --from upgrade --earlier "$earlier" --twice
+          for n in 1 2 3 4 5 6 7 8; do
+            cargo run --manifest-path "$CASE" -- dry --sealed --from upgrade --earlier "$earlier" --stop-after $n --twice
           done
       - name: Restores and checks beside a running pass
         run: |
@@ -319,17 +337,26 @@ jobs:
           - { fs: ext4, store: sealed, from: stop }
           - { fs: xfs, store: plain, from: stop }
           - { fs: xfs, store: sealed, from: stop }
+          # A site the build that is live made, then `wasp db upgrade
+          # --reauthenticate` and the first pass after it, cut at every
+          # write. Sealed: a site on this build always has a master secret.
+          - { fs: ext4, store: sealed, from: upgrade }
+          - { fs: xfs, store: sealed, from: upgrade }
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: cases/wasp-backups
+          workspaces: |
+            cases/wasp-backups
+            cases/wasp-backups/earlier
       - name: The gateway-io commit
         if: inputs.rev != ''
         run: sed -i "s/rev = \"[0-9a-f]*\"/rev = \"${{ inputs.rev }}\"/" cases/wasp-backups/Cargo.toml
       - name: Build
-        run: cargo build --release --manifest-path "$CASE"
+        run: |
+          cargo build --release --manifest-path "$CASE"
+          [ "${{ matrix.from }}" != upgrade ] || cargo build --release --manifest-path "$EARLIER"
       # Without the module there is nothing to run, and the job says so and
       # fails: it must never pass by skipping.
       - name: The device-mapper modules
@@ -347,6 +374,14 @@ jobs:
           [ "${{ matrix.store }}" = sealed ] && sealed="--sealed"
           from=""
           [ "${{ matrix.from }}" != empty ] && from="--from ${{ matrix.from }}"
+          if [ "${{ matrix.from }}" = upgrade ]; then
+            from="$from --earlier $PWD/cases/wasp-backups/earlier/target/release/wasp-backups-earlier"
+            # Each of its checks restores three or four backups and runs a
+            # pass that reads the old backup whole: fewer states at each
+            # write, so the job ends in its time. Every write is still cut.
+            SUBSETS="${{ inputs.subsets || '8' }}"
+            SECOND="${{ inputs.second || '500' }}"
+          fi
           cases/wasp-backups/target/release/wasp-backups-case kernel $sealed $from \
             --fs "${{ matrix.fs }}" \
             --work "$RUNNER_TEMP/wasp" \

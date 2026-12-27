@@ -1,0 +1,26 @@
+# The backups case's own source, built on the build of wasp that is live
+# (nex-db 0.9.55), to make the site `--from upgrade` starts from and to
+# start and stop it as that build would. Not part of the outage crate.
+[package]
+name = "wasp-backups-earlier"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[[bin]]
+name = "wasp-backups-earlier"
+path = "../src/main.rs"
+
+[features]
+default = ["earlier"]
+earlier = []
+
+[dependencies]
+outage = { path = "../../.." }
+wasp = { git = "https://github.com/jamesgober/gateway-io", rev = "b11346e49480f31d319a88db417f97e823534856", default-features = false, features = ["store-nex"] }
+wasp-core = { git = "https://github.com/jamesgober/gateway-io", rev = "b11346e49480f31d319a88db417f97e823534856" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.55" }
+sys-lib = { version = "0.9", default-features = false }
+
+[workspace]

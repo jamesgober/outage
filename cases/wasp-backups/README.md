@@ -45,6 +45,15 @@ How the folder starts (`--from`):
   pass isn't counted as a failure, the status says a restore goes back past
   it, the database closes in the stop, and the stop ends within
   `STOP_TIME`.
+- `upgrade`: sealed only. The build of wasp that is live (`earlier/`, this
+  same source built on that build and nex-db 0.9.55, given by `--earlier
+  EXE`) makes the site: a round, a finished pass, another round, and the
+  clean close. Then `wasp db upgrade --reauthenticate` on this build, which
+  must accept the database. Then the site opens, and its first pass must
+  check the old backup, mark it and put it aside as
+  `nex.<time>.before-upgrade` before it finishes a new base. A round, a
+  second pass, the close. The check of this start is its own; see "The
+  upgrade" below.
 
 A power cut falls after every write, sync and rename of all of it. At each,
 the check runs on the device as written so far, up to 32 subsets of the
@@ -300,6 +309,31 @@ last run may say it stopped cleanly only if the database's `CLOSED` record
 is there. Exit code 2 means a step timed out and the test proves nothing.
 It needs `strace` and runs on Linux.
 
+## The upgrade
+
+With `--from upgrade`, on each state:
+
+- Cut before the upgrade step ended: `wasp db upgrade --reauthenticate`
+  runs again. When it refuses, the earlier build opens the site and stops
+  it, then the command runs again. Either way it must end with the
+  database accepted.
+- The site opens on this build with every item made, whole.
+- With the old backup still in place: every file the earlier build wrote
+  there is unchanged, a restore of the backup folder refuses it and says
+  it was started before an upgrade, and it restores whole from its own
+  folder with its mark, or on the operator's word
+  (`--trust-unmarked-copy`) when it has none yet.
+- With it put aside: the copy restores whole with its mark and the master
+  secret. Once pass 1 has returned, it must be put aside, and the backup
+  folder restores whole.
+- The next pass finishes. It leaves no `NEEDS-A-PERSON` and no copy put
+  aside as unreadable, and it leaves one copy from before the upgrade,
+  which restores with its mark. The backup folder restores whole with every
+  item the site holds.
+
+The earlier build's own writes, before its clean close, promise nothing
+and are only counted.
+
 ## Running it
 
 With no power cut:
@@ -323,6 +357,15 @@ On a real file system over `dm-log-writes` (Linux, root or passwordless
 cargo build --release --manifest-path cases/wasp-backups/Cargo.toml
 cases/wasp-backups/target/release/wasp-backups-case kernel --fs ext4 \
   --work /tmp/wasp --mount /mnt/outage --sealed --from aside
+```
+
+`--from upgrade` needs the earlier build too, by its full path:
+
+```sh
+cargo build --release --manifest-path cases/wasp-backups/earlier/Cargo.toml
+cases/wasp-backups/target/release/wasp-backups-case kernel --fs ext4 \
+  --work /tmp/wasp --mount /mnt/outage --sealed --from upgrade \
+  --earlier "$PWD/cases/wasp-backups/earlier/target/release/wasp-backups-earlier"
 ```
 
 Each run prints outage's count of crash states, the count of first-crash

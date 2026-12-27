@@ -5,7 +5,7 @@
 //! wasp-backups-case dry [--sealed] [--from old|unreadable|aside] [--stop-after N] [--twice]
 //!                       [--plant half-good|missing-file] [DIR]
 //! wasp-backups-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed]
-//!                          [--from old|unreadable|aside|restore|stop] [--subsets N] [--block BYTES]
+//!                          [--from old|unreadable|aside|restore|stop|upgrade] [--subsets N] [--block BYTES]
 //!                          [--second N] [--failures FILE]
 //! ```
 //!
@@ -28,6 +28,9 @@
 //! or passwordless `sudo`, and the `dm-log-writes` module. With
 //! `--failures FILE`, the report of a crash state that fails goes to that
 //! file and only the fact is printed.
+
+// Built on the earlier build, only what makes and opens its site is used.
+#![cfg_attr(feature = "earlier", allow(dead_code))]
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -53,16 +56,22 @@ use wasp::{
     originals::{DiskGuard, OriginalKey, OriginalRecords, OriginalStores, Originals},
 };
 
+mod earlier;
 mod held;
 mod stop;
+#[cfg(not(feature = "earlier"))]
+mod upgrade;
+
+#[cfg(not(feature = "earlier"))]
+use earlier::{IN_OLD_BACKUP, MADE};
 
 const USAGE: &str =
-    "usage: wasp-backups-case dry [--sealed] [--from old|unreadable|aside|restore|stop] \
-[--stop-after N] [--twice] [--plant NAME] [--big-old] [--strict-restore] [--read-only-restore] [DIR]
+    "usage: wasp-backups-case dry [--sealed] [--from old|unreadable|aside|restore|stop|upgrade] \
+[--stop-after N] [--twice] [--plant NAME] [--big-old] [--strict-restore] [--read-only-restore] [--earlier EXE] [DIR]
        wasp-backups-case race [--sealed] [--rounds N] [--strict-race] [--no-readers] [--trace] [DIR]
        wasp-backups-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] \
-[--from old|unreadable|aside|restore|stop] [--subsets N] [--block BYTES] [--second N] [--failures FILE] \
-[--strict-restore] [--read-only-restore]
+[--from old|unreadable|aside|restore|stop|upgrade] [--subsets N] [--block BYTES] [--second N] [--failures FILE] \
+[--strict-restore] [--read-only-restore] [--earlier EXE]
        wasp-backups-case held [--restore] [--sealed] [DIR]
        wasp-backups-case kill [--sealed] [--points N] [--failures FILE] [DIR]";
 
@@ -78,6 +87,8 @@ fn main() -> ExitCode {
         Some("held-site") => held::site(&args[1..]),
         Some("kill") => stop::kill(&args[1..]),
         Some("kill-site") => stop::site(&args[1..]),
+        Some("earlier-make") => earlier::make(&args[1..]),
+        Some("earlier-open") => earlier::open(&args[1..]),
         Some("log-rule") => log_rule(args.get(1).is_some_and(|a| a == "--sealed")),
         _ => Err(USAGE.to_owned()),
     };
@@ -108,6 +119,16 @@ const RESTORE: u8 = 4;
 /// Empty, then the site run as wasp runs it and stopped while the stop's
 /// own pass copies: the stop cuts it short and closes the database.
 const STOP: u8 = 5;
+/// The site made by the build that is live, then the upgrade step and the
+/// first pass after it.
+const UPGRADE: u8 = 6;
+
+/// `--earlier EXE`: the earlier build, for `--from upgrade`.
+static EARLIER: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn set_earlier(exe: &str) {
+    *EARLIER.lock().unwrap_or_else(|p| p.into_inner()) = Some(PathBuf::from(exe));
+}
 
 fn from() -> u8 {
     FROM.load(Ordering::Relaxed)
@@ -120,6 +141,7 @@ fn from_name() -> &'static str {
         ASIDE => "copies set aside",
         RESTORE => "an empty folder, then a restore",
         STOP => "an empty folder, then a pass the stop cuts short",
+        UPGRADE => "a site the earlier build made, then the upgrade",
         _ => "an empty folder",
     }
 }
@@ -132,9 +154,10 @@ fn set_from(name: &str) -> Result<(), String> {
             "aside" => ASIDE,
             "restore" => RESTORE,
             "stop" => STOP,
+            "upgrade" => UPGRADE,
             other => {
                 return Err(format!(
-                    "--from old|unreadable|aside|restore|stop, not {other}"
+                    "--from old|unreadable|aside|restore|stop|upgrade, not {other}"
                 ));
             }
         },
@@ -173,6 +196,7 @@ fn dry(args: &[String]) -> Result<(), String> {
             "--sealed" => sealed = true,
             "--twice" => twice = true,
             "--from" => set_from(value()?)?,
+            "--earlier" => set_earlier(value()?),
             "--strict-restore" => STRICT_RESTORE.store(true, Ordering::Relaxed),
             "--read-only-restore" => READ_ONLY_RESTORE.store(true, Ordering::Relaxed),
             "--big-old" => BIG_OLD.store(true, Ordering::Relaxed),
@@ -277,6 +301,7 @@ impl Options {
                 "--mount" => mount = Some(value()?.clone()),
                 "--sealed" => sealed = true,
                 "--from" => set_from(value()?)?,
+                "--earlier" => set_earlier(value()?),
                 "--strict-restore" => STRICT_RESTORE.store(true, Ordering::Relaxed),
                 "--read-only-restore" => READ_ONLY_RESTORE.store(true, Ordering::Relaxed),
                 "--subsets" => subsets = value()?.parse().map_err(text)?,
@@ -860,6 +885,15 @@ enum Ack {
     RestoreTry,
     /// That restore returned, whole.
     Restored,
+    /// With `--from upgrade`: the earlier build is about to make the site.
+    EarlierTry,
+    /// It made it and closed it cleanly. What each file of the backup it
+    /// made holds, its marks left out.
+    Earlier { prints: BTreeMap<String, u64> },
+    /// `wasp db upgrade --reauthenticate` is about to run.
+    UpgradeTry,
+    /// It accepted the database.
+    Upgraded,
 }
 
 /// Items made before each pass: an account, a post and an original each
@@ -1189,6 +1223,12 @@ fn pass(
 }
 
 fn workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(), String> {
+    if from() == UPGRADE {
+        #[cfg(not(feature = "earlier"))]
+        return upgrade::workload(dir, acks, sealed);
+        #[cfg(feature = "earlier")]
+        return Err("--from upgrade is not for the earlier build".to_owned());
+    }
     if sealed {
         new_secret(&dir.join("gate.key"))?;
     }
@@ -1422,7 +1462,12 @@ impl Model {
                 Ack::Asides(a) => m.asides = Some(a.clone()),
                 Ack::RestoreTry => m.restore_try = true,
                 Ack::Restored => m.restored = true,
-                Ack::Ready | Ack::Closed => {}
+                Ack::Ready
+                | Ack::Closed
+                | Ack::EarlierTry
+                | Ack::Earlier { .. }
+                | Ack::UpgradeTry
+                | Ack::Upgraded => {}
             }
         }
         m
@@ -1522,6 +1567,10 @@ fn phase(acked: &[Ack]) -> String {
         Some(Ack::Closed) => "after the close".to_owned(),
         Some(Ack::RestoreTry) => "during the restore".to_owned(),
         Some(Ack::Restored) => "after the restore".to_owned(),
+        Some(Ack::EarlierTry) => "while the earlier build made the site".to_owned(),
+        Some(Ack::Earlier { .. }) => "after the earlier build closed the site".to_owned(),
+        Some(Ack::UpgradeTry) => "during the upgrade step".to_owned(),
+        Some(Ack::Upgraded) => "after the upgrade step".to_owned(),
     }
 }
 
@@ -1547,6 +1596,12 @@ fn check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
             }
             None => entry.1 += 1,
         }
+    }
+    if from() == UPGRADE {
+        #[cfg(not(feature = "earlier"))]
+        return upgrade::check(dir, acked);
+        #[cfg(feature = "earlier")]
+        return Err("--from upgrade is not for the earlier build".to_owned());
     }
     if !acked.contains(&Ack::Ready) {
         return Ok(());

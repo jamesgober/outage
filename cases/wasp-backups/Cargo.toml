@@ -11,13 +11,18 @@ publish = false
 [dependencies]
 outage = { path = "../.." }
 # The code this case is about, at the commit it was written for.
-wasp = { git = "https://github.com/jamesgober/gateway-io", rev = "26ae298855b19b10fb4108b1cbf727d7c8450d37", default-features = false, features = ["store-nex"] }
+wasp = { git = "https://github.com/jamesgober/gateway-io", rev = "076c86527fe4c6c054a083de3b3988d5f91a5b56", default-features = false, features = ["store-nex"] }
 # To run the site as wasp runs it, and stop it (`--from stop`, `kill`).
-wasp-core = { git = "https://github.com/jamesgober/gateway-io", rev = "26ae298855b19b10fb4108b1cbf727d7c8450d37" }
+wasp-core = { git = "https://github.com/jamesgober/gateway-io", rev = "076c86527fe4c6c054a083de3b3988d5f91a5b56" }
 # To make the backup from before marks unreadable in a way that is not
 # damage, and to check it reads so.
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.55" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.57" }
 # To see the room a plant leaves on a small file system, as wasp sees it.
 sys-lib = { version = "0.9", default-features = false }
 
 [workspace]
+
+[features]
+# Set only by earlier/Cargo.toml, which builds this same source on the build
+# that is live, to make the site an upgrade starts from.
+earlier = []
