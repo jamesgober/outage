@@ -70,7 +70,7 @@ use earlier::{IN_OLD_BACKUP, MADE};
 
 const USAGE: &str =
     "usage: wasp-backups-case dry [--sealed] [--from old|unreadable|aside|restore|stop|upgrade] \
-[--stop-after N] [--twice] [--plant NAME] [--big-old] [--strict-restore] [--read-only-restore] [--earlier EXE] [DIR]
+[--stop-after N] [--twice] [--plant NAME] [--big-old] [--strict-restore] [--read-only-restore] [--earlier EXE] [--keep-going] [DIR]
        wasp-backups-case race [--sealed] [--rounds N] [--strict-race] [--no-readers] [--trace] [DIR]
        wasp-backups-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] \
 [--from old|unreadable|aside|restore|stop|upgrade] [--subsets N] [--block BYTES] [--second N] [--failures FILE] \
@@ -198,6 +198,7 @@ fn dry(args: &[String]) -> Result<(), String> {
         match arg.as_str() {
             "--sealed" => sealed = true,
             "--twice" => twice = true,
+            "--keep-going" => KEEP_GOING.store(true, Ordering::Relaxed),
             "--from" => set_from(value()?)?,
             "--earlier" => set_earlier(value()?),
             "--strict-restore" => STRICT_RESTORE.store(true, Ordering::Relaxed),
@@ -259,9 +260,9 @@ fn dry(args: &[String]) -> Result<(), String> {
             if let Some(what) = plant {
                 plant_in(dir, acked, sealed, &what)?;
             }
-            check(dir, acked, sealed)?;
+            keep_going(check(dir, acked, sealed))?;
             if twice {
-                check(dir, acked, sealed)?;
+                keep_going(check(dir, acked, sealed))?;
             }
             Ok::<(), String>(())
         },
@@ -270,6 +271,10 @@ fn dry(args: &[String]) -> Result<(), String> {
         let _ = std::fs::remove_dir_all(&dir);
     }
     let pushed = result.map_err(text)?;
+    if let Some((what, report)) = kept_going() {
+        print_counts();
+        return Err(format!("no power cut, {what}\n{report}"));
+    }
     println!(
         "no power cut ({}, from {}): the workload pushed {pushed} acknowledgements and \
          attempts, and the check accepts what it left",
@@ -368,13 +373,7 @@ fn kernel(options: &Options) -> Result<(), String> {
     let sealed = options.sealed;
     let result = outage.run(
         |dir: &Path, acks: &mut Acks<Ack>| run_workload(dir, acks, sealed),
-        |dir: &Path, acked: &[Ack]| match check(dir, acked, sealed) {
-            Err(why) if KEEP_GOING.load(Ordering::Relaxed) => {
-                note_failure(&why);
-                Ok(())
-            }
-            other => other,
-        },
+        |dir: &Path, acked: &[Ack]| keep_going(check(dir, acked, sealed)),
     );
     let report = match result {
         Ok(report) => report,
@@ -409,9 +408,31 @@ fn kernel(options: &Options) -> Result<(), String> {
         report.recovery_states_checked
     );
     print_counts();
+    match kept_going() {
+        Some((what, report)) => Err(options.failed(&format!("power cut, {what}"), &report)),
+        None => Ok(()),
+    }
+}
+
+/// `--keep-going`: a check that fails is noted and taken as passed, so the
+/// run goes on; without it, the failure as it is.
+fn keep_going(result: Result<(), String>) -> Result<(), String> {
+    match result {
+        Err(why) if KEEP_GOING.load(Ordering::Relaxed) => {
+            note_failure(&why);
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// At the end of a run with `--keep-going`: when any check failed, what to
+/// say and the report, each kind of failure with where its cuts fell. The
+/// run must then fail.
+fn kept_going() -> Option<(String, String)> {
     let failed = std::mem::take(&mut *FAILED.lock().unwrap_or_else(|p| p.into_inner()));
     if failed.is_empty() {
-        return Ok(());
+        return None;
     }
     let checks: usize = failed.values().map(|f| f.0).sum();
     let mut report = String::new();
@@ -420,12 +441,12 @@ fn kernel(options: &Options) -> Result<(), String> {
             "{n} checks, the first the {first}th of the run: {place}\n  rule: {rule}\n  said: {said}\n"
         ));
     }
-    Err(options.failed(
-        &format!(
-            "power cut, --keep-going: {checks} checks failed, {} kinds by place and rule",
+    Some((
+        format!(
+            "--keep-going: {checks} checks failed, {} kinds by place and rule",
             failed.len()
         ),
-        &report,
+        report,
     ))
 }
 
