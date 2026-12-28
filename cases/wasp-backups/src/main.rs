@@ -6,7 +6,7 @@
 //!                       [--plant half-good|missing-file] [DIR]
 //! wasp-backups-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed]
 //!                          [--from old|unreadable|aside|restore|stop|upgrade] [--subsets N] [--block BYTES]
-//!                          [--second N] [--failures FILE]
+//!                          [--second N] [--failures FILE] [--keep-going]
 //! ```
 //!
 //! A site with accounts, posts and originals, and backup passes
@@ -27,7 +27,10 @@
 //! runs it on a real file system over `dm-log-writes`; it needs Linux, root
 //! or passwordless `sudo`, and the `dm-log-writes` module. With
 //! `--failures FILE`, the report of a crash state that fails goes to that
-//! file and only the fact is printed.
+//! file and only the fact is printed. With `--keep-going`, a state that
+//! fails the check is noted and the run goes on to every other state; at
+//! the end each kind of failure goes to the report, with where its cuts
+//! fell and how many checks it failed, and the run fails.
 
 // Built on the earlier build, only what makes and opens its site is used.
 #![cfg_attr(feature = "earlier", allow(dead_code))]
@@ -71,7 +74,7 @@ const USAGE: &str =
        wasp-backups-case race [--sealed] [--rounds N] [--strict-race] [--no-readers] [--trace] [DIR]
        wasp-backups-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] \
 [--from old|unreadable|aside|restore|stop|upgrade] [--subsets N] [--block BYTES] [--second N] [--failures FILE] \
-[--strict-restore] [--read-only-restore] [--earlier EXE]
+[--strict-restore] [--read-only-restore] [--earlier EXE] [--keep-going]
        wasp-backups-case held [--restore] [--sealed] [DIR]
        wasp-backups-case kill [--sealed] [--points N] [--failures FILE] [DIR]";
 
@@ -119,7 +122,7 @@ const RESTORE: u8 = 4;
 /// Empty, then the site run as wasp runs it and stopped while the stop's
 /// own pass copies: the stop cuts it short and closes the database.
 const STOP: u8 = 5;
-/// The site made by the build that is live, then the upgrade step and the
+/// The site made by an earlier build, then the upgrade step and the
 /// first pass after it.
 const UPGRADE: u8 = 6;
 
@@ -224,6 +227,7 @@ fn dry(args: &[String]) -> Result<(), String> {
                     "running-left",
                     "no-room",
                     "log-gone",
+                    "upgrade-marked",
                 ]
                 .contains(&what.as_str())
                 {
@@ -231,7 +235,7 @@ fn dry(args: &[String]) -> Result<(), String> {
                         "--plant half-good|missing-file|blob-tmp|old-window|mark-lost|aside-cut|\
                          aside-no-good|aside-missing-file|aside-older|restore-left|\
                          restore-torn-audit|restore-no-key|restore-half-db|reading-left|running-left|no-room|\
-                         log-gone, not {what}"
+                         log-gone|upgrade-marked, not {what}"
                     ));
                 }
                 *PLANT.lock().unwrap_or_else(|p| p.into_inner()) = Some(what);
@@ -308,6 +312,7 @@ impl Options {
                 "--block" => block = value()?.parse().map_err(text)?,
                 "--second" => second = value()?.parse().map_err(text)?,
                 "--failures" => failures = Some(value()?.clone()),
+                "--keep-going" => KEEP_GOING.store(true, Ordering::Relaxed),
                 other => return Err(format!("unknown argument {other}\n{USAGE}")),
             }
         }
@@ -363,7 +368,13 @@ fn kernel(options: &Options) -> Result<(), String> {
     let sealed = options.sealed;
     let result = outage.run(
         |dir: &Path, acks: &mut Acks<Ack>| run_workload(dir, acks, sealed),
-        |dir: &Path, acked: &[Ack]| check(dir, acked, sealed),
+        |dir: &Path, acked: &[Ack]| match check(dir, acked, sealed) {
+            Err(why) if KEEP_GOING.load(Ordering::Relaxed) => {
+                note_failure(&why);
+                Ok(())
+            }
+            other => other,
+        },
     );
     let report = match result {
         Ok(report) => report,
@@ -398,7 +409,85 @@ fn kernel(options: &Options) -> Result<(), String> {
         report.recovery_states_checked
     );
     print_counts();
-    Ok(())
+    let failed = std::mem::take(&mut *FAILED.lock().unwrap_or_else(|p| p.into_inner()));
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let checks: usize = failed.values().map(|f| f.0).sum();
+    let mut report = String::new();
+    for ((place, rule), (n, first, said)) in &failed {
+        report.push_str(&format!(
+            "{n} checks, the first the {first}th of the run: {place}\n  rule: {rule}\n  said: {said}\n"
+        ));
+    }
+    Err(options.failed(
+        &format!(
+            "power cut, --keep-going: {checks} checks failed, {} kinds by place and rule",
+            failed.len()
+        ),
+        &report,
+    ))
+}
+
+/// `--keep-going`: the failures seen, by where the cut fell and the rule
+/// (the check's words with numbers taken out): how many checks, the run's
+/// count at the first, and the first one's words.
+#[allow(clippy::type_complexity)]
+static FAILED: Mutex<BTreeMap<(String, String), (usize, usize, String)>> =
+    Mutex::new(BTreeMap::new());
+static KEEP_GOING: AtomicBool = AtomicBool::new(false);
+/// Checks run so far, and where the last one's cut fell.
+static CHECKS: AtomicUsize = AtomicUsize::new(0);
+static PLACE: Mutex<String> = Mutex::new(String::new());
+/// `--from upgrade`: checks by where the cut fell, after a first cut and
+/// after a second.
+static PLACES: Mutex<BTreeMap<String, (usize, usize)>> = Mutex::new(BTreeMap::new());
+
+/// Where the cut the check is on fell, finer than its phase; counted when
+/// `count`, once per check.
+fn set_place(place: String, count: bool) {
+    if !count {
+        *PLACE.lock().unwrap_or_else(|p| p.into_inner()) = place;
+        return;
+    }
+    let second = SECOND.load(Ordering::Relaxed);
+    let mut places = PLACES.lock().unwrap_or_else(|p| p.into_inner());
+    let entry = places.entry(place.clone()).or_default();
+    if second {
+        entry.1 += 1;
+    } else {
+        entry.0 += 1;
+    }
+    *PLACE.lock().unwrap_or_else(|p| p.into_inner()) = place;
+}
+
+fn note_failure(why: &str) {
+    let place = format!(
+        "{}{}",
+        PLACE.lock().unwrap_or_else(|p| p.into_inner()),
+        if SECOND.load(Ordering::Relaxed) {
+            ", after a second cut"
+        } else {
+            ""
+        }
+    );
+    let mut rule = String::new();
+    for c in why.chars().take(400) {
+        if c.is_ascii_digit() {
+            if !rule.ends_with('#') {
+                rule.push('#');
+            }
+        } else {
+            rule.push(c);
+        }
+    }
+    let at = CHECKS.load(Ordering::Relaxed);
+    FAILED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry((place, rule))
+        .or_insert_with(|| (0, at, why.to_owned()))
+        .0 += 1;
 }
 
 fn print_counts() {
@@ -429,6 +518,14 @@ fn print_counts() {
         "bytes restores and their checks cut off the end of the backup's log: {}",
         WAL_CUT_BYTES.load(Ordering::Relaxed)
     );
+    let places = PLACES.lock().unwrap_or_else(|p| p.into_inner());
+    if !places.is_empty() {
+        println!("by where the cut fell: checks after a first cut, after a second:");
+        for (place, (first, second)) in places.iter() {
+            println!("  {first:>7} {second:>7}  {place}");
+        }
+    }
+    drop(places);
     println!("what the restore leg found, in checks:");
     for (what, n) in OUTCOMES.lock().unwrap_or_else(|p| p.into_inner()).iter() {
         println!("  {n:>7}  {what}");
@@ -1580,8 +1677,10 @@ fn check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
     let marker = dir.join("outage-check-ran");
     let second = marker.exists();
     SECOND.store(second, Ordering::Relaxed);
+    CHECKS.fetch_add(1, Ordering::Relaxed);
     let print = (!second).then(|| fingerprint(dir));
     let p = phase(acked);
+    p.clone_into(&mut PLACE.lock().unwrap_or_else(|p| p.into_inner()));
     {
         let mut phases = PHASES.lock().unwrap_or_else(|p| p.into_inner());
         let entry = phases.entry(p).or_default();
@@ -2969,6 +3068,10 @@ fn read_good(to: &Path) -> Option<(u64, bool)> {
 fn plant_in(dir: &Path, acked: &[Ack], sealed: bool, what: &str) -> Result<(), String> {
     if SECOND.load(Ordering::Relaxed) || dir.join("outage-check-ran").exists() {
         return Ok(());
+    }
+    #[cfg(not(feature = "earlier"))]
+    if what == "upgrade-marked" {
+        return upgrade::plant_marked(dir, acked);
     }
     let m = Model::of(acked);
     let Some((_, _, position)) = m.last_good() else {

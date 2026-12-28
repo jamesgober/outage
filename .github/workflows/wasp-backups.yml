@@ -9,7 +9,7 @@ name: Case (wasp backups)
 # sealed, with a restore after the passes, cut at every write, and with a
 # pass the site's stop cuts short. Then stops of the site in a child
 # process, cut by SIGKILL at each write seen after the SIGTERM. And a site
-# the build of wasp that is live made (cases/wasp-backups/earlier), then
+# an earlier build of wasp made (cases/wasp-backups/earlier), then
 # the upgrade step and the first pass after it, cut at every write.
 #
 # Started by hand, against the pinned commit of jamesgober/gateway-io or
@@ -30,6 +30,10 @@ on:
         description: "States of a second power cut during recovery (0: none)"
         required: false
         default: "2000"
+      only:
+        description: "Only the power cuts from this start (upgrade, stop, ...); empty: every job"
+        required: false
+        default: ""
   pull_request:
     paths:
       - "cases/wasp-backups/**"
@@ -51,6 +55,7 @@ env:
 jobs:
   dry:
     name: No power cut
+    if: inputs.only == ''
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -77,7 +82,7 @@ jobs:
             cargo run --manifest-path "$CASE" -- dry $from --twice --strict-restore
             cargo run --manifest-path "$CASE" -- dry --sealed $from --twice --strict-restore
           done
-      - name: The upgrade from the build that is live, and the first pass after it
+      - name: The upgrade from an earlier build, and the first pass after it
         run: |
           # The earlier build makes the site, `wasp db upgrade
           # --reauthenticate` accepts it, and the first pass puts the old
@@ -89,6 +94,8 @@ jobs:
           for n in 1 2 3 4 5 6 7 8; do
             cargo run --manifest-path "$CASE" -- dry --sealed --from upgrade --earlier "$earlier" --stop-after $n --twice
           done
+          # Pass 1 stopped after the mark, before the copy was put aside.
+          cargo run --manifest-path "$CASE" -- dry --sealed --from upgrade --earlier "$earlier" --stop-after 6 --plant upgrade-marked --twice
       - name: Restores and checks beside a running pass
         run: |
           # With the backup folder's lock, a restore that fails or comes
@@ -243,6 +250,7 @@ jobs:
 
   kill:
     name: Stops cut by SIGKILL (${{ matrix.store }})
+    if: inputs.only == ''
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -308,6 +316,8 @@ jobs:
   kernel:
     name: Power cuts (${{ matrix.fs }}, ${{ matrix.store }}, ${{ matrix.from }})
     runs-on: ubuntu-latest
+    env:
+      RUN: ${{ inputs.only == '' || matrix.from == inputs.only }}
     timeout-minutes: 330
     strategy:
       fail-fast: false
@@ -337,33 +347,39 @@ jobs:
           - { fs: ext4, store: sealed, from: stop }
           - { fs: xfs, store: plain, from: stop }
           - { fs: xfs, store: sealed, from: stop }
-          # A site the build that is live made, then `wasp db upgrade
+          # A site an earlier build made, then `wasp db upgrade
           # --reauthenticate` and the first pass after it, cut at every
           # write. Sealed: a site on this build always has a master secret.
           - { fs: ext4, store: sealed, from: upgrade }
           - { fs: xfs, store: sealed, from: upgrade }
     steps:
       - uses: actions/checkout@v5
+        if: env.RUN == 'true'
       - uses: dtolnay/rust-toolchain@stable
+        if: env.RUN == 'true'
       - uses: Swatinem/rust-cache@v2
+        if: env.RUN == 'true'
         with:
           workspaces: |
             cases/wasp-backups
             cases/wasp-backups/earlier
       - name: The gateway-io commit
-        if: inputs.rev != ''
+        if: env.RUN == 'true' && inputs.rev != ''
         run: sed -i "s/rev = \"[0-9a-f]*\"/rev = \"${{ inputs.rev }}\"/" cases/wasp-backups/Cargo.toml
       - name: Build
+        if: env.RUN == 'true'
         run: |
           cargo build --release --manifest-path "$CASE"
           [ "${{ matrix.from }}" != upgrade ] || cargo build --release --manifest-path "$EARLIER"
       # Without the module there is nothing to run, and the job says so and
       # fails: it must never pass by skipping.
       - name: The device-mapper modules
+        if: env.RUN == 'true'
         run: bash .github/scripts/dm-log-writes.sh "${{ matrix.fs }}"
       # The report of a state that fails goes to a file the next step
       # encrypts, and the log says only that one failed.
       - name: Crash states on a real file system
+        if: env.RUN == 'true'
         env:
           SUBSETS: ${{ inputs.subsets || '32' }}
           SECOND: ${{ inputs.second || '2000' }}
@@ -375,7 +391,9 @@ jobs:
           from=""
           [ "${{ matrix.from }}" != empty ] && from="--from ${{ matrix.from }}"
           if [ "${{ matrix.from }}" = upgrade ]; then
-            from="$from --earlier $PWD/cases/wasp-backups/earlier/target/release/wasp-backups-earlier"
+            # Every state is checked: one that fails is noted with where its
+            # cut fell, and the job fails at the end.
+            from="$from --earlier $PWD/cases/wasp-backups/earlier/target/release/wasp-backups-earlier --keep-going"
             # Each of its checks restores three or four backups and runs a
             # pass that reads the old backup whole: fewer states at each
             # write, so the job ends in its time. Every write is still cut.
@@ -407,7 +425,7 @@ jobs:
           fi
           exit "$status"
       - name: Seal the report of a failure
-        if: always()
+        if: always() && env.RUN == 'true'
         run: |
           set -eu
           [ -s "$RUNNER_TEMP/failures.txt" ] || exit 0
@@ -418,7 +436,7 @@ jobs:
             -pkeyopt rsa_padding_mode:oaep -in report.key -out report.key.enc
           rm -f failures.txt report.key
       - name: Keep the sealed report
-        if: always()
+        if: always() && env.RUN == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: sealed-report-wasp-backups-${{ matrix.fs }}-${{ matrix.store }}-${{ matrix.from }}
@@ -427,7 +445,7 @@ jobs:
             ${{ runner.temp }}/report.key.enc
           if-no-files-found: ignore
       - name: Nothing left mounted or mapped
-        if: always()
+        if: always() && env.RUN == 'true'
         run: |
           findmnt /mnt/outage && { echo "::error::/mnt/outage is still mounted"; exit 1; } || true
           sudo dmsetup ls

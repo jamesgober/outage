@@ -1,4 +1,4 @@
-//! What the build of wasp that is live does for `--from upgrade`, in this
+//! What an earlier build of wasp (gateway-io b11346e) does for `--from upgrade`, in this
 //! same source built on that build (`earlier/Cargo.toml`): it makes the
 //! site the upgrade starts from, and it starts and stops a site as that
 //! build would.

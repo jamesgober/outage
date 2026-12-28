@@ -1,4 +1,4 @@
-# The backups case's own source, built on the build of wasp that is live
+# The backups case's own source, built on an earlier build of wasp
 # (nex-db 0.9.55), to make the site `--from upgrade` starts from and to
 # start and stop it as that build would. Not part of the outage crate.
 [package]

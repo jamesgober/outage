@@ -1,6 +1,7 @@
-//! `--from upgrade`: the first backup pass after an upgrade from the build
-//! of wasp that is live (nex-db 0.9.55) to this one (nex-db 0.9.57), and
-//! the upgrade step before it.
+//! `--from upgrade`: the first backup pass after an upgrade from an earlier
+//! build of wasp (gateway-io b11346e, nex-db 0.9.55, the case's fixed
+//! starting point) to this one (nex-db 0.9.57), and the upgrade step before
+//! it.
 //!
 //! The workload, all on the logged device and sealed, as a site with a
 //! master secret runs:
@@ -37,8 +38,31 @@ use std::{
 
 use super::{
     Ack, EARLIER, IN_OLD_BACKUP, MADE, PER_ROUND, ROUNDS, Site, outcome, pass, push, restore_whole,
-    round, scratch_dir, text, write_synced,
+    round, scratch_dir, set_place, text, write_synced,
 };
+
+/// `--plant upgrade-marked`, with `--stop-after 6` (pass 1 begun): the
+/// backup from before the upgrade marked where it is, as a pass that
+/// stopped after the mark and before it put the copy aside leaves it. The
+/// check must accept it, and the next pass put the copy aside.
+pub(super) fn plant_marked(dir: &Path, acked: &[Ack]) -> Result<(), String> {
+    let begun = acked.iter().any(|a| matches!(a, Ack::PassTry { n: 1, .. }));
+    let returned = acked.iter().any(|a| matches!(a, Ack::Pass { n: 1, .. }));
+    if !begun || returned {
+        return Err(
+            "--plant upgrade-marked needs --from upgrade --stop-after 6 (pass 1 begun, not returned)"
+                .to_owned(),
+        );
+    }
+    let master = wasp::secret::read(&dir.join("gate.key"))?;
+    let db_key = wasp::secret::derive(&master, wasp::secret::DATABASE_KEY)?;
+    let key = wasp::upgrade_mark::key_of(&db_key)?;
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(text)?
+        .as_secs();
+    wasp::upgrade_mark::write(&dir.join("backup").join("nex"), &key, at)
+}
 
 /// The config `wasp db upgrade` reads: the database beside the master
 /// secret in `dir`.
@@ -177,13 +201,23 @@ pub(super) fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
         Ack::Earlier { prints } => Some(prints.clone()),
         _ => None,
     }) else {
+        set_place(
+            "upgrade: while the earlier build made the site".to_owned(),
+            true,
+        );
         outcome("upgrade: cut while the earlier build made the site (nothing promised)");
         return Ok(());
     };
-    write_synced(&dir.join("outage-check-ran"), "1\n")?;
+    // As the cut left them, before the check changes anything.
+    let record = dir.join("nex").join(wasp::upgrade_mark::ACCEPTED).exists();
+    let old = old_backup_state(&dir.join("backup"));
+    let step = acked.contains(&Ack::UpgradeTry);
     let upgraded = acked.contains(&Ack::Upgraded);
+    set_place(place(acked, record, None, old), upgraded);
+    write_synced(&dir.join("outage-check-ran"), "1\n")?;
     if !upgraded {
-        accept(dir, acked.contains(&Ack::UpgradeTry))?;
+        let said = accept(dir, step)?;
+        set_place(place(acked, record, Some(said), old), true);
     }
     let site = Site::open(dir, true).map_err(|e| format!("after the upgrade step: {e}"))?;
     let result = (|| {
@@ -197,9 +231,63 @@ pub(super) fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
     closed
 }
 
+/// Where the old backup is, as the cut left it.
+fn old_backup_state(to: &Path) -> &'static str {
+    match before_upgrade_copies(to).len() {
+        0 if to.join("nex").join(wasp::upgrade_mark::MARK).exists() => {
+            "old backup marked, not yet put aside"
+        }
+        0 => "old backup in place, not marked",
+        1 => "old backup put aside",
+        _ => "more than one copy put aside",
+    }
+}
+
+/// Where the cut fell: the step from the acknowledgements, inside the
+/// upgrade step from its record and what the command said after it, and
+/// where the old backup is.
+fn place(acked: &[Ack], record: bool, said: Option<&str>, old: &str) -> String {
+    let pass_try = |n| {
+        acked
+            .iter()
+            .any(|a| matches!(a, Ack::PassTry { n: m, .. } if *m == n))
+    };
+    let pass = |n| {
+        acked
+            .iter()
+            .any(|a| matches!(a, Ack::Pass { n: m, .. } if *m == n))
+    };
+    let step = if !acked.contains(&Ack::UpgradeTry) {
+        "after the earlier build closed the site, before the upgrade step"
+    } else if !acked.contains(&Ack::Upgraded) {
+        match (record, said) {
+            (false, None) => "in the upgrade step, no record yet",
+            (true, None) => "in the upgrade step, record written",
+            (false, Some("accepted")) => "in the upgrade step, before the record",
+            (true, Some("accepted")) => {
+                "in the upgrade step, between the record and the acceptance"
+            }
+            (true, Some(_)) => "in the upgrade step, after the acceptance",
+            (false, Some(_)) => "in the upgrade step, after the acceptance, no record",
+        }
+    } else if !pass_try(1) {
+        "after the upgrade step, before pass 1"
+    } else if !pass(1) {
+        "in pass 1"
+    } else if !pass_try(2) {
+        "after pass 1, before pass 2"
+    } else if !pass(2) {
+        "in pass 2"
+    } else {
+        "after pass 2"
+    };
+    format!("upgrade: {step}; {old}")
+}
+
 /// Up to the end of the upgrade step: the command again, and when it
-/// refuses, the earlier build's start and stop and then the command.
-fn accept(dir: &Path, step_began: bool) -> Result<(), String> {
+/// refuses, the earlier build's start and stop and then the command. What
+/// the command said at the end, in a few words.
+fn accept(dir: &Path, step_began: bool) -> Result<&'static str, String> {
     let at = if step_began {
         "in the step"
     } else {
@@ -211,7 +299,7 @@ fn accept(dir: &Path, step_began: bool) -> Result<(), String> {
                 "upgrade: cut {at}, the command again: {}",
                 kind(&said)
             ));
-            Ok(())
+            Ok(kind(&said))
         }
         Err(first) => {
             earlier("earlier-open", dir).map_err(|e| {
@@ -229,7 +317,7 @@ fn accept(dir: &Path, step_began: bool) -> Result<(), String> {
                 refusal(&first),
                 kind(&said)
             ));
-            Ok(())
+            Ok(kind(&said))
         }
     }
 }
@@ -350,6 +438,10 @@ fn backups(dir: &Path, acked: &[Ack], prints: &BTreeMap<String, u64>) -> Result<
                     Some(_) => {}
                 }
             }
+            // Marked, a pass stopped after the mark and before it put the
+            // copy aside: the refusal names that copy and its own folder.
+            // Unmarked, it says the backup was started before an upgrade.
+            let marked = nex.join(wasp::upgrade_mark::MARK).exists();
             let scratch = scratch_dir();
             let took = wasp::backup::restore(&to, &scratch, Some(&dir.join("gate.key")));
             let _ = std::fs::remove_dir_all(&scratch);
@@ -359,15 +451,19 @@ fn backups(dir: &Path, acked: &[Ack], prints: &BTreeMap<String, u64>) -> Result<
                         "a restore of the backup folder took the backup from before the upgrade: {r}"
                     ));
                 }
-                Err(e) if e.contains("before an upgrade") => {}
+                Err(e)
+                    if marked
+                        && e.contains("is the copy from before it")
+                        && e.contains("give its own folder") => {}
+                Err(e) if !marked && e.contains("before an upgrade") => {}
                 Err(e) => {
                     return Err(format!(
                         "a restore of the backup folder refused the backup from before the \
-                         upgrade without saying why: {e}"
+                         upgrade ({}) without saying why: {e}",
+                        if marked { "marked" } else { "unmarked" }
                     ));
                 }
             }
-            let marked = nex.join(wasp::upgrade_mark::MARK).exists();
             // Marked, the copy is given by its own folder; unmarked, the
             // folder restores it only on the operator's word.
             let found = if marked {

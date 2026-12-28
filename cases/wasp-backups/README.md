@@ -45,7 +45,7 @@ How the folder starts (`--from`):
   pass isn't counted as a failure, the status says a restore goes back past
   it, the database closes in the stop, and the stop ends within
   `STOP_TIME`.
-- `upgrade`: sealed only. The build of wasp that is live (`earlier/`, this
+- `upgrade`: sealed only. An earlier build of wasp (`earlier/`, this
   same source built on that build and nex-db 0.9.55, given by `--earlier
   EXE`) makes the site: a round, a finished pass, another round, and the
   clean close. Then `wasp db upgrade --reauthenticate` on this build, which
@@ -319,10 +319,12 @@ With `--from upgrade`, on each state:
   database accepted.
 - The site opens on this build with every item made, whole.
 - With the old backup still in place: every file the earlier build wrote
-  there is unchanged, a restore of the backup folder refuses it and says
-  it was started before an upgrade, and it restores whole from its own
-  folder with its mark, or on the operator's word
-  (`--trust-unmarked-copy`) when it has none yet.
+  there is unchanged, and a restore of the backup folder refuses it. Not
+  yet marked, the refusal says it was started before an upgrade, and it
+  restores whole on the operator's word (`--trust-unmarked-copy`).
+  Marked, by a pass cut after the mark and before the copy was put aside,
+  the refusal says it is the copy from before the upgrade and names its
+  own folder, and it restores whole from there with its mark.
 - With it put aside: the copy restores whole with its mark and the master
   secret. Once pass 1 has returned, it must be put aside, and the backup
   folder restores whole.
@@ -333,6 +335,17 @@ With `--from upgrade`, on each state:
 
 The earlier build's own writes, before its clean close, promise nothing
 and are only counted.
+
+`--plant upgrade-marked` at `--stop-after 6` marks the old backup where
+it is, as a pass cut after the mark leaves it: the check must accept it,
+and the next pass puts the copy aside.
+
+Its power-cut jobs run with `--keep-going`: a state that fails the check
+is noted and the run goes on to every other state, then fails, with each
+kind of failure in the report by where its cuts fell. The counts say
+where each check's cut fell: in which step, inside the upgrade step
+whether its record was written and the database accepted, and whether
+the old backup was in place, marked or put aside.
 
 ## Running it
 
