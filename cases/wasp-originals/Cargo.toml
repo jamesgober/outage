@@ -1,0 +1,17 @@
+# The crash scenario of wasp's originals store (crates/wasp/src/originals.rs
+# in jamesgober/gateway-io) on outage's kernel backend. Not part of the
+# outage crate: `cargo run --manifest-path cases/wasp-originals/Cargo.toml -- dry`.
+[package]
+name = "wasp-originals-case"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+outage = { path = "../.." }
+# The code this case is about. Cargo.lock pins the commit; to run it against
+# another: `cargo update -p wasp --precise <commit>`.
+wasp = { git = "https://github.com/jamesgober/gateway-io", branch = "main", default-features = false, features = ["store-nex"] }
+
+[workspace]
