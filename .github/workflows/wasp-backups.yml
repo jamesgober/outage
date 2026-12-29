@@ -220,6 +220,8 @@ jobs:
           must_fail --sealed --from restore --plant restore-half-db
           want="the master secret is not"
           must_fail --sealed --from restore --plant restore-no-key
+          # With --keep-going a failing state is noted, and the run still fails.
+          must_fail --sealed --from restore --plant restore-no-key --keep-going
       - name: The rule for a restore that changed the backup's log
         run: |
           cargo run --manifest-path "$CASE" -- log-rule

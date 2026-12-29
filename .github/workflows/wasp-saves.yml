@@ -313,7 +313,7 @@ jobs:
           sudo mkdir -p /mnt/outage
           sealed=""
           [ "${{ matrix.store }}" = sealed ] && sealed="--sealed"
-          cases/wasp-saves/target/release/wasp-saves-case shard $sealed --child - \
+          cases/wasp-saves/target/release/wasp-saves-case shard $sealed --child - --acks 100 \
             --index "${{ matrix.index }}" --of 6 \
             --from "$RUNNER_TEMP/record" \
             --fs ext4 \
