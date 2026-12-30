@@ -377,13 +377,15 @@ pub(super) fn run_and_stop(
     let _ = fs::remove_dir_all(&root);
     let running = to.join(wasp::backup::RUNNING).exists();
     let (failures, cut_short) = (field("backup_failures"), field("backup_restore_cut_short"));
+    let stop_skipped = field("backup_stop_skipped");
     let closed = state.closed_in_the_stop();
     if signals {
         fs::write(
             with_suffix(dir, "result"),
             format!(
                 "closed_in_the_stop={closed} running={running} backup_failures={failures} \
-                 backup_restore_cut_short={cut_short} site_exit_ok={site_exit_ok}\n"
+                 backup_restore_cut_short={cut_short} site_exit_ok={site_exit_ok} \
+                 backup_stop_skipped={stop_skipped}\n"
             ),
         )
         .map_err(text)?;
@@ -529,13 +531,15 @@ pub(super) fn run_after_upgrade(
     let _ = fs::remove_dir_all(&root);
     let running = to.join(wasp::backup::RUNNING).exists();
     let (failures, cut_short) = (field("backup_failures"), field("backup_restore_cut_short"));
+    let stop_skipped = field("backup_stop_skipped");
     let closed = state.closed_in_the_stop();
     if signals {
         fs::write(
             with_suffix(dir, "result"),
             format!(
                 "closed_in_the_stop={closed} running={running} backup_failures={failures} \
-                 backup_restore_cut_short={cut_short} site_exit_ok={site_exit_ok}\n"
+                 backup_restore_cut_short={cut_short} site_exit_ok={site_exit_ok} \
+                 backup_stop_skipped={stop_skipped}\n"
             ),
         )
         .map_err(text)?;
@@ -801,11 +805,13 @@ fn restart(dir: &Path, sealed: bool, how: Option<&str>) -> Result<(), String> {
             let running = to.join(wasp::backup::RUNNING).exists();
             let (failures, cut_short) =
                 (field("backup_failures"), field("backup_restore_cut_short"));
+            let stop_skipped = field("backup_stop_skipped");
             fs::write(
                 with_suffix(dir, "result"),
                 format!(
                     "closed_in_the_stop={} running={running} backup_failures={failures} \
-                     backup_restore_cut_short={cut_short} site_exit_ok={site_exit_ok}\n",
+                     backup_restore_cut_short={cut_short} site_exit_ok={site_exit_ok} \
+                 backup_stop_skipped={stop_skipped}\n",
                     state.closed_in_the_stop()
                 ),
             )
@@ -1143,6 +1149,18 @@ fn judge_stop(dir: &Path, sealed: bool, stop: &Stop, hang: bool) -> Result<Strin
                 &[
                     "closed_in_the_stop=true",
                     "running=true",
+                    "backup_failures=0",
+                    "site_exit_ok=true",
+                ]
+            } else if result
+                .split_whitespace()
+                .any(|r| r == "backup_stop_skipped=1")
+            {
+                // The stop found no time for its own pass and made none:
+                // the folder is as the last pass left it.
+                &[
+                    "closed_in_the_stop=true",
+                    "running=false",
                     "backup_failures=0",
                     "site_exit_ok=true",
                 ]

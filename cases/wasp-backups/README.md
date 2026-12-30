@@ -322,7 +322,9 @@ Each state a stop leaves goes through the same check as a power cut's,
 with the child's acknowledgements. On top of that, the site's record of its
 last run may say it stopped cleanly only if the database's `CLOSED` record
 is there. A stop that ends on its own must end with exit code 0, and so must
-the site inside the child, by its own exit code. A stop
+the site inside the child, by its own exit code. When the stop finds no time for
+its own pass and makes none, the folder must be as the last pass left it
+(no running mark), with the database closed all the same. A stop
 the 20 s SIGKILL ends fails, and the state it left is checked all the
 same. Exit code 2 means a step timed out and the test
 proves nothing. It needs `strace` and runs on Linux.
