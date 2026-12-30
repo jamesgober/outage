@@ -203,6 +203,7 @@ pub(super) fn workload(
     }
     push(acks, Ack::Upgraded)?;
     super::stop::step_ends(dir)?;
+    super::stop::after_upgrade()?;
     let site = Site::open(dir, true)?;
     push(acks, Ack::Ready)?;
     if from() == UPGRADE_STOP {

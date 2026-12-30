@@ -338,7 +338,9 @@ the next start, stopped once, which must close the database in its stop;
 then that start's open of the database, cut by a SIGKILL at each write (or
 a spread of `--points N` of them), each state checked as a power cut's.
 `--term-after MS` sends the first stop's SIGTERM that long after the site
-is ready, so the stop falls further along the pass.
+is ready, so the stop falls further along the pass. `--after-upgrade CMD`
+has the first stop's child run a shell command once the upgrade step has
+ended, before the site opens.
 
 `kill --from upgrade-step --earlier EXE` sends no stop. The earlier build
 makes the site in the child, then `wasp db upgrade --reauthenticate` runs,

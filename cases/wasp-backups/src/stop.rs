@@ -134,6 +134,26 @@ static AFTER_STOP: Mutex<Option<String>> = Mutex::new(None);
 /// is ready, to move the stop along the pass.
 static TERM_AFTER: Mutex<Duration> = Mutex::new(Duration::ZERO);
 
+/// With `--after-upgrade CMD`: a shell command the child runs once the
+/// upgrade step has ended, before the site opens (to slow a disk from
+/// there on, say).
+static AFTER_UPGRADE: Mutex<Option<String>> = Mutex::new(None);
+
+/// In the child: runs the `--after-upgrade` command, if there is one.
+pub(super) fn after_upgrade() -> Result<(), String> {
+    let cmd = AFTER_UPGRADE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if let Some(cmd) = cmd {
+        let ran = Command::new("sh").arg("-c").arg(&cmd).status();
+        if !ran.is_ok_and(|s| s.success()) {
+            return Err(format!("--after-upgrade {cmd:?} failed"));
+        }
+    }
+    Ok(())
+}
+
 /// The Passenger shim's SIGKILL after its SIGTERM.
 const SHIM_KILL: Duration = Duration::from_secs(20);
 
@@ -686,6 +706,9 @@ pub(super) fn site(args: &[String]) -> Result<(), String> {
     if let Some(exe) = after("--earlier") {
         super::set_earlier(&exe);
     }
+    if let Some(cmd) = after("--after-upgrade") {
+        *AFTER_UPGRADE.lock().unwrap_or_else(|p| p.into_inner()) = Some(cmd);
+    }
     match after("--from").as_deref() {
         None | Some("stop") => super::FROM.store(STOP, Ordering::Relaxed),
         #[cfg(not(feature = "earlier"))]
@@ -890,6 +913,14 @@ fn one_stop(
         .clone()
     {
         cmd.arg("--earlier").arg(exe);
+    }
+    // Only the first stop's child runs the upgrade step from the start.
+    let after = AFTER_UPGRADE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if let Some(after) = after.filter(|_| from.is_none()) {
+        cmd.arg("--after-upgrade").arg(after);
     }
     cmd.stdout(Stdio::null()).stderr(stderr);
     let mut child = cmd.spawn().map_err(|e| {
@@ -1205,7 +1236,7 @@ fn short(line: &str) -> String {
 
 /// `kill [--sealed] [--from stop|upgrade-stop|upgrade-step] [--earlier EXE]
 /// [--points N] [--first-only] [--in-db-step] [--after-stop CMD] [--then-restart]
-/// [--term-after MS] [--failures FILE] [DIR]`.
+/// [--term-after MS] [--after-upgrade CMD] [--failures FILE] [DIR]`.
 pub(super) fn kill(args: &[String]) -> Result<(), String> {
     let sealed = args.iter().any(|a| a == "--sealed");
     let mut points = 60usize;
@@ -1233,6 +1264,10 @@ pub(super) fn kill(args: &[String]) -> Result<(), String> {
                     Some(it.next().ok_or("--after-stop CMD")?.clone());
             }
             "--earlier" => super::set_earlier(it.next().ok_or("--earlier EXE")?),
+            "--after-upgrade" => {
+                *AFTER_UPGRADE.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(it.next().ok_or("--after-upgrade CMD")?.clone());
+            }
             "--from" => {
                 mode = match it.next().map(String::as_str) {
                     Some("stop") => KILL_STOP,

@@ -78,7 +78,8 @@ const USAGE: &str =
        wasp-backups-case held [--restore] [--sealed] [DIR]
        wasp-backups-case kill [--sealed] [--from stop|upgrade-stop|upgrade-step] [--earlier EXE] \
 [--points N] [--first-only] [--in-db-step] [--after-stop CMD] \
-[--then-restart] [--term-after MS] [--failures FILE] [DIR]";
+[--then-restart] [--term-after MS] \
+[--after-upgrade CMD] [--failures FILE] [DIR]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
