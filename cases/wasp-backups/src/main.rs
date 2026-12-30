@@ -1725,6 +1725,15 @@ impl Model {
         if SECOND.load(Ordering::Relaxed) && mark == Some(now) {
             may.push(("the start leg's pass".to_owned(), now, items_now.clone()));
         }
+        // The next start's own pass, at the database's position once it
+        // opened (it makes no items), never below the last finished pass
+        // before the stop, holding every item acknowledged before it.
+        if RESTART_LEG.load(Ordering::Relaxed)
+            && mark == Some(now)
+            && self.last_good().is_none_or(|(_, _, p)| now >= p)
+        {
+            may.push(("the next start's pass".to_owned(), now, self.made.clone()));
+        }
         may
     }
 }
@@ -1740,6 +1749,9 @@ static OUTCOMES: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 static SCRATCH: AtomicUsize = AtomicUsize::new(0);
 /// Whether this check runs on a state a second crash left.
 static SECOND: AtomicBool = AtomicBool::new(false);
+/// Whether this check runs on what the next start after a stop left,
+/// whose own passes the acknowledgements don't hold.
+pub(crate) static RESTART_LEG: AtomicBool = AtomicBool::new(false);
 
 fn outcome(what: impl Into<String>) {
     *OUTCOMES
@@ -1852,6 +1864,17 @@ fn check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
         }
     }
     write_synced(&marker, "1\n")?;
+    // A planted fault for the next start's pass: its mark names a commit
+    // past the database's, and the check must refuse it.
+    if RESTART_LEG.load(Ordering::Relaxed)
+        && env::var("OUTAGE_PLANT_RESTART").as_deref() == Ok("mark-ahead")
+        && let Some((at, _)) = read_good(&dir.join("backup"))
+    {
+        write_synced(
+            &dir.join("backup").join("nex").join(wasp::backup::GOOD),
+            &format!("{}\n", at + 1),
+        )?;
+    }
     let site = Site::open(dir, sealed)?;
     let outcome_of = (|| {
         let now = site.db.position();

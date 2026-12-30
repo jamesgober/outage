@@ -339,7 +339,14 @@ goes on from what the first stop left, on copies of it: the next start,
 stopped once, which must close the database in its stop (and after a clean
 first stop, open it without copying its folder); then that start's open of
 the database, cut by a SIGKILL at each write (or a spread of `--points N`
-of them), each state checked as a power cut's. `--term-after MS` sends the
+of them), each state checked as a power cut's. The next start makes passes
+of its own that no acknowledgement records, so the check of what its stop
+left also lets a restore go to the folder's finished mark when that mark
+names the database's position once it opened, no lower than the last
+finished pass before the stop, and the restore must still hold every item
+acknowledged before the stop. With `OUTAGE_PLANT_RESTART=mark-ahead` that
+check first moves the mark one commit past the database's, and must fail.
+`--term-after MS` sends the
 first stop's SIGTERM that long after the site is ready, so the stop falls
 further along the pass. `--after-upgrade CMD` has the first stop's child
 run a shell command once the upgrade step has ended, before the site

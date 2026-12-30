@@ -1225,7 +1225,9 @@ fn restarts(tally: &mut Tally, left: &Path, points: usize) {
     LEFT_CLOSED.store(left.join("nex").join("CLOSED").exists(), Ordering::Relaxed);
     KILL_MODE.store(KILL_RESTART_STOP, Ordering::Relaxed);
     tally.from = Some(left.to_path_buf());
+    super::RESTART_LEG.store(true, Ordering::Relaxed);
     tally.one("restart-stop".to_owned(), None, false);
+    super::RESTART_LEG.store(false, Ordering::Relaxed);
     KILL_MODE.store(KILL_RESTART_STEP, Ordering::Relaxed);
     let mut cut = 0;
     let mut m = 0;
