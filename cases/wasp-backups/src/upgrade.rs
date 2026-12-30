@@ -380,10 +380,11 @@ pub(super) fn pass_once(args: &[String]) -> Result<(), String> {
 /// With `OUTAGE_KEEP=DIR`, a closer look at checks that fail, after the
 /// run. Before each check the state is copied as the cut left it, with
 /// notes: what was acknowledged, the commit each backup's mark names, the
-/// database's commit once open, the next pass's outcome and the backup
-/// folder's listing. A check that fails keeps its state and notes as
+/// database's commit once open, the next pass's outcome and every file in
+/// the site's folder. A check that fails keeps its state and notes as
 /// `DIR/failed-N`, and the state after the first cut it came from as
-/// `DIR/failed-N-first`, three at most. `DIR/passes.txt` counts the next
+/// `DIR/failed-N-first`, three at most for each place a cut fell.
+/// `DIR/passes.txt` counts the next
 /// passes the checks ran by outcome. Nothing goes to the output.
 mod keep {
     use std::collections::BTreeMap;
@@ -395,6 +396,8 @@ mod keep {
     use super::Ack;
 
     static KEPT: AtomicUsize = AtomicUsize::new(0);
+    /// Failing checks kept, by where their cut fell.
+    static KEPT_AT: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
     static PASSES: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 
     fn root() -> Option<PathBuf> {
@@ -463,7 +466,7 @@ mod keep {
     }
 
     /// Each backup copy with the marks it holds and the commit they name,
-    /// then every file.
+    /// then every file in the site's folder.
     fn listing(dir: &Path) -> String {
         let mut out = String::from("backup copies:\n");
         let to = dir.join("backup");
@@ -498,14 +501,14 @@ mod keep {
             out.push_str(&format!("  {name}: {}\n", marks.join("; ")));
         }
         let files = Command::new("find")
-            .arg(&to)
+            .arg(dir)
             .args(["-printf", "%y %s %P\\n"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
         let mut files: Vec<&str> = files.lines().collect();
         files.sort_by_key(|l| l.splitn(3, ' ').nth(2).unwrap_or(""));
-        out.push_str("files in backup:\n");
+        out.push_str("files in the site's folder:\n");
         for f in files {
             out.push_str(&format!("  {f}\n"));
         }
@@ -555,8 +558,20 @@ mod keep {
             return;
         };
         note(&format!("check: {}", failed.unwrap_or("passes")));
-        if failed.is_none() || KEPT.load(Ordering::Relaxed) >= 3 {
+        if failed.is_none() {
             return;
+        }
+        let place = super::super::PLACE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        {
+            let mut kept = KEPT_AT.lock().unwrap_or_else(|p| p.into_inner());
+            let at = kept.entry(format!("{place} {}", second())).or_default();
+            if *at >= 3 {
+                return;
+            }
+            *at += 1;
         }
         let n = KEPT.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = std::fs::rename(now(&root), root.join(format!("failed-{n}")));

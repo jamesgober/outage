@@ -450,9 +450,10 @@ With `OUTAGE_KEEP=DIR`, the `--from upgrade` checks keep what a failing
 check ran on, for a closer look after the run: before each check the
 state is copied as the cut left it, with notes (what was acknowledged,
 the commit each backup copy's mark names, the database's commit once
-open, the next pass's outcome, the backup folder's listing). A check that
-fails keeps its copy as `DIR/failed-N`, and after a second crash the state
-the first crash left as `DIR/failed-N-first`, three at most.
+open, the next pass's outcome, every file in the site's folder). A check
+that fails keeps its copy as `DIR/failed-N`, and after a second crash the
+state the first crash left as `DIR/failed-N-first`, three at most for each
+place a cut fell.
 `DIR/passes.txt` counts the checks' next passes by outcome. Nothing of it
 goes to the output. `pass DIR [K]` opens a site, makes a round of items
 from item `K` when given, runs one pass and closes, to run a kept state's
