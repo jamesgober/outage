@@ -346,6 +346,10 @@ names the database's position once it opened, no lower than the last
 finished pass before the stop, and the restore must still hold every item
 acknowledged before the stop. With `OUTAGE_PLANT_RESTART=mark-ahead` that
 check first moves the mark one commit past the database's, and must fail.
+With `OUTAGE_FILL_MB=N` the new site first gets about N MB of posts
+that no item makes, so the database is nearer the size of a real one
+(3 gives a backup of about 14 MB, 76 about 150 MB); the checks leave
+those posts out.
 `--term-after MS` sends the
 first stop's SIGTERM that long after the site is ready, so the stop falls
 further along the pass. `--after-upgrade CMD` has the first stop's child

@@ -1259,6 +1259,45 @@ impl Site {
     /// The items the database holds, each checked whole: accounts by their
     /// email, posts by their slug and text, originals by their record and
     /// their file read back against its SHA-256.
+    /// `OUTAGE_FILL_MB=N`: about N MB of posts no item makes, written once
+    /// when the site is new, so the database is the size of a real one.
+    /// The checks leave them out.
+    fn fill(&self) -> Result<(), String> {
+        let Some(mb) = fill_mb() else {
+            return Ok(());
+        };
+        let store = Arc::new(NexStore::new(self.db.clone()));
+        let content = Content::new(Manifest::open(store, "", false).map_err(|e| format!("{e:?}"))?);
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for i in 0..(mb * 10).div_ceil(9) {
+            let body: String = (0..900_000)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    char::from(ABC[(x % 64) as usize])
+                })
+                .collect();
+            let (slug, title) = (format!("fill-{i}"), format!("Fill {i}"));
+            let draft = Draft {
+                kind: Kind::Post,
+                slug: &slug,
+                title: &title,
+                summary: "",
+                body: &body,
+                date: DATE,
+                meta: Meta::default(),
+                fields: Vec::new(),
+                publish: Publish::default(),
+            };
+            content
+                .save(&draft, None)
+                .map_err(|e| format!("fill {i}: {e:?}"))?;
+        }
+        Ok(())
+    }
+
     fn items(&self) -> Result<BTreeSet<usize>, String> {
         let mut found = BTreeSet::new();
         let auth = NexAuth::new(self.db.clone());
@@ -1279,6 +1318,9 @@ impl Site {
             .load()
             .map_err(|e| format!("the content does not load: {e:?}"))?;
         for s in stored {
+            if fill_mb().is_some() && s.slug.starts_with("fill-") {
+                continue;
+            }
             let Some(k) = s
                 .slug
                 .strip_prefix("post-")
@@ -1359,12 +1401,24 @@ fn body(k: usize) -> String {
     format!("The text of post {k}. ").repeat(40)
 }
 
+/// `OUTAGE_FILL_MB`, if set.
+fn fill_mb() -> Option<usize> {
+    env::var("OUTAGE_FILL_MB")
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|n| *n > 0)
+}
+
 /// The rounds of items, the most any workload makes.
 const ROUNDS: usize = 4;
 
 /// One round: an account, a post and an original, and a line in the audit
 /// file after each.
 fn round(site: &Site, dir: &Path, acks: &mut Acks<Ack>, made: &mut usize) -> Result<(), String> {
+    if *made == 0 {
+        site.fill()?;
+    }
     for _ in 0..PER_ROUND {
         let k = *made;
         push(acks, Ack::ItemTry(k))?;

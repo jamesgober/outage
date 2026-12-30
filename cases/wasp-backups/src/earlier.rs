@@ -27,6 +27,7 @@ pub(super) fn make(args: &[String]) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(text)?;
     new_secret(&dir.join("gate.key"))?;
     let site = Site::open(dir, true)?;
+    site.fill()?;
     let mut made = 0;
     for _ in 0..PER_ROUND {
         site.make(dir, made)?;
