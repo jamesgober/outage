@@ -5,7 +5,7 @@
 //! wasp-backups-case dry [--sealed] [--from old|unreadable|aside] [--stop-after N] [--twice]
 //!                       [--plant half-good|missing-file] [DIR]
 //! wasp-backups-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed]
-//!                          [--from old|unreadable|aside|restore|stop|upgrade] [--subsets N] [--block BYTES]
+//!                          [--from old|unreadable|aside|restore|stop|upgrade|upgrade-stop|upgrade-back] [--subsets N] [--block BYTES]
 //!                          [--second N] [--failures FILE] [--keep-going]
 //! ```
 //!
@@ -69,14 +69,17 @@ mod upgrade;
 use earlier::{IN_OLD_BACKUP, MADE};
 
 const USAGE: &str =
-    "usage: wasp-backups-case dry [--sealed] [--from old|unreadable|aside|restore|stop|upgrade] \
+    "usage: wasp-backups-case dry [--sealed] [--from old|unreadable|aside|restore|stop|upgrade|upgrade-stop|upgrade-back] \
 [--stop-after N] [--twice] [--plant NAME] [--big-old] [--strict-restore] [--read-only-restore] [--earlier EXE] [--keep-going] [DIR]
        wasp-backups-case race [--sealed] [--rounds N] [--strict-race] [--no-readers] [--trace] [DIR]
        wasp-backups-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] \
-[--from old|unreadable|aside|restore|stop|upgrade] [--subsets N] [--block BYTES] [--second N] [--failures FILE] \
+[--from old|unreadable|aside|restore|stop|upgrade|upgrade-stop|upgrade-back] [--subsets N] [--block BYTES] [--second N] [--failures FILE] \
 [--strict-restore] [--read-only-restore] [--earlier EXE] [--keep-going]
        wasp-backups-case held [--restore] [--sealed] [DIR]
-       wasp-backups-case kill [--sealed] [--points N] [--failures FILE] [DIR]";
+       wasp-backups-case kill [--sealed] [--from stop|upgrade-stop|upgrade-step] [--earlier EXE] \
+[--points N] [--first-only] [--in-db-step] [--after-stop CMD] \
+[--then-restart] [--term-after MS] \
+[--after-upgrade CMD] [--failures FILE] [DIR]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -92,6 +95,7 @@ fn main() -> ExitCode {
         Some("kill-site") => stop::site(&args[1..]),
         Some("earlier-make") => earlier::make(&args[1..]),
         Some("earlier-open") => earlier::open(&args[1..]),
+        Some("earlier-back") => earlier::back(&args[1..]),
         Some("log-rule") => log_rule(args.get(1).is_some_and(|a| a == "--sealed")),
         _ => Err(USAGE.to_owned()),
     };
@@ -125,6 +129,18 @@ const STOP: u8 = 5;
 /// The site made by an earlier build, then the upgrade step and the
 /// first pass after it.
 const UPGRADE: u8 = 6;
+/// The same up to the upgrade step, then the site run as wasp runs it,
+/// its first pass after the upgrade beside the start, and a stop while
+/// that pass is still running.
+const UPGRADE_STOP: u8 = 7;
+/// The same up to the first pass after the upgrade, then the earlier
+/// build back on the site for a round and a pass, and the upgrade again.
+const UPGRADE_BACK: u8 = 8;
+
+/// Whether the site starts on the earlier build and is upgraded.
+fn upgrading() -> bool {
+    matches!(from(), UPGRADE | UPGRADE_STOP | UPGRADE_BACK)
+}
 
 /// `--earlier EXE`: the earlier build, for `--from upgrade`.
 static EARLIER: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -145,9 +161,14 @@ fn from_name() -> &'static str {
         RESTORE => "an empty folder, then a restore",
         STOP => "an empty folder, then a pass the stop cuts short",
         UPGRADE => "a site the earlier build made, then the upgrade",
+        UPGRADE_STOP => "a site the earlier build made, the upgrade, and a stop in the first pass",
+        UPGRADE_BACK => "a site the earlier build made, the upgrade, back and forward again",
         _ => "an empty folder",
     }
 }
+
+/// The starts `--from` takes.
+const FROMS: &str = "old|unreadable|aside|restore|stop|upgrade|upgrade-stop|upgrade-back";
 
 fn set_from(name: &str) -> Result<(), String> {
     FROM.store(
@@ -158,10 +179,10 @@ fn set_from(name: &str) -> Result<(), String> {
             "restore" => RESTORE,
             "stop" => STOP,
             "upgrade" => UPGRADE,
+            "upgrade-stop" => UPGRADE_STOP,
+            "upgrade-back" => UPGRADE_BACK,
             other => {
-                return Err(format!(
-                    "--from old|unreadable|aside|restore|stop|upgrade, not {other}"
-                ));
+                return Err(format!("--from {FROMS}, not {other}"));
             }
         },
         Ordering::Relaxed,
@@ -1012,6 +1033,16 @@ enum Ack {
     UpgradeTry,
     /// It accepted the database.
     Upgraded,
+    /// With `--from upgrade-back`, the site closed after the first pass
+    /// after the upgrade: the earlier build is about to run on it again,
+    /// making items from `from` on and a pass.
+    BackTry { from: usize },
+    /// The earlier build made them, its pass returned, and it closed.
+    Back,
+    /// `wasp db upgrade --reauthenticate` again, after going back.
+    UpgradeAgainTry,
+    /// It accepted the database again.
+    UpgradedAgain,
 }
 
 /// Items made before each pass: an account, a post and an original each
@@ -1341,7 +1372,7 @@ fn pass(
 }
 
 fn workload(dir: &Path, acks: &mut Acks<Ack>, sealed: bool) -> Result<(), String> {
-    if from() == UPGRADE {
+    if upgrading() {
         #[cfg(not(feature = "earlier"))]
         return upgrade::workload(dir, acks, sealed);
         #[cfg(feature = "earlier")]
@@ -1585,7 +1616,11 @@ impl Model {
                 | Ack::EarlierTry
                 | Ack::Earlier { .. }
                 | Ack::UpgradeTry
-                | Ack::Upgraded => {}
+                | Ack::Upgraded
+                | Ack::BackTry { .. }
+                | Ack::Back
+                | Ack::UpgradeAgainTry
+                | Ack::UpgradedAgain => {}
             }
         }
         m
@@ -1689,6 +1724,10 @@ fn phase(acked: &[Ack]) -> String {
         Some(Ack::Earlier { .. }) => "after the earlier build closed the site".to_owned(),
         Some(Ack::UpgradeTry) => "during the upgrade step".to_owned(),
         Some(Ack::Upgraded) => "after the upgrade step".to_owned(),
+        Some(Ack::BackTry { .. }) => "while the earlier build ran again".to_owned(),
+        Some(Ack::Back) => "after the earlier build ran again".to_owned(),
+        Some(Ack::UpgradeAgainTry) => "during the upgrade step again".to_owned(),
+        Some(Ack::UpgradedAgain) => "after the upgrade step again".to_owned(),
     }
 }
 
@@ -1717,7 +1756,7 @@ fn check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
             None => entry.1 += 1,
         }
     }
-    if from() == UPGRADE {
+    if upgrading() {
         #[cfg(not(feature = "earlier"))]
         return upgrade::check(dir, acked);
         #[cfg(feature = "earlier")]
