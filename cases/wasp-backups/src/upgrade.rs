@@ -25,10 +25,28 @@
 //!   restore of the backup folder refuses it and says why; or put aside,
 //!   restoring whole with its mark and the master secret. Once pass 1
 //!   returned, it is put aside and the backup folder restores whole.
+//! - Put aside before the first pass after the upgrade returned: a
+//!   restore of the backup folder restores whole, or refuses and names
+//!   that copy and how to restore it.
 //! - The next pass finishes, and leaves no NEEDS-A-PERSON, no copy put
 //!   aside as unreadable, and one copy from before the upgrade: that copy
 //!   restores with its mark, and the backup folder restores whole with
 //!   every item the site holds.
+//!
+//! `--from upgrade-stop` runs the site after the upgrade step as wasp runs
+//! it: the first pass after the upgrade runs beside the start, and the stop
+//! comes while it is still running (see `stop.rs`). The check is the same.
+//!
+//! `--from upgrade-back` closes the site after pass 1 and a round, and
+//! puts the earlier build back on it, as a rollback does: it opens the
+//! site, makes a round, runs a pass into the same backup folder and
+//! closes. Then the upgrade step again, and pass 3 on this build, which
+//! must put the backup the earlier build added to aside as a second copy
+//! from before an upgrade, marked, and begin a new base. On each state
+//! from the earlier build's run on, the check goes forward again (the
+//! upgrade step as above, the earlier build's start and stop first when
+//! it refuses), and every copy from before an upgrade must restore with
+//! its mark.
 
 use std::{
     collections::BTreeMap,
@@ -37,8 +55,8 @@ use std::{
 };
 
 use super::{
-    Ack, EARLIER, IN_OLD_BACKUP, MADE, PER_ROUND, ROUNDS, Site, outcome, pass, push, restore_whole,
-    round, scratch_dir, set_place, text, write_synced,
+    Ack, EARLIER, IN_OLD_BACKUP, MADE, PER_ROUND, ROUNDS, Site, UPGRADE_BACK, UPGRADE_STOP, from,
+    outcome, pass, push, restore_whole, round, scratch_dir, set_place, text, write_synced,
 };
 
 /// `--plant upgrade-marked`, with `--stop-after 6` (pass 1 begun): the
@@ -89,9 +107,15 @@ fn earlier_exe() -> Result<PathBuf, String> {
 
 /// The earlier build, `what` (`earlier-make` or `earlier-open`) on `dir`.
 fn earlier(what: &str, dir: &Path) -> Result<String, String> {
+    earlier_with(what, dir, &[])
+}
+
+/// The earlier build, `what` on `dir` with `more` after it.
+fn earlier_with(what: &str, dir: &Path, more: &[String]) -> Result<String, String> {
     let out = Command::new(earlier_exe()?)
         .arg(what)
         .arg(dir)
+        .args(more)
         .output()
         .map_err(|e| format!("the earlier build: {e}"))?;
     let said = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -169,6 +193,7 @@ pub(super) fn workload(
             prints: old_prints(&dir.join("backup").join("nex")),
         },
     )?;
+    super::stop::step_begins(dir)?;
     push(acks, Ack::UpgradeTry)?;
     let said = upgrade(dir)?;
     if !said.contains("reauthenticated the database") {
@@ -177,20 +202,78 @@ pub(super) fn workload(
         ));
     }
     push(acks, Ack::Upgraded)?;
+    super::stop::step_ends(dir)?;
     let site = Site::open(dir, true)?;
     push(acks, Ack::Ready)?;
+    if from() == UPGRADE_STOP {
+        return super::stop::run_after_upgrade(site, dir, acks, MADE);
+    }
     let mut made = MADE;
-    pass(&site, dir, acks, 1, made, true)?;
-    let to = dir.join("backup");
-    let copies = before_upgrade_copies(&to);
-    if copies.len() != 1 {
+    // A workload stopped part way (`--stop-after`) closes the site first,
+    // so the check finds the database free.
+    let run = (|| {
+        pass(&site, dir, acks, 1, made, true)?;
+        let copies = before_upgrade_copies(&dir.join("backup"));
+        if copies.len() != 1 {
+            return Err(format!(
+                "pass 1 left {} copies from before the upgrade: {copies:?}",
+                copies.len()
+            ));
+        }
+        round(&site, dir, acks, &mut made)?;
+        if from() != UPGRADE_BACK {
+            pass(&site, dir, acks, 2, made, true)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = run {
+        let _ = site.close();
+        return Err(e);
+    }
+    site.close()?;
+    if from() == UPGRADE_BACK {
+        return back(dir, acks, made);
+    }
+    push(acks, Ack::Closed)
+}
+
+/// `--from upgrade-back`, with the site closed after pass 1 and a round:
+/// the earlier build back on it, then the upgrade step again and pass 3.
+fn back(dir: &Path, acks: &mut outage::Acks<Ack>, mut made: usize) -> Result<(), String> {
+    push(acks, Ack::BackTry { from: made })?;
+    let said = earlier_with("earlier-back", dir, &[made.to_string()])?;
+    if !said.starts_with(&format!("made {PER_ROUND}, pass ")) {
+        return Err(format!("the earlier build, back on the site, said: {said}"));
+    }
+    made += PER_ROUND;
+    sync_all();
+    push(acks, Ack::Back)?;
+    push(acks, Ack::UpgradeAgainTry)?;
+    let said = upgrade(dir)?;
+    if !said.contains("reauthenticated the database") {
         return Err(format!(
-            "pass 1 left {} copies from before the upgrade: {copies:?}",
-            copies.len()
+            "after going back, the upgrade step did not accept the database: {said}"
         ));
     }
-    round(&site, dir, acks, &mut made)?;
-    pass(&site, dir, acks, 2, made, true)?;
+    push(acks, Ack::UpgradedAgain)?;
+    let site = Site::open(dir, true)?;
+    let run = (|| {
+        push(acks, Ack::Ready)?;
+        pass(&site, dir, acks, 3, made, true)?;
+        let copies = before_upgrade_copies(&dir.join("backup"));
+        if copies.len() != 2 {
+            return Err(format!(
+                "after going back and the upgrade again, pass 3 left {} copies from before an \
+                 upgrade, not 2: {copies:?}",
+                copies.len()
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(e) = run {
+        let _ = site.close();
+        return Err(e);
+    }
     site.close()?;
     push(acks, Ack::Closed)
 }
@@ -213,10 +296,13 @@ pub(super) fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
     let old = old_backup_state(&dir.join("backup"));
     let step = acked.contains(&Ack::UpgradeTry);
     let upgraded = acked.contains(&Ack::Upgraded);
-    set_place(place(acked, record, None, old), upgraded);
+    let went_back = acked.iter().any(|a| matches!(a, Ack::BackTry { .. }));
+    let again = acked.contains(&Ack::UpgradeAgainTry);
+    let forward = !went_back || acked.contains(&Ack::UpgradedAgain);
+    set_place(place(acked, record, None, old), upgraded && forward);
     write_synced(&dir.join("outage-check-ran"), "1\n")?;
-    if !upgraded {
-        let said = accept(dir, step)?;
+    if !upgraded || !forward {
+        let said = accept(dir, if upgraded { again } else { step })?;
         set_place(place(acked, record, Some(said), old), true);
     }
     let site = Site::open(dir, true).map_err(|e| format!("after the upgrade step: {e}"))?;
@@ -224,7 +310,7 @@ pub(super) fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
         let items = site.items()?;
         holds(acked, &items)?;
         backups(dir, acked, &prints)?;
-        start_leg(&site, dir, &items)
+        start_leg(&site, dir, acked, &items)
     })();
     let closed = site.close();
     result?;
@@ -257,7 +343,25 @@ fn place(acked: &[Ack], record: bool, said: Option<&str>, old: &str) -> String {
             .iter()
             .any(|a| matches!(a, Ack::Pass { n: m, .. } if *m == n))
     };
-    let step = if !acked.contains(&Ack::UpgradeTry) {
+    let back = acked.iter().any(|a| matches!(a, Ack::BackTry { .. }));
+    let step = if back {
+        if !acked.contains(&Ack::Back) {
+            "while the earlier build ran again"
+        } else if !acked.contains(&Ack::UpgradeAgainTry) {
+            "after the earlier build ran again, before the upgrade step again"
+        } else if !acked.contains(&Ack::UpgradedAgain) {
+            match said {
+                None => "in the upgrade step again",
+                Some(_) => "in the upgrade step again, the command run again",
+            }
+        } else if !pass_try(3) {
+            "after the upgrade step again, before pass 3"
+        } else if !pass(3) {
+            "in pass 3"
+        } else {
+            "after pass 3"
+        }
+    } else if !acked.contains(&Ack::UpgradeTry) {
         "after the earlier build closed the site, before the upgrade step"
     } else if !acked.contains(&Ack::Upgraded) {
         match (record, said) {
@@ -274,6 +378,11 @@ fn place(acked: &[Ack], record: bool, said: Option<&str>, old: &str) -> String {
         "after the upgrade step, before pass 1"
     } else if !pass(1) {
         "in pass 1"
+    } else if acked.contains(&Ack::Pass {
+        n: 1,
+        finished: false,
+    }) {
+        "after the stop cut pass 1 short"
     } else if !pass_try(2) {
         "after pass 1, before pass 2"
     } else if !pass(2) {
@@ -360,8 +469,22 @@ fn holds(acked: &[Ack], items: &std::collections::BTreeSet<usize>) -> Result<(),
             Ack::ItemTry(k) => {
                 may.insert(*k);
             }
+            Ack::BackTry { from } => {
+                may.extend(*from..*from + PER_ROUND);
+            }
             _ => {}
         }
+    }
+    if acked.contains(&Ack::Back)
+        && let Some(from) = acked.iter().find_map(|a| match a {
+            Ack::BackTry { from } => Some(*from),
+            _ => None,
+        })
+        && let Some(k) = (from..from + PER_ROUND).find(|k| !items.contains(k))
+    {
+        return Err(format!(
+            "item {k}, made by the earlier build back on the site before its clean close, is gone"
+        ));
     }
     if let Some(k) = (0..MADE).find(|k| !items.contains(k)) {
         return Err(format!(
@@ -417,90 +540,177 @@ fn backups(dir: &Path, acked: &[Ack], prints: &BTreeMap<String, u64>) -> Result<
         n: 1,
         finished: true,
     });
-    match copies.as_slice() {
-        [] if pass_1 => {
+    let went_back = acked.iter().any(|a| matches!(a, Ack::BackTry { .. }));
+    let pass_3 = acked.contains(&Ack::Pass {
+        n: 3,
+        finished: true,
+    });
+    if copies.is_empty() {
+        if pass_1 {
             return Err(
                 "pass 1 returned, and the backup from before the upgrade is not put aside"
                     .to_owned(),
             );
         }
-        [] => {
-            // In place: as the earlier build left it.
-            let now = old_prints(&nex);
-            for (file, print) in prints {
-                match now.get(file) {
-                    None => return Err(format!("the backup from before the upgrade lost {file}")),
-                    Some(p) if p != print => {
-                        return Err(format!(
-                            "the backup from before the upgrade has {file} changed"
-                        ));
-                    }
-                    Some(_) => {}
-                }
-            }
-            // Marked, a pass stopped after the mark and before it put the
-            // copy aside: the refusal names that copy and its own folder.
-            // Unmarked, it says the backup was started before an upgrade.
-            let marked = nex.join(wasp::upgrade_mark::MARK).exists();
-            let scratch = scratch_dir();
-            let took = wasp::backup::restore(&to, &scratch, Some(&dir.join("gate.key")));
-            let _ = std::fs::remove_dir_all(&scratch);
-            match took {
-                Ok(r) => {
+        // In place: as the earlier build left it.
+        let now = old_prints(&nex);
+        for (file, print) in prints {
+            match now.get(file) {
+                None => return Err(format!("the backup from before the upgrade lost {file}")),
+                Some(p) if p != print => {
                     return Err(format!(
-                        "a restore of the backup folder took the backup from before the upgrade: {r}"
+                        "the backup from before the upgrade has {file} changed"
                     ));
                 }
-                Err(e)
-                    if marked
-                        && e.contains("is the copy from before it")
-                        && e.contains("give its own folder") => {}
-                Err(e) if !marked && e.contains("before an upgrade") => {}
-                Err(e) => {
-                    return Err(format!(
-                        "a restore of the backup folder refused the backup from before the \
+                Some(_) => {}
+            }
+        }
+        // Marked, a pass stopped after the mark and before it put the
+        // copy aside: the refusal names that copy and its own folder.
+        // Unmarked, it says the backup was started before an upgrade.
+        let marked = nex.join(wasp::upgrade_mark::MARK).exists();
+        let scratch = scratch_dir();
+        let took = wasp::backup::restore(&to, &scratch, Some(&dir.join("gate.key")));
+        let _ = std::fs::remove_dir_all(&scratch);
+        match took {
+            Ok(r) => {
+                return Err(format!(
+                    "a restore of the backup folder took the backup from before the upgrade: {r}"
+                ));
+            }
+            Err(e)
+                if marked
+                    && e.contains("is the copy from before it")
+                    && e.contains("give its own folder") => {}
+            Err(e) if !marked && e.contains("before an upgrade") => {}
+            Err(e) => {
+                return Err(format!(
+                    "a restore of the backup folder refused the backup from before the \
                          upgrade ({}) without saying why: {e}",
-                        if marked { "marked" } else { "unmarked" }
-                    ));
-                }
+                    if marked { "marked" } else { "unmarked" }
+                ));
             }
-            // Marked, the copy is given by its own folder; unmarked, the
-            // folder restores it only on the operator's word.
-            let found = if marked {
-                restored_items(&nex, dir, false)?
-            } else {
-                restored_items(&to, dir, true)?
-            };
-            holds_old(&found, "the backup from before the upgrade")?;
-            outcome(if marked {
-                "upgrade: the old backup in place, marked, restores with its mark"
-            } else {
-                "upgrade: the old backup in place, unmarked, restores on the operator's word"
-            });
         }
-        [copy] => {
-            let found = restored_items(copy, dir, false)?;
-            holds_old(&found, "the copy put aside at the upgrade")?;
-            outcome("upgrade: the old backup put aside, restores with its mark");
-        }
-        more => {
-            return Err(format!(
-                "more than one copy from before the upgrade: {more:?}"
-            ));
-        }
+        // Marked, the copy is given by its own folder; unmarked, the
+        // folder restores it only on the operator's word.
+        let found = if marked {
+            restored_items(&nex, dir, false)?
+        } else {
+            restored_items(&to, dir, true)?
+        };
+        holds_old(&found, "the backup from before the upgrade")?;
+        outcome(if marked {
+            "upgrade: the old backup in place, marked, restores with its mark"
+        } else {
+            "upgrade: the old backup in place, unmarked, restores on the operator's word"
+        });
+        return Ok(());
     }
-    if pass_1 {
-        let before = acked
+    let most = if went_back { 2 } else { 1 };
+    if copies.len() > most {
+        return Err(format!(
+            "{} copies from before an upgrade, {most} at most: {copies:?}",
+            copies.len()
+        ));
+    }
+    for copy in &copies {
+        let found = restored_items(copy, dir, false)?;
+        holds_old(&found, "a copy put aside at an upgrade")?;
+    }
+    outcome(format!(
+        "upgrade: {} put aside, {}",
+        copies.len(),
+        if copies.len() == 1 {
+            "restores with its mark"
+        } else {
+            "each restores with its mark"
+        }
+    ));
+    // The backup folder as a restore finds it. Up to the items the newest
+    // pass that returned finished saw.
+    let pass_items = |n: u32| {
+        acked
             .iter()
             .find_map(|a| match a {
-                Ack::PassTry { n: 1, items, .. } => Some(*items),
+                Ack::PassTry { n: m, items, .. } if *m == n => Some(*items),
                 _ => None,
             })
-            .unwrap_or(MADE);
-        let found = restored_items(&to, dir, false)?;
-        if let Some(k) = (0..before).find(|k| !found.contains(k)) {
+            .unwrap_or(MADE)
+    };
+    let (returned, before) = if pass_3 {
+        (true, pass_items(3))
+    } else if pass_1 && !went_back {
+        (true, pass_items(1))
+    } else if pass_1 {
+        (false, pass_items(1))
+    } else {
+        (false, 0)
+    };
+    let marked = nex.join(wasp::upgrade_mark::MARK).exists();
+    let scratch = scratch_dir();
+    let took = wasp::backup::restore(&to, &scratch, Some(&dir.join("gate.key")));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let newest = copies
+        .last()
+        .and_then(|c| c.file_name())
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    match took {
+        Ok(_) => {
+            let found = restored_items(&to, dir, false)?;
+            if let Some(k) = (0..before).find(|k| !found.contains(k)) {
+                return Err(format!(
+                    "the backup folder restores without item {k}, which the last pass that \
+                     finished saw"
+                ));
+            }
+        }
+        // Marked in place: a pass after going back stopped after the mark
+        // and before it put the copy aside.
+        Err(e)
+            if marked
+                && e.contains("is the copy from before it")
+                && e.contains("give its own folder") =>
+        {
+            holds_old(
+                &restored_items(&nex, dir, false)?,
+                "the backup marked in place",
+            )?;
+            outcome(
+                "upgrade: a backup marked in place, refused for the folder, restores with its mark",
+            );
+        }
+        // Put aside, the new base not finished: the refusal names the copy.
+        Err(e)
+            if !returned
+                && e.contains("The backup from before the last upgrade is")
+                && e.contains(&newest) =>
+        {
+            outcome(
+                "upgrade: no finished backup since the copy was put aside, the refusal names it",
+            );
+        }
+        // The earlier build added to the backup after going back: one from
+        // before an upgrade, unmarked, restored on the operator's word.
+        Err(e) if went_back && !pass_3 && !marked && e.contains("before an upgrade") => {
+            let found = restored_items(&to, dir, true)?;
+            if let Some(k) = (0..before).find(|k| !found.contains(k)) {
+                return Err(format!(
+                    "the backup the earlier build added to restores without item {k}"
+                ));
+            }
+            outcome(
+                "upgrade: the backup the earlier build added to restores on the operator's word",
+            );
+        }
+        Err(e) => {
             return Err(format!(
-                "pass 1 finished, and the backup folder restores without item {k}"
+                "a restore of the backup folder refused, without saying how to restore the copy \
+                 from before the upgrade ({}): {e}",
+                if returned {
+                    "a pass since finished"
+                } else {
+                    "no pass since finished"
+                }
             ));
         }
     }
@@ -511,6 +721,7 @@ fn backups(dir: &Path, acked: &[Ack], prints: &BTreeMap<String, u64>) -> Result<
 fn start_leg(
     site: &Site,
     dir: &Path,
+    acked: &[Ack],
     items: &std::collections::BTreeSet<usize>,
 ) -> Result<(), String> {
     let to = dir.join("backup");
@@ -535,16 +746,22 @@ fn start_leg(
         ));
     }
     let copies = before_upgrade_copies(&to);
-    let [copy] = copies.as_slice() else {
+    // After going back, a second when the earlier build added to the
+    // backup before the cut.
+    let went_back = acked.iter().any(|a| matches!(a, Ack::BackTry { .. }));
+    let want = if went_back { 1..=2 } else { 1..=1 };
+    if !want.contains(&copies.len()) {
         return Err(format!(
-            "after the next pass, {} copies from before the upgrade: {copies:?}",
+            "after the next pass, {} copies from before an upgrade: {copies:?}",
             copies.len()
         ));
-    };
-    holds_old(
-        &restored_items(copy, dir, false)?,
-        "after the next pass, the copy put aside at the upgrade",
-    )?;
+    }
+    for copy in &copies {
+        holds_old(
+            &restored_items(copy, dir, false)?,
+            "after the next pass, a copy put aside at an upgrade",
+        )?;
+    }
     let found = restored_items(&to, dir, false)?;
     if let Some(k) = items.iter().find(|k| !found.contains(k)) {
         return Err(format!(
@@ -555,4 +772,4 @@ fn start_leg(
 }
 
 // The items `items()` looks originals up among cover what this workload makes.
-const _: () = assert!(MADE + PER_ROUND <= ROUNDS * PER_ROUND);
+const _: () = assert!(MADE + 2 * PER_ROUND <= ROUNDS * PER_ROUND);

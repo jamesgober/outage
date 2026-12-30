@@ -10,7 +10,10 @@ name: Case (wasp backups)
 # pass the site's stop cuts short. Then stops of the site in a child
 # process, cut by SIGKILL at each write seen after the SIGTERM. And a site
 # an earlier build of wasp made (cases/wasp-backups/earlier), then
-# the upgrade step and the first pass after it, cut at every write.
+# the upgrade step and the first pass after it, cut at every write; the
+# same with a stop while that first pass is still running, and with the
+# earlier build put back on the site and the upgrade again. The upgrade
+# step and the first pass after it are also cut by SIGKILL at each write.
 #
 # Started by hand, against the pinned commit of jamesgober/gateway-io or
 # another one (`rev`), and on a pull request that changes the case.
@@ -96,6 +99,17 @@ jobs:
           done
           # Pass 1 stopped after the mark, before the copy was put aside.
           cargo run --manifest-path "$CASE" -- dry --sealed --from upgrade --earlier "$earlier" --stop-after 6 --plant upgrade-marked --twice
+          # The site run as wasp runs it after the upgrade step, and a stop
+          # while its first pass is still running.
+          cargo run --manifest-path "$CASE" -- dry --sealed --from upgrade-stop --earlier "$earlier" --twice
+          for n in 5 6 7 8; do
+            cargo run --manifest-path "$CASE" -- dry --sealed --from upgrade-stop --earlier "$earlier" --stop-after $n --twice
+          done
+          # The earlier build put back on the site, and the upgrade again.
+          cargo run --manifest-path "$CASE" -- dry --sealed --from upgrade-back --earlier "$earlier" --twice
+          for n in $(seq 1 18); do
+            cargo run --manifest-path "$CASE" -- dry --sealed --from upgrade-back --earlier "$earlier" --stop-after $n --twice
+          done
       - name: Restores and checks beside a running pass
         run: |
           # With the backup folder's lock, a restore that fails or comes
@@ -251,44 +265,56 @@ jobs:
           }
 
   kill:
-    name: Stops cut by SIGKILL (${{ matrix.store }})
-    if: inputs.only == ''
+    name: Stops cut by SIGKILL (${{ matrix.store }}, ${{ matrix.from }})
     runs-on: ubuntu-latest
+    env:
+      RUN: ${{ inputs.only == '' || matrix.from == inputs.only }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        store: [plain, sealed]
+        include:
+          - { store: plain, from: stop }
+          - { store: sealed, from: stop }
+          # The first pass after an upgrade, stopped as soon as it began.
+          - { store: sealed, from: upgrade-stop }
+          # The upgrade step itself, cut by a SIGKILL at each write.
+          - { store: sealed, from: upgrade-step }
     steps:
       - uses: actions/checkout@v5
+        if: env.RUN == 'true'
       - uses: dtolnay/rust-toolchain@stable
+        if: env.RUN == 'true'
       - uses: Swatinem/rust-cache@v2
+        if: env.RUN == 'true'
         with:
-          workspaces: cases/wasp-backups
+          workspaces: |
+            cases/wasp-backups
+            cases/wasp-backups/earlier
       - name: The gateway-io commit
-        if: inputs.rev != ''
+        if: env.RUN == 'true' && inputs.rev != ''
         run: sed -i "s/rev = \"[0-9a-f]*\"/rev = \"${{ inputs.rev }}\"/" cases/wasp-backups/Cargo.toml
       - name: Build
+        if: env.RUN == 'true'
         run: |
           sudo apt-get install -y strace >/dev/null
           cargo build --release --manifest-path "$CASE"
-      # The site in a child process, stopped as a host stops it: a SIGTERM,
-      # another a second later, a SIGKILL at 20 s. One stop runs to its
-      # end; then one for each write seen after the SIGTERM, cut by a
-      # SIGKILL there; then one whose pass hangs in a file read. Each state
-      # goes through the power-cut check. Exit code 2 means a step timed
-      # out and the test proves nothing.
+          [ "${{ matrix.from }}" = stop ] || cargo build --release --manifest-path "$EARLIER"
       - name: Stops cut at each write
+        if: env.RUN == 'true'
         run: |
           set -uo pipefail
           sealed=""
           [ "${{ matrix.store }}" = sealed ] && sealed="--sealed"
-          cases/wasp-backups/target/release/wasp-backups-case kill $sealed --points 1000 \
-            --failures "$RUNNER_TEMP/failures.txt" "$RUNNER_TEMP/kill" \
+          more=(--from "${{ matrix.from }}" --points 1000)
+          [ "${{ matrix.from }}" = stop ] || more+=(--earlier "$PWD/cases/wasp-backups/earlier/target/release/wasp-backups-earlier")
+          where="$RUNNER_TEMP/kill"
+          cases/wasp-backups/target/release/wasp-backups-case kill $sealed "${more[@]}" \
+            --failures "$RUNNER_TEMP/failures.txt" "$where" \
             | grep -v '^{"timestamp"' | tee "$RUNNER_TEMP/result.txt"
           status=${PIPESTATUS[0]}
           {
-            echo "### wasp backups, stops cut by SIGKILL, ${{ matrix.store }}"
+            echo "### wasp backups, stops cut by SIGKILL, ${{ matrix.store }}, ${{ matrix.from }}"
             echo
             echo '```'
             grep '^kill (${{ matrix.store }}):' "$RUNNER_TEMP/result.txt" || true
@@ -296,7 +322,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
       - name: Seal the report of a failure
-        if: always()
+        if: always() && env.RUN == 'true'
         run: |
           set -eu
           [ -s "$RUNNER_TEMP/failures.txt" ] || exit 0
@@ -307,10 +333,10 @@ jobs:
             -pkeyopt rsa_padding_mode:oaep -in report.key -out report.key.enc
           rm -f failures.txt report.key
       - name: Keep the sealed report
-        if: always()
+        if: always() && env.RUN == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: sealed-report-wasp-backups-kill-${{ matrix.store }}
+          name: sealed-report-wasp-backups-kill-${{ matrix.store }}-${{ matrix.from }}
           path: |
             ${{ runner.temp }}/report.enc
             ${{ runner.temp }}/report.key.enc
@@ -354,6 +380,13 @@ jobs:
           # write. Sealed: a site on this build always has a master secret.
           - { fs: ext4, store: sealed, from: upgrade }
           - { fs: xfs, store: sealed, from: upgrade }
+          # The same with the site run as wasp runs it after the upgrade
+          # step and a stop while its first pass is still running; and with
+          # the earlier build put back on the site and the upgrade again.
+          - { fs: ext4, store: sealed, from: upgrade-stop }
+          - { fs: xfs, store: sealed, from: upgrade-stop }
+          - { fs: ext4, store: sealed, from: upgrade-back }
+          - { fs: xfs, store: sealed, from: upgrade-back }
     steps:
       - uses: actions/checkout@v5
         if: env.RUN == 'true'
@@ -372,7 +405,7 @@ jobs:
         if: env.RUN == 'true'
         run: |
           cargo build --release --manifest-path "$CASE"
-          [ "${{ matrix.from }}" != upgrade ] || cargo build --release --manifest-path "$EARLIER"
+          case "${{ matrix.from }}" in upgrade*) cargo build --release --manifest-path "$EARLIER" ;; esac
       # Without the module there is nothing to run, and the job says so and
       # fails: it must never pass by skipping.
       - name: The device-mapper modules
@@ -392,7 +425,7 @@ jobs:
           [ "${{ matrix.store }}" = sealed ] && sealed="--sealed"
           from=""
           [ "${{ matrix.from }}" != empty ] && from="--from ${{ matrix.from }}"
-          if [ "${{ matrix.from }}" = upgrade ]; then
+          if [[ "${{ matrix.from }}" == upgrade* ]]; then
             # Every state is checked: one that fails is noted with where its
             # cut fell, and the job fails at the end.
             from="$from --earlier $PWD/cases/wasp-backups/earlier/target/release/wasp-backups-earlier --keep-going"

@@ -54,6 +54,21 @@ How the folder starts (`--from`):
   `nex.<time>.before-upgrade` before it finishes a new base. A round, a
   second pass, the close. The check of this start is its own; see "The
   upgrade" below.
+- `upgrade-stop`: the same up to the upgrade step. Then the site runs as
+  wasp runs it, and its first pass after the upgrade runs beside the start,
+  as it does for a pass that reads a large old backup whole. Once that pass
+  has made its database step and reached its files, the stop comes, and
+  each file read waits until the stop's time for backups has run out, so
+  the stop cuts the pass short. The workload checks that the running mark
+  stays, the pass isn't counted as a failure, the database closes in the
+  stop, and the stop ends within `STOP_TIME`.
+- `upgrade-back`: the same as `upgrade` up to the first pass after it and a
+  round. Then the site closes, and the earlier build is put back on it, as a
+  rollback does: it opens the site, makes a round, runs a pass into the
+  same backup folder, and closes. Then `wasp db upgrade --reauthenticate`
+  again, which must accept the database again, and a third pass on this
+  build, which must leave two copies from before an upgrade: the backup
+  the earlier build added to is the second.
 
 A power cut falls after every write, sync and rename of all of it. At each,
 the check runs on the device as written so far, up to 32 subsets of the
@@ -306,8 +321,31 @@ acknowledgement to a file as it goes.
 Each state a stop leaves goes through the same check as a power cut's,
 with the child's acknowledgements. On top of that, the site's record of its
 last run may say it stopped cleanly only if the database's `CLOSED` record
-is there. Exit code 2 means a step timed out and the test proves nothing.
-It needs `strace` and runs on Linux.
+is there. A stop the 20 s SIGKILL ends fails, and the state it left is
+checked all the same. Exit code 2 means a step timed out and the test
+proves nothing. It needs `strace` and runs on Linux.
+
+`kill --from upgrade-stop --earlier EXE` does the same with the
+`--from upgrade-stop` site, and the first SIGTERM comes as soon as the
+first pass after the upgrade has begun. So the SIGKILLs fall in that pass's
+database step too, which runs to its end once begun, and not only in its
+files and the close. `--first-only` runs only the stop that runs to its
+end. With `--in-db-step` that stop must come while the pass is still in
+its database step, where it checks the old backup, or the run proves
+nothing. `--after-stop CMD` runs a shell command once each stop has ended,
+before what it left is checked. `--then-restart` goes on from what the
+first stop left, on copies of it: the next start, stopped once, which must
+close the database in its stop; then that start's open of the database,
+cut by a SIGKILL at each write (or a spread of `--points N` of them), each
+state checked as a power cut's.
+
+`kill --from upgrade-step --earlier EXE` sends no stop. The earlier build
+makes the site in the child, then `wasp db upgrade --reauthenticate` runs,
+with its start and end marked in the trace. The first run goes to its end
+and counts the writes in the step; then one run for each of them (or a
+spread), with a SIGKILL as soon as that write is seen. Each state goes
+through the same check as a power cut's, which starts with the step again
+as an operator would run it.
 
 ## The upgrade
 
@@ -326,8 +364,9 @@ With `--from upgrade`, on each state:
   the refusal says it is the copy from before the upgrade and names its
   own folder, and it restores whole from there with its mark.
 - With it put aside: the copy restores whole with its mark and the master
-  secret. Once pass 1 has returned, it must be put aside, and the backup
-  folder restores whole.
+  secret. Before a pass since has finished, a restore of the backup folder
+  restores whole or refuses and names that copy. Once pass 1 has returned,
+  it must be put aside, and the backup folder restores whole.
 - The next pass finishes. It leaves no `NEEDS-A-PERSON` and no copy put
   aside as unreadable, and it leaves one copy from before the upgrade,
   which restores with its mark. The backup folder restores whole with every
@@ -335,6 +374,18 @@ With `--from upgrade`, on each state:
 
 The earlier build's own writes, before its clean close, promise nothing
 and are only counted.
+
+With `--from upgrade-back`, from the earlier build's run on the site onward,
+the check goes forward again first: the upgrade step as above (the
+earlier build's start and stop first when it refuses). The round the
+earlier build made must be there whole once it closed. There may be two
+copies from before an upgrade, and each restores with its mark. With the
+backup marked in place, a restore of the folder refuses it and names its
+own folder. With the backup the earlier build added to in place, unmarked,
+the refusal says it was started before an upgrade, and it restores on the
+operator's word with every item the last pass before it saw. After the
+next pass there are one or two copies from before an upgrade: two once
+the earlier build added to the backup.
 
 `--plant upgrade-marked` at `--stop-after 6` marks the old backup where
 it is, as a pass cut after the mark leaves it: the check must accept it,
@@ -372,7 +423,8 @@ cases/wasp-backups/target/release/wasp-backups-case kernel --fs ext4 \
   --work /tmp/wasp --mount /mnt/outage --sealed --from aside
 ```
 
-`--from upgrade` needs the earlier build too, by its full path:
+`--from upgrade`, `upgrade-stop` and `upgrade-back` need the earlier build
+too, by its full path:
 
 ```sh
 cargo build --release --manifest-path cases/wasp-backups/earlier/Cargo.toml

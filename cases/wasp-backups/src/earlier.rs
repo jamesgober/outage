@@ -6,6 +6,7 @@
 //! ```text
 //! wasp-backups-earlier earlier-make DIR   # a sealed site, a finished pass, more items, closed
 //! wasp-backups-earlier earlier-open DIR   # the database opened and closed
+//! wasp-backups-earlier earlier-back DIR K  # back on the site: a round from item K, a pass, closed
 //! ```
 
 use std::path::Path;
@@ -56,4 +57,32 @@ pub(super) fn make(args: &[String]) -> Result<(), String> {
 pub(super) fn open(args: &[String]) -> Result<(), String> {
     let dir = Path::new(args.first().ok_or("earlier-open DIR")?);
     Site::open(dir, true)?.close()
+}
+
+/// `earlier-back DIR K`: the earlier build back on a site this build
+/// upgraded, as after a rollback: it opens it, makes a round of items from
+/// item `K` on, runs a pass into the same backup folder, and closes.
+/// Prints what it made and whether the pass finished.
+pub(super) fn back(args: &[String]) -> Result<(), String> {
+    let dir = Path::new(args.first().ok_or("earlier-back DIR K")?);
+    let from: usize = args
+        .get(1)
+        .and_then(|k| k.parse().ok())
+        .ok_or("earlier-back DIR K")?;
+    let site = Site::open(dir, true)?;
+    for k in from..from + PER_ROUND {
+        site.make(dir, k)?;
+    }
+    let pass = site.pass(dir);
+    site.close()?;
+    println!(
+        "made {PER_ROUND}, pass {}: {:?}",
+        if pass.finished {
+            "finished"
+        } else {
+            "not finished"
+        },
+        pass.made
+    );
+    Ok(())
 }
