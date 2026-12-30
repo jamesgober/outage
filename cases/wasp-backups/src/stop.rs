@@ -166,6 +166,50 @@ fn result_field(result: &str, name: &str) -> Option<u64> {
         .find_map(|r| r.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
 }
 
+/// From a site's log: how long it took to come up and how long its
+/// database's close took, for the record.
+fn times(log: &str) -> String {
+    let num_after = |key: &str| -> Option<u64> {
+        let at = log.find(key)? + key.len();
+        log[at..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .ok()
+    };
+    let mut out = String::new();
+    if let Some(ms) = num_after("\"boot_ms\":") {
+        out.push_str(&format!("; came up in {ms} ms"));
+    }
+    if let Some(ms) = num_after("the database closed cleanly (") {
+        out.push_str(&format!("; the database's close took {ms} ms"));
+    }
+    out
+}
+
+/// Whether a copy set aside in the backup folder `backup` (`nex.<time>.old`)
+/// holds a finished mark at `position`.
+fn old_copy_at(backup: &Path, position: u64) -> bool {
+    fs::read_dir(backup).into_iter().flatten().flatten().any(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        name.starts_with("nex.")
+            && name.ends_with(".old")
+            && fs::read_to_string(e.path().join(wasp::backup::GOOD))
+                .ok()
+                .and_then(|t| t.lines().next()?.trim().parse::<u64>().ok())
+                == Some(position)
+    })
+}
+
+/// The count in the backup folder's STOP-SKIPPED: stops in a row that made
+/// no backup of their own. None when the file isn't there.
+fn stops_skipped(dir: &Path) -> Option<u64> {
+    fs::read_to_string(dir.join("backup").join("STOP-SKIPPED"))
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
+}
+
 /// Whether the first stop left the database closed, for the next start.
 static LEFT_CLOSED: AtomicBool = AtomicBool::new(false);
 
@@ -863,6 +907,8 @@ struct Stop {
     exit: Option<i32>,
     /// What the backup folder held just before the first SIGTERM.
     backup_before_term: Option<u64>,
+    /// The count in the folder's STOP-SKIPPED just before the first SIGTERM.
+    skipped_before_term: Option<u64>,
 }
 
 fn signal(name: &str, pid: &str) {
@@ -996,12 +1042,14 @@ fn one_stop(
     };
     fs::write(with_suffix(dir, "began"), b"").map_err(|e| wasp(text(e)))?;
     let mut backup_before_term = None;
+    let mut skipped_before_term = None;
     if !step {
         let wait = *TERM_AFTER.lock().unwrap_or_else(|p| p.into_inner());
         if !wait.is_zero() && kill_at.is_none() && !hang {
             std::thread::sleep(wait);
         }
         backup_before_term = Some(super::fingerprint(&dir.join("backup")));
+        skipped_before_term = stops_skipped(dir);
         signal("TERM", &pid);
     }
     let first = Instant::now();
@@ -1078,6 +1126,7 @@ fn one_stop(
         aside_before_term,
         exit,
         backup_before_term,
+        skipped_before_term,
     })
 }
 
@@ -1162,18 +1211,61 @@ fn judge_stop(dir: &Path, sealed: bool, stop: &Stop, hang: bool) -> Result<Strin
             // the copy was put aside: a restore goes to that copy, not to
             // an earlier backup here.
             let said_log = fs::read_to_string(with_suffix(dir, "stderr")).unwrap_or_default();
+            let skipped_here = said_log.contains("no stop backup")
+                || said_log.contains("no time left for the stop backup");
             let made_none = kill_mode() == KILL_STOP
                 && (result
                     .split_whitespace()
                     .any(|r| r == "backup_stop_skipped=1")
                     || said_log.contains("no stop backup")
                     || said_log.contains("no time left for the stop backup"));
+            // The stop finished a pass of its own: no running mark, not cut
+            // short, not skipped, and the database closed.
+            let own_pass = kill_mode() == KILL_STOP
+                && !made_none
+                && closed
+                && result.split_whitespace().any(|r| r == "running=false")
+                && result
+                    .split_whitespace()
+                    .any(|r| r == "backup_restore_cut_short=0");
             if kill_mode() == KILL_STOP {
+                super::STOP_OWN_PASS.store(own_pass, Ordering::Relaxed);
                 FIRST_MADE_NONE.store(made_none, Ordering::Relaxed);
                 *FIRST_AGE.lock().unwrap_or_else(|p| p.into_inner()) =
                     result_field(&result, "backup_restore_age_s");
             }
             let mut strict = Vec::new();
+            // A stop that makes no backup of its own counts itself in the
+            // folder's STOP-SKIPPED: one more than before the stop.
+            if (made_none || (kill_mode() == KILL_RESTART_STOP && skipped_here))
+                && stop.killed_at.is_none()
+            {
+                let want = stop.skipped_before_term.unwrap_or(0) + 1;
+                let now = stops_skipped(dir);
+                if now != Some(want) {
+                    strict.push(format!(
+                        "the stop made no backup of its own, and STOP-SKIPPED says {}, not {want}",
+                        now.map_or("nothing".to_owned(), |n| n.to_string())
+                    ));
+                }
+            }
+            // A new pass never costs the one before it by accident: the stop's
+            // pass added to the same backup, so every point of the last
+            // finished pass is in it, or it began a new base and that pass's
+            // backup stands aside with its mark.
+            if own_pass
+                && let Some((n, _, position)) = super::Model::of(&acked).last_good()
+                && !said_log.lines().any(|l| {
+                    l.contains("\"backup made\"")
+                        && l.contains("\"when\":\"stop\"")
+                        && l.contains("\"incremental\":true")
+                })
+                && !old_copy_at(&dir.join("backup"), position)
+            {
+                strict.push(format!(
+                    "the stop's own pass began a new base, and no copy aside holds pass {n} at {position}"
+                ));
+            }
             if made_none {
                 if std::env::var("OUTAGE_STOP_PASS").as_deref() == Ok("required") {
                     strict.push("the stop made no pass of its own where it has to".to_owned());
@@ -1217,6 +1309,14 @@ fn judge_stop(dir: &Path, sealed: bool, stop: &Stop, hang: bool) -> Result<Strin
                     "closed_in_the_stop=true",
                     "running=true",
                     "backup_failures=0",
+                    "site_exit_ok=true",
+                ]
+            } else if own_pass {
+                &[
+                    "closed_in_the_stop=true",
+                    "running=false",
+                    "backup_failures=0",
+                    "backup_restore_cut_short=0",
                     "site_exit_ok=true",
                 ]
             } else if made_none {
@@ -1282,10 +1382,17 @@ fn judge_stop(dir: &Path, sealed: bool, stop: &Stop, hang: bool) -> Result<Strin
                     wasp::STOP_TIME.as_secs()
                 )));
             }
+            let how = if own_pass {
+                "own pass finished, the database closed in the stop"
+            } else if made_none {
+                "no pass of its own, the database closed in the stop"
+            } else {
+                "the pass cut short, not a failure, the database closed in the stop"
+            };
             said.push_str(&format!(
-                "ended on its own in {} ms: the pass cut short, not a failure, the database \
-                 closed in the stop",
-                stop.took.as_millis()
+                "ended on its own in {} ms: {how}{}",
+                stop.took.as_millis(),
+                times(&said_log)
             ));
         }
     }

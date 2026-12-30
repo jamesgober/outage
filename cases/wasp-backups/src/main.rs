@@ -1788,6 +1788,15 @@ impl Model {
         {
             may.push(("the next start's pass".to_owned(), now, self.made.clone()));
         }
+        // A stop's own pass that finished: at the database's position at the
+        // stop, never below the last finished pass before it, holding every
+        // item acknowledged before the stop.
+        if STOP_OWN_PASS.load(Ordering::Relaxed)
+            && mark == Some(now)
+            && self.last_good().is_none_or(|(_, _, p)| now >= p)
+        {
+            may.push(("the stop's own pass".to_owned(), now, self.made.clone()));
+        }
         may
     }
 }
@@ -1810,6 +1819,9 @@ pub(crate) static RESTART_LEG: AtomicBool = AtomicBool::new(false);
 /// must have finished, so a restore goes to the database's position and
 /// holds everything acknowledged before the stop.
 pub(crate) static RESTORE_AT_NOW: AtomicBool = AtomicBool::new(false);
+/// The first stop finished a pass of its own: a restore may go to the
+/// database's position at the stop, when the folder's mark names it.
+pub(crate) static STOP_OWN_PASS: AtomicBool = AtomicBool::new(false);
 
 fn outcome(what: impl Into<String>) {
     *OUTCOMES
@@ -1922,10 +1934,14 @@ fn check(dir: &Path, acked: &[Ack], sealed: bool) -> Result<(), String> {
         }
     }
     write_synced(&marker, "1\n")?;
-    // A planted fault for the next start's pass: its mark names a commit
-    // past the database's, and the check must refuse it.
-    if RESTART_LEG.load(Ordering::Relaxed)
-        && env::var("OUTAGE_PLANT_RESTART").as_deref() == Ok("mark-ahead")
+    // A planted fault for the next start's pass, or for a stop's own pass:
+    // its mark names a commit past the database's, and the check must
+    // refuse it.
+    let plant_ahead = (RESTART_LEG.load(Ordering::Relaxed)
+        && env::var("OUTAGE_PLANT_RESTART").as_deref() == Ok("mark-ahead"))
+        || (STOP_OWN_PASS.load(Ordering::Relaxed)
+            && env::var("OUTAGE_PLANT_STOP").as_deref() == Ok("mark-ahead"));
+    if plant_ahead
         && let Some((at, _)) = read_good(&dir.join("backup"))
     {
         write_synced(
@@ -3757,14 +3773,20 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
 
 /// What the files under `dir` hold, as one number: their paths and bytes.
 /// Left out: a `nex.unsure` mark (wasp writes it into a backup just
-/// before it puts that backup aside), and nex-db's `LOCK` and `synced`
-/// files, which a restore from a backup writes in it.
+/// before it puts that backup aside), nex-db's `LOCK` and `synced`
+/// files, which a restore from a backup writes in it, and wasp's
+/// `sync.probe` and `STOP-SKIPPED`, which a stop writes before it decides
+/// whether to make a backup of its own.
 fn fingerprint(dir: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for f in files_under(dir) {
         if f.file_name().is_some_and(|n| {
-            n == wasp::backup::UNSURE || n == "LOCK" || n == "synced" || n == "sync.probe"
+            n == wasp::backup::UNSURE
+                || n == "LOCK"
+                || n == "synced"
+                || n == "sync.probe"
+                || n == "STOP-SKIPPED"
         }) {
             continue;
         }

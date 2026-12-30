@@ -326,8 +326,10 @@ the site inside the child, by its own exit code. When the stop makes no pass of
 its own (the status counts a skip, or the log says there was no stop
 backup or no time left for one), the backup folder must be byte for byte
 as it was before the stop (bar `sync.probe`, the file a stop and a pass
-time one sync with, which nothing restores from), with no running mark and the database closed
-all the same; the next start's pass must then finish, the restore must
+time one sync with, which nothing restores from, and `STOP-SKIPPED`), with
+no running mark and the database closed all the same. `STOP-SKIPPED` must
+then count one more stop in a row than it did before the stop, and so must
+a next start's stop that makes no backup of its own; the next start's pass must then finish, the restore must
 reach the database's position with everything acknowledged before the
 stop, and the restore's age must fall. With `OUTAGE_STOP_PASS=required`
 (a fast disk) a stop that makes no pass of its own fails. A stop
