@@ -847,10 +847,21 @@ fn signal(name: &str, pid: &str) {
         .status();
 }
 
+/// A line of an `strace -f -ttt` log without its process id and time.
+fn call_of(line: &str) -> &str {
+    let rest = line.split_once(' ').map_or(line, |(_, r)| r).trim_start();
+    match rest.split_once(' ') {
+        Some((t, r)) if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '.') => {
+            r.trim_start()
+        }
+        _ => rest,
+    }
+}
+
 /// A line of an `strace -f` log that begins a system call, not one that
 /// resumes it or says a signal or an exit.
 fn begins_call(line: &str) -> bool {
-    let rest = line.split_once(' ').map_or(line, |(_, r)| r).trim_start();
+    let rest = call_of(line);
     rest.chars().next().is_some_and(|c| c.is_ascii_lowercase()) && rest.contains('(')
 }
 
@@ -883,6 +894,7 @@ fn one_stop(
     let mut cmd = Command::new("strace");
     cmd.arg("-f")
         .arg("-qq")
+        .arg("-ttt")
         .arg("-o")
         .arg(&trace)
         .arg("-e")
@@ -1261,7 +1273,7 @@ fn restarts(tally: &mut Tally, left: &Path, points: usize) {
 
 /// A trace line, short: the call and its first argument.
 fn short(line: &str) -> String {
-    let rest = line.split_once(' ').map_or(line, |(_, r)| r).trim();
+    let rest = call_of(line).trim();
     let mut s: String = rest.chars().take(90).collect();
     if rest.chars().count() > 90 {
         s.push_str("...");
