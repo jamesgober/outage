@@ -1806,6 +1806,10 @@ static SECOND: AtomicBool = AtomicBool::new(false);
 /// Whether this check runs on what the next start after a stop left,
 /// whose own passes the acknowledgements don't hold.
 pub(crate) static RESTART_LEG: AtomicBool = AtomicBool::new(false);
+/// After a stop that made no pass of its own: the next start's first pass
+/// must have finished, so a restore goes to the database's position and
+/// holds everything acknowledged before the stop.
+pub(crate) static RESTORE_AT_NOW: AtomicBool = AtomicBool::new(false);
 
 fn outcome(what: impl Into<String>) {
     *OUTCOMES
@@ -2316,6 +2320,12 @@ fn restore_leg(
             // Where it may go, and what it must hold there.
             let mark_at = good.as_ref().map(|g| g.0);
             let may = m.may_go(mark_at, now, items_now);
+            if RESTORE_AT_NOW.load(Ordering::Relaxed) && at != now {
+                return Err(format!(
+                    "after a stop that made no pass of its own, the next start's pass should \
+                     have finished: the restore went to commit {at}, the database is at {now}"
+                ));
+            }
             let Some((which, _, must)) = may.iter().find(|(_, p, _)| *p == at) else {
                 return Err(format!(
                     "the restore went to commit {at}; the finished passes it may go to are \

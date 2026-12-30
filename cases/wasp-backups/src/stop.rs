@@ -154,6 +154,18 @@ pub(super) fn after_upgrade() -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the first stop made no pass of its own, and the restore's age
+/// it left, for the next start's check.
+static FIRST_MADE_NONE: AtomicBool = AtomicBool::new(false);
+static FIRST_AGE: Mutex<Option<u64>> = Mutex::new(None);
+
+/// A `name=value` number in a stop's result line.
+fn result_field(result: &str, name: &str) -> Option<u64> {
+    result
+        .split_whitespace()
+        .find_map(|r| r.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+}
+
 /// Whether the first stop left the database closed, for the next start.
 static LEFT_CLOSED: AtomicBool = AtomicBool::new(false);
 
@@ -378,6 +390,7 @@ pub(super) fn run_and_stop(
     let running = to.join(wasp::backup::RUNNING).exists();
     let (failures, cut_short) = (field("backup_failures"), field("backup_restore_cut_short"));
     let stop_skipped = field("backup_stop_skipped");
+    let age = field("backup_restore_age_s");
     let closed = state.closed_in_the_stop();
     if signals {
         fs::write(
@@ -385,7 +398,8 @@ pub(super) fn run_and_stop(
             format!(
                 "closed_in_the_stop={closed} running={running} backup_failures={failures} \
                  backup_restore_cut_short={cut_short} site_exit_ok={site_exit_ok} \
-                 backup_stop_skipped={stop_skipped}\n"
+                 backup_stop_skipped={stop_skipped} \
+                 backup_restore_age_s={age}\n"
             ),
         )
         .map_err(text)?;
@@ -532,6 +546,7 @@ pub(super) fn run_after_upgrade(
     let running = to.join(wasp::backup::RUNNING).exists();
     let (failures, cut_short) = (field("backup_failures"), field("backup_restore_cut_short"));
     let stop_skipped = field("backup_stop_skipped");
+    let age = field("backup_restore_age_s");
     let closed = state.closed_in_the_stop();
     if signals {
         fs::write(
@@ -539,7 +554,8 @@ pub(super) fn run_after_upgrade(
             format!(
                 "closed_in_the_stop={closed} running={running} backup_failures={failures} \
                  backup_restore_cut_short={cut_short} site_exit_ok={site_exit_ok} \
-                 backup_stop_skipped={stop_skipped}\n"
+                 backup_stop_skipped={stop_skipped} \
+                 backup_restore_age_s={age}\n"
             ),
         )
         .map_err(text)?;
@@ -806,12 +822,14 @@ fn restart(dir: &Path, sealed: bool, how: Option<&str>) -> Result<(), String> {
             let (failures, cut_short) =
                 (field("backup_failures"), field("backup_restore_cut_short"));
             let stop_skipped = field("backup_stop_skipped");
+            let age = field("backup_restore_age_s");
             fs::write(
                 with_suffix(dir, "result"),
                 format!(
                     "closed_in_the_stop={} running={running} backup_failures={failures} \
                      backup_restore_cut_short={cut_short} site_exit_ok={site_exit_ok} \
-                 backup_stop_skipped={stop_skipped}\n",
+                 backup_stop_skipped={stop_skipped} \
+                 backup_restore_age_s={age}\n",
                     state.closed_in_the_stop()
                 ),
             )
@@ -843,6 +861,8 @@ struct Stop {
     aside_before_term: bool,
     /// The site's exit code, if it ended with one.
     exit: Option<i32>,
+    /// What the backup folder held just before the first SIGTERM.
+    backup_before_term: Option<u64>,
 }
 
 fn signal(name: &str, pid: &str) {
@@ -975,11 +995,13 @@ fn one_stop(
         std::thread::sleep(Duration::from_millis(20));
     };
     fs::write(with_suffix(dir, "began"), b"").map_err(|e| wasp(text(e)))?;
+    let mut backup_before_term = None;
     if !step {
         let wait = *TERM_AFTER.lock().unwrap_or_else(|p| p.into_inner());
         if !wait.is_zero() && kill_at.is_none() && !hang {
             std::thread::sleep(wait);
         }
+        backup_before_term = Some(super::fingerprint(&dir.join("backup")));
         signal("TERM", &pid);
     }
     let first = Instant::now();
@@ -1055,6 +1077,7 @@ fn one_stop(
         took,
         aside_before_term,
         exit,
+        backup_before_term,
     })
 }
 
@@ -1138,6 +1161,50 @@ fn judge_stop(dir: &Path, sealed: bool, stop: &Stop, hang: bool) -> Result<Strin
             // After an upgrade the folder holds no finished backup since
             // the copy was put aside: a restore goes to that copy, not to
             // an earlier backup here.
+            let said_log = fs::read_to_string(with_suffix(dir, "stderr")).unwrap_or_default();
+            let made_none = kill_mode() == KILL_STOP
+                && (result
+                    .split_whitespace()
+                    .any(|r| r == "backup_stop_skipped=1")
+                    || said_log.contains("no stop backup")
+                    || said_log.contains("no time left for the stop backup"));
+            if kill_mode() == KILL_STOP {
+                FIRST_MADE_NONE.store(made_none, Ordering::Relaxed);
+                *FIRST_AGE.lock().unwrap_or_else(|p| p.into_inner()) =
+                    result_field(&result, "backup_restore_age_s");
+            }
+            let mut strict = Vec::new();
+            if made_none {
+                if std::env::var("OUTAGE_STOP_PASS").as_deref() == Ok("required") {
+                    strict.push("the stop made no pass of its own where it has to".to_owned());
+                }
+                if stop.backup_before_term != Some(super::fingerprint(&dir.join("backup"))) {
+                    strict.push(
+                        "the stop made no pass of its own, and the backup folder is not as it was before the stop"
+                            .to_owned(),
+                    );
+                }
+            }
+            if kill_mode() == KILL_RESTART_STOP && FIRST_MADE_NONE.load(Ordering::Relaxed) {
+                if !result.split_whitespace().any(|r| r == "running=false") {
+                    strict.push(
+                        "after a stop that made no pass, the next start's pass did not finish"
+                            .to_owned(),
+                    );
+                }
+                let (was, now) = (
+                    *FIRST_AGE.lock().unwrap_or_else(|p| p.into_inner()),
+                    result_field(&result, "backup_restore_age_s"),
+                );
+                if let (Some(was), Some(now)) = (was, now)
+                    && now >= was
+                    && was > 0
+                {
+                    strict.push(format!(
+                        "after a stop that made no pass, the restore's age did not fall ({was} s, then {now} s)"
+                    ));
+                }
+            }
             let want: &[&str] = if kill_mode() == KILL_RESTART_STOP {
                 // The next start's pass may finish before its stop comes.
                 &[
@@ -1152,12 +1219,9 @@ fn judge_stop(dir: &Path, sealed: bool, stop: &Stop, hang: bool) -> Result<Strin
                     "backup_failures=0",
                     "site_exit_ok=true",
                 ]
-            } else if result
-                .split_whitespace()
-                .any(|r| r == "backup_stop_skipped=1")
-            {
-                // The stop found no time for its own pass and made none:
-                // the folder is as the last pass left it.
+            } else if made_none {
+                // The stop made no pass of its own: the folder is as the
+                // last pass left it.
                 &[
                     "closed_in_the_stop=true",
                     "running=false",
@@ -1184,6 +1248,13 @@ fn judge_stop(dir: &Path, sealed: bool, stop: &Stop, hang: bool) -> Result<Strin
                 && LEFT_CLOSED.load(Ordering::Relaxed)
                 && dir.join("nex.crash-copies").exists();
             let exit_ok = stop.exit == Some(0);
+            if !strict.is_empty() {
+                let left = match check(dir, &acked, sealed) {
+                    Ok(()) => "the check accepts what it left".to_owned(),
+                    Err(e) => format!("the check of what it left: {e}"),
+                };
+                return Err(wasp(format!("{}; {left}", strict.join("; "))));
+            }
             if !missing.is_empty() || !closed || !said_stopped || !exit_ok || copied {
                 // What it left goes through the check all the same.
                 let left = match check(dir, &acked, sealed) {
@@ -1256,8 +1327,10 @@ fn restarts(tally: &mut Tally, left: &Path, points: usize) {
     KILL_MODE.store(KILL_RESTART_STOP, Ordering::Relaxed);
     tally.from = Some(left.to_path_buf());
     super::RESTART_LEG.store(true, Ordering::Relaxed);
+    super::RESTORE_AT_NOW.store(FIRST_MADE_NONE.load(Ordering::Relaxed), Ordering::Relaxed);
     tally.one("restart-stop".to_owned(), None, false);
     super::RESTART_LEG.store(false, Ordering::Relaxed);
+    super::RESTORE_AT_NOW.store(false, Ordering::Relaxed);
     KILL_MODE.store(KILL_RESTART_STEP, Ordering::Relaxed);
     let mut cut = 0;
     let mut m = 0;
