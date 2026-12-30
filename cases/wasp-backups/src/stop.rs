@@ -154,6 +154,9 @@ pub(super) fn after_upgrade() -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the first stop left the database closed, for the next start.
+static LEFT_CLOSED: AtomicBool = AtomicBool::new(false);
+
 /// The Passenger shim's SIGKILL after its SIGTERM.
 const SHIM_KILL: Duration = Duration::from_secs(20);
 
@@ -830,6 +833,8 @@ struct Stop {
     took: Duration,
     /// Whether the old backup was put aside before the first SIGTERM.
     aside_before_term: bool,
+    /// The site's exit code, if it ended with one.
+    exit: Option<i32>,
 }
 
 fn signal(name: &str, pid: &str) {
@@ -1016,7 +1021,7 @@ fn one_stop(
         std::thread::sleep(Duration::from_millis(1));
     }
     let took = first.elapsed();
-    let _ = child.wait();
+    let exit = child.wait().ok().and_then(|s| s.code());
     let after = AFTER_STOP.lock().unwrap_or_else(|p| p.into_inner()).clone();
     if let Some(cmd) = after {
         let ran = Command::new("sh").arg("-c").arg(&cmd).status();
@@ -1029,6 +1034,7 @@ fn one_stop(
         killed_at,
         took,
         aside_before_term,
+        exit,
     })
 }
 
@@ -1134,15 +1140,28 @@ fn judge_stop(dir: &Path, sealed: bool, stop: &Stop, hang: bool) -> Result<Strin
                 .copied()
                 .filter(|w| !result.split_whitespace().any(|r| r == *w))
                 .collect();
-            if !missing.is_empty() || !closed || !said_stopped {
+            // After a clean stop the next start finds the database closed,
+            // and makes no copy of a folder it wasn't.
+            let copied = kill_mode() == KILL_RESTART_STOP
+                && LEFT_CLOSED.load(Ordering::Relaxed)
+                && dir.join("nex.crash-copies").exists();
+            let exit_ok = stop.exit == Some(0);
+            if !missing.is_empty() || !closed || !said_stopped || !exit_ok || copied {
                 // What it left goes through the check all the same.
                 let left = match check(dir, &acked, sealed) {
                     Ok(()) => "the check accepts what it left".to_owned(),
                     Err(e) => format!("the check of what it left: {e}"),
                 };
+                let exit = stop.exit.map_or("none".to_owned(), |c| c.to_string());
+                let copy = if copied {
+                    "; the next start copied the folder as if it had not closed"
+                } else {
+                    ""
+                };
                 return Err(wasp(format!(
                     "the stop ended on its own, and is not as it must be: {} (wanted {}); \
-                     database closed: {closed}, the record says stopped: {said_stopped}; {left}",
+                     database closed: {closed}, the record says stopped: {said_stopped}, exit \
+                     code {exit}{copy}; {left}",
                     result.trim(),
                     missing.join(", ")
                 )));
@@ -1186,10 +1205,16 @@ fn restarts(tally: &mut Tally, left: &Path, points: usize) {
     let nothing = tally.nothing.len();
     let counts = (tally.killed_open, tally.killed_closed, tally.never_came);
     // A first stop that failed keeps its folder, as its check left it.
+    // and its logs, which the next start's would take the place of.
     let first = tally.base.join("no-kill");
+    let checked = tally.base.join("no-kill.checked");
     if first.exists() {
-        let _ = fs::rename(&first, tally.base.join("no-kill.checked"));
+        let _ = fs::rename(&first, &checked);
     }
+    for what in ["acks", "ready", "began", "result", "strace", "stderr"] {
+        let _ = fs::rename(with_suffix(&first, what), with_suffix(&checked, what));
+    }
+    LEFT_CLOSED.store(left.join("nex").join("CLOSED").exists(), Ordering::Relaxed);
     KILL_MODE.store(KILL_RESTART_STOP, Ordering::Relaxed);
     tally.from = Some(left.to_path_buf());
     tally.one("restart-stop".to_owned(), None, false);

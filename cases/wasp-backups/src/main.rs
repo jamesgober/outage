@@ -70,11 +70,11 @@ use earlier::{IN_OLD_BACKUP, MADE};
 
 const USAGE: &str =
     "usage: wasp-backups-case dry [--sealed] [--from old|unreadable|aside|restore|stop|upgrade|upgrade-stop|upgrade-back] \
-[--stop-after N] [--twice] [--plant NAME] [--big-old] [--strict-restore] [--read-only-restore] [--earlier EXE] [--keep-going] [DIR]
+[--stop-after N] [--twice] [--plant NAME] [--big-old] [--strict-restore] [--read-only-restore] [--earlier EXE] [--back EXE] [--keep-going] [DIR]
        wasp-backups-case race [--sealed] [--rounds N] [--strict-race] [--no-readers] [--trace] [DIR]
        wasp-backups-case kernel --fs ext4|xfs --work DIR --mount DIR [--sealed] \
 [--from old|unreadable|aside|restore|stop|upgrade|upgrade-stop|upgrade-back] [--subsets N] [--block BYTES] [--second N] [--failures FILE] \
-[--strict-restore] [--read-only-restore] [--earlier EXE] [--keep-going]
+[--strict-restore] [--read-only-restore] [--earlier EXE] [--back EXE] [--keep-going]
        wasp-backups-case held [--restore] [--sealed] [DIR]
        wasp-backups-case kill [--sealed] [--from stop|upgrade-stop|upgrade-step] [--earlier EXE] \
 [--points N] [--first-only] [--in-db-step] [--after-stop CMD] \
@@ -96,6 +96,10 @@ fn main() -> ExitCode {
         Some("earlier-make") => earlier::make(&args[1..]),
         Some("earlier-open") => earlier::open(&args[1..]),
         Some("earlier-back") => earlier::back(&args[1..]),
+        #[cfg(not(feature = "earlier"))]
+        Some("back-restore") => upgrade::back_restore(&args[1..]),
+        #[cfg(not(feature = "earlier"))]
+        Some("pass") => upgrade::pass_once(&args[1..]),
         Some("log-rule") => log_rule(args.get(1).is_some_and(|a| a == "--sealed")),
         _ => Err(USAGE.to_owned()),
     };
@@ -148,6 +152,12 @@ static EARLIER: Mutex<Option<PathBuf>> = Mutex::new(None);
 fn set_earlier(exe: &str) {
     *EARLIER.lock().unwrap_or_else(|p| p.into_inner()) = Some(PathBuf::from(exe));
 }
+
+/// `--back EXE`: with `--from upgrade-back`, the build put back on the site
+/// (the earlier build when not given). A build of this case, on a later
+/// wasp than the earlier build, also restores each copy from before an
+/// upgrade with its mark while it is back.
+static BACK: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 fn from() -> u8 {
     FROM.load(Ordering::Relaxed)
@@ -222,6 +232,9 @@ fn dry(args: &[String]) -> Result<(), String> {
             "--keep-going" => KEEP_GOING.store(true, Ordering::Relaxed),
             "--from" => set_from(value()?)?,
             "--earlier" => set_earlier(value()?),
+            "--back" => {
+                *BACK.lock().unwrap_or_else(|p| p.into_inner()) = Some(PathBuf::from(value()?))
+            }
             "--strict-restore" => STRICT_RESTORE.store(true, Ordering::Relaxed),
             "--read-only-restore" => READ_ONLY_RESTORE.store(true, Ordering::Relaxed),
             "--big-old" => BIG_OLD.store(true, Ordering::Relaxed),
@@ -332,6 +345,9 @@ impl Options {
                 "--sealed" => sealed = true,
                 "--from" => set_from(value()?)?,
                 "--earlier" => set_earlier(value()?),
+                "--back" => {
+                    *BACK.lock().unwrap_or_else(|p| p.into_inner()) = Some(PathBuf::from(value()?))
+                }
                 "--strict-restore" => STRICT_RESTORE.store(true, Ordering::Relaxed),
                 "--read-only-restore" => READ_ONLY_RESTORE.store(true, Ordering::Relaxed),
                 "--subsets" => subsets = value()?.parse().map_err(text)?,

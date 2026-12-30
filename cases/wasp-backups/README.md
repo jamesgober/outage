@@ -321,8 +321,9 @@ acknowledgement to a file as it goes.
 Each state a stop leaves goes through the same check as a power cut's,
 with the child's acknowledgements. On top of that, the site's record of its
 last run may say it stopped cleanly only if the database's `CLOSED` record
-is there. A stop the 20 s SIGKILL ends fails, and the state it left is
-checked all the same. Exit code 2 means a step timed out and the test
+is there. A stop that ends on its own must end with exit code 0. A stop
+the 20 s SIGKILL ends fails, and the state it left is checked all the
+same. Exit code 2 means a step timed out and the test
 proves nothing. It needs `strace` and runs on Linux.
 
 `kill --from upgrade-stop --earlier EXE` does the same with the `--from
@@ -331,16 +332,17 @@ after the upgrade has begun. So the SIGKILLs fall in that pass's database
 step too, not only in its files and the close. `--first-only` runs only
 the stop that runs to its end. With `--in-db-step` that stop must come
 while the pass is still in its database step, where it checks the old
-backup, or the run proves nothing. `--after- stop CMD` runs a shell
-command once each stop has ended, before what it left is checked.
-`--then-restart` goes on from what the first stop left, on copies of it:
-the next start, stopped once, which must close the database in its stop;
-then that start's open of the database, cut by a SIGKILL at each write (or
-a spread of `--points N` of them), each state checked as a power cut's.
-`--term-after MS` sends the first stop's SIGTERM that long after the site
-is ready, so the stop falls further along the pass. `--after-upgrade CMD`
-has the first stop's child run a shell command once the upgrade step has
-ended, before the site opens.
+backup, or the run proves nothing. `--after-stop CMD` runs a shell command
+once each stop has ended, before what it left is checked. `--then-restart`
+goes on from what the first stop left, on copies of it: the next start,
+stopped once, which must close the database in its stop (and after a clean
+first stop, open it without copying its folder); then that start's open of
+the database, cut by a SIGKILL at each write (or a spread of `--points N`
+of them), each state checked as a power cut's. `--term-after MS` sends the
+first stop's SIGTERM that long after the site is ready, so the stop falls
+further along the pass. `--after-upgrade CMD` has the first stop's child
+run a shell command once the upgrade step has ended, before the site
+opens.
 
 `kill --from upgrade-step --earlier EXE` sends no stop. The earlier build
 makes the site in the child, then `wasp db upgrade --reauthenticate` runs,
@@ -443,3 +445,19 @@ one state more than once), and the checks after a second crash. Then how
 many passes set the backup aside and began a new base, in the workload and
 after a crash, and the bytes of each new base; and what the restore leg
 found.
+
+With `OUTAGE_KEEP=DIR`, the `--from upgrade` checks keep what a failing
+check ran on, for a closer look after the run: before each check the
+state is copied as the cut left it, with notes (what was acknowledged,
+the commit each backup copy's mark names, the database's commit once
+open, the next pass's outcome, the backup folder's listing). A check that
+fails keeps its copy as `DIR/failed-N`, and after a second crash the state
+the first crash left as `DIR/failed-N-first`, three at most.
+`DIR/passes.txt` counts the checks' next passes by outcome. Nothing of it
+goes to the output. `pass DIR [K]` opens a site, makes a round of items
+from item `K` when given, runs one pass and closes, to run a kept state's
+next pass again by hand.
+
+The workflow takes `only` and `fs` to run one start on one file system,
+and `keep` to keep the states of failing checks as above, sealed like the
+report of a failure, for a day.

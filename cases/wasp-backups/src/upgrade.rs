@@ -110,9 +110,23 @@ fn earlier(what: &str, dir: &Path) -> Result<String, String> {
     earlier_with(what, dir, &[])
 }
 
+/// The build put back on the site with `--from upgrade-back`, if not the
+/// earlier build.
+fn back_exe() -> Option<PathBuf> {
+    super::BACK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
 /// The earlier build, `what` on `dir` with `more` after it.
 fn earlier_with(what: &str, dir: &Path, more: &[String]) -> Result<String, String> {
-    let out = Command::new(earlier_exe()?)
+    run_build(&earlier_exe()?, what, dir, more)
+}
+
+/// The build `exe`, `what` on `dir` with `more` after it.
+fn run_build(exe: &Path, what: &str, dir: &Path, more: &[String]) -> Result<String, String> {
+    let out = Command::new(exe)
         .arg(what)
         .arg(dir)
         .args(more)
@@ -242,16 +256,28 @@ pub(super) fn workload(
 /// the earlier build back on it, then the upgrade step again and pass 3.
 fn back(dir: &Path, acks: &mut outage::Acks<Ack>, mut made: usize) -> Result<(), String> {
     push(acks, Ack::BackTry { from: made })?;
-    let said = earlier_with("earlier-back", dir, &[made.to_string()])?;
+    let exe = match back_exe() {
+        Some(exe) => exe,
+        None => earlier_exe()?,
+    };
+    let said = run_build(&exe, "earlier-back", dir, &[made.to_string()])?;
     if !said.starts_with(&format!("made {PER_ROUND}, pass ")) {
         return Err(format!("the earlier build, back on the site, said: {said}"));
+    }
+    // A later build back on the site restores each copy with its mark.
+    if back_exe().is_some() {
+        let said = run_build(&exe, "back-restore", dir, &[])?;
+        outcome(format!("upgrade: back on the site, {}", said.trim()));
     }
     made += PER_ROUND;
     sync_all();
     push(acks, Ack::Back)?;
     push(acks, Ack::UpgradeAgainTry)?;
     let said = upgrade(dir)?;
-    if !said.contains("reauthenticated the database") {
+    // After a later build, there is nothing left to accept.
+    let fine = said.contains("reauthenticated the database")
+        || (back_exe().is_some() && said.contains("nothing to reauthenticate"));
+    if !fine {
         return Err(format!(
             "after going back, the upgrade step did not accept the database: {said}"
         ));
@@ -262,10 +288,13 @@ fn back(dir: &Path, acks: &mut outage::Acks<Ack>, mut made: usize) -> Result<(),
         push(acks, Ack::Ready)?;
         pass(&site, dir, acks, 3, made, true)?;
         let copies = before_upgrade_copies(&dir.join("backup"));
-        if copies.len() != 2 {
+        // The earlier build's own additions to the old backup are put
+        // aside again; a later build's are not.
+        let wanted = if back_exe().is_some() { 1..=2 } else { 2..=2 };
+        if !wanted.contains(&copies.len()) {
             return Err(format!(
                 "after going back and the upgrade again, pass 3 left {} copies from before an \
-                 upgrade, not 2: {copies:?}",
+                 upgrade, not {wanted:?}: {copies:?}",
                 copies.len()
             ));
         }
@@ -301,12 +330,19 @@ pub(super) fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
     let again = acked.contains(&Ack::UpgradeAgainTry);
     let forward = !went_back || acked.contains(&Ack::UpgradedAgain);
     set_place(place(acked, record, None, old), upgraded && forward);
+    let kept = keep::before(dir, acked);
     write_synced(&dir.join("outage-check-ran"), "1\n")?;
     if !upgraded || !forward {
         let said = accept(dir, if upgraded { again } else { step })?;
         set_place(place(acked, record, Some(said), old), true);
     }
     let site = Site::open(dir, true).map_err(|e| format!("after the upgrade step: {e}"))?;
+    if kept {
+        keep::note(&format!(
+            "database at commit {} once open",
+            site.db.position()
+        ));
+    }
     let result = (|| {
         let items = site.items()?;
         holds(acked, &items)?;
@@ -314,8 +350,220 @@ pub(super) fn check(dir: &Path, acked: &[Ack]) -> Result<(), String> {
         start_leg(&site, dir, acked, &items)
     })();
     let closed = site.close();
+    if kept {
+        keep::after(match (&result, &closed) {
+            (Err(e), _) | (Ok(()), Err(e)) => Some(e.as_str()),
+            _ => None,
+        });
+    }
     result?;
     closed
+}
+
+/// `pass DIR [K]`: opens the site, makes a round of items from item `K`
+/// when given, runs one pass and closes. For running a kept state's next
+/// pass by hand (under strace, say).
+pub(super) fn pass_once(args: &[String]) -> Result<(), String> {
+    let dir = Path::new(args.first().ok_or("pass DIR [K]")?);
+    let site = Site::open(dir, true)?;
+    if let Some(from) = args.get(1).and_then(|k| k.parse::<usize>().ok()) {
+        for k in from..from + PER_ROUND {
+            site.make(dir, k)?;
+        }
+    }
+    let pass = site.pass(dir);
+    site.close()?;
+    println!("pass finished: {}, made {:?}", pass.finished, pass.made);
+    Ok(())
+}
+
+/// With `OUTAGE_KEEP=DIR`, a closer look at checks that fail, after the
+/// run. Before each check the state is copied as the cut left it, with
+/// notes: what was acknowledged, the commit each backup's mark names, the
+/// database's commit once open, the next pass's outcome and the backup
+/// folder's listing. A check that fails keeps its state and notes as
+/// `DIR/failed-N`, and the state after the first cut it came from as
+/// `DIR/failed-N-first`, three at most. `DIR/passes.txt` counts the next
+/// passes the checks ran by outcome. Nothing goes to the output.
+mod keep {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::Ack;
+
+    static KEPT: AtomicUsize = AtomicUsize::new(0);
+    static PASSES: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+    fn root() -> Option<PathBuf> {
+        std::env::var_os("OUTAGE_KEEP")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn second() -> bool {
+        super::super::SECOND.load(Ordering::Relaxed)
+    }
+
+    /// The folder this check's copy goes in.
+    fn now(root: &Path) -> PathBuf {
+        root.join(if second() { "now" } else { "first" })
+    }
+
+    fn copy(from: &Path, to: &Path) {
+        use std::process::Stdio;
+        let _ = std::fs::remove_dir_all(to);
+        if let Some(parent) = to.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = Command::new("cp")
+            .arg("-a")
+            .arg(from)
+            .arg(to)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    /// Copies the state as the cut left it, with its notes. Whether there
+    /// is a copy.
+    pub(super) fn before(dir: &Path, acked: &[Ack]) -> bool {
+        let Some(root) = root() else {
+            return false;
+        };
+        let _ = std::fs::create_dir_all(&root);
+        let to = now(&root);
+        let _ = std::fs::remove_dir_all(&to);
+        copy(dir, &to.join("state"));
+        let place = super::super::PLACE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let mut notes = format!(
+            "check {}, after a {} cut: {place}\nacknowledged: {} items; passes: {}\nlast: {:?}\n",
+            super::super::CHECKS.load(Ordering::Relaxed),
+            if second() { "second" } else { "first" },
+            acked.iter().filter(|a| matches!(a, Ack::Item(_))).count(),
+            acked
+                .iter()
+                .filter_map(|a| match a {
+                    Ack::PassTry { n, position, .. } => Some(format!("{n} began at {position}")),
+                    Ack::Pass { n, finished } => Some(format!("{n} ended, finished {finished}")),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            acked.last(),
+        );
+        notes.push_str(&listing(dir));
+        let _ = std::fs::write(to.join("notes.txt"), notes);
+        true
+    }
+
+    /// Each backup copy with the marks it holds and the commit they name,
+    /// then every file.
+    fn listing(dir: &Path) -> String {
+        let mut out = String::from("backup copies:\n");
+        let to = dir.join("backup");
+        let mut names: Vec<_> = std::fs::read_dir(&to)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("nex"))
+            .collect();
+        names.sort();
+        for name in names {
+            let d = to.join(&name);
+            let marks: Vec<String> = [
+                "BACKUP",
+                wasp::backup::GOOD,
+                wasp::backup::ENDED,
+                wasp::backup::UNSURE,
+                wasp::upgrade_mark::MARK,
+            ]
+            .iter()
+            .filter(|m| d.join(m).exists())
+            .map(|m| {
+                let first = std::fs::read_to_string(d.join(m))
+                    .ok()
+                    .and_then(|t| t.lines().next().map(str::to_owned))
+                    .filter(|l| l.len() < 40 && l.chars().all(|c| c == ' ' || c.is_ascii_graphic()))
+                    .unwrap_or_default();
+                format!("{m} {first}").trim().to_owned()
+            })
+            .collect();
+            out.push_str(&format!("  {name}: {}\n", marks.join("; ")));
+        }
+        let files = Command::new("find")
+            .arg(&to)
+            .args(["-printf", "%y %s %P\\n"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let mut files: Vec<&str> = files.lines().collect();
+        files.sort_by_key(|l| l.splitn(3, ' ').nth(2).unwrap_or(""));
+        out.push_str("files in backup:\n");
+        for f in files {
+            out.push_str(&format!("  {f}\n"));
+        }
+        out
+    }
+
+    /// A line added to this check's notes.
+    pub(super) fn note(line: &str) {
+        if let Some(root) = root() {
+            let _ = super::super::append(
+                &now(&root).join("notes.txt").to_string_lossy(),
+                &format!("{line}\n"),
+            );
+        }
+    }
+
+    /// The next pass's outcome, counted and noted.
+    pub(super) fn pass(made: &Result<wasp::backup::Made, String>) {
+        if root().is_none() {
+            return;
+        }
+        let kind = match made {
+            Ok(m) if m.incremental => "added to the backup".to_owned(),
+            Ok(m) if m.set_aside.is_some() => "a new base, the one before put aside".to_owned(),
+            Ok(_) => "a new base".to_owned(),
+            Err(_) => "failed".to_owned(),
+        };
+        note(&format!("next pass: {made:?}"));
+        let mut passes = PASSES.lock().unwrap_or_else(|p| p.into_inner());
+        *passes
+            .entry(format!(
+                "{kind}, after a {} cut",
+                if second() { "second" } else { "first" }
+            ))
+            .or_default() += 1;
+        let text: String = passes
+            .iter()
+            .map(|(k, n)| format!("{n:>7} {k}\n"))
+            .collect();
+        drop(passes);
+        let _ = std::fs::write(root().unwrap_or_default().join("passes.txt"), text);
+    }
+
+    /// The check's result; a failure keeps the copies.
+    pub(super) fn after(failed: Option<&str>) {
+        let Some(root) = root() else {
+            return;
+        };
+        note(&format!("check: {}", failed.unwrap_or("passes")));
+        if failed.is_none() || KEPT.load(Ordering::Relaxed) >= 3 {
+            return;
+        }
+        let n = KEPT.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = std::fs::rename(now(&root), root.join(format!("failed-{n}")));
+        if second() {
+            copy(&root.join("first"), &root.join(format!("failed-{n}-first")));
+        }
+    }
 }
 
 /// Where the old backup is, as the cut left it.
@@ -525,6 +773,29 @@ fn restored_items(
     result.map_err(|e| format!("{}: {e}", backup.display()))
 }
 
+/// `back-restore DIR`: run by a later build back on the site: each copy
+/// from before an upgrade restores whole with its mark and holds the old
+/// backup's items. Prints how many.
+pub(super) fn back_restore(args: &[String]) -> Result<(), String> {
+    let dir = Path::new(args.first().ok_or("back-restore DIR")?);
+    let copies = before_upgrade_copies(&dir.join("backup"));
+    if copies.is_empty() {
+        return Err("no copy from before an upgrade to restore".to_owned());
+    }
+    for copy in &copies {
+        let found = restored_items(copy, dir, false)?;
+        holds_old(
+            &found,
+            "a copy put aside at an upgrade, restored by the build back on the site",
+        )?;
+    }
+    println!(
+        "every copy from before an upgrade restores with its mark ({})",
+        copies.len()
+    );
+    Ok(())
+}
+
 fn holds_old(found: &std::collections::BTreeSet<usize>, what: &str) -> Result<(), String> {
     match (0..IN_OLD_BACKUP).find(|k| !found.contains(k)) {
         Some(k) => Err(format!("{what} lacks item {k}, which that backup held")),
@@ -727,6 +998,7 @@ fn start_leg(
 ) -> Result<(), String> {
     let to = dir.join("backup");
     let pass = site.pass(dir);
+    keep::pass(&pass.made);
     if !pass.finished {
         return Err(format!(
             "the next pass did not finish: {:?}; files: {:?}",

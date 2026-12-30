@@ -37,6 +37,14 @@ on:
         description: "Only the power cuts from this start (upgrade, stop, ...); empty: every job"
         required: false
         default: ""
+      fs:
+        description: "Only the power cuts on this file system (ext4 or xfs); empty: both"
+        required: false
+        default: ""
+      keep:
+        description: "Keep the state of each failing check, sealed, for a closer look (any text: yes)"
+        required: false
+        default: ""
   pull_request:
     paths:
       - "cases/wasp-backups/**"
@@ -345,7 +353,7 @@ jobs:
     name: Power cuts (${{ matrix.fs }}, ${{ matrix.store }}, ${{ matrix.from }})
     runs-on: ubuntu-latest
     env:
-      RUN: ${{ inputs.only == '' || matrix.from == inputs.only }}
+      RUN: ${{ (inputs.only == '' || matrix.from == inputs.only) && (inputs.fs == '' || matrix.fs == inputs.fs) }}
     timeout-minutes: 330
     strategy:
       fail-fast: false
@@ -418,6 +426,7 @@ jobs:
         env:
           SUBSETS: ${{ inputs.subsets || '32' }}
           SECOND: ${{ inputs.second || '2000' }}
+          OUTAGE_KEEP: ${{ inputs.keep != '' && format('{0}/kept', runner.temp) || '' }}
         run: |
           set -uo pipefail
           sudo mkdir -p /mnt/outage
@@ -479,6 +488,46 @@ jobs:
             ${{ runner.temp }}/report.enc
             ${{ runner.temp }}/report.key.enc
           if-no-files-found: ignore
+      # With `keep`: each failing check's state, the state after the first
+      # cut it came from, their notes, and that first state's next pass
+      # run again under strace, all sealed like the report. Nothing of them
+      # goes to the log.
+      - name: Seal the kept states
+        if: always() && env.RUN == 'true' && inputs.keep != ''
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          [ -d kept ] || exit 0
+          sudo chown -R "$(id -u):$(id -g)" kept
+          if ls -d kept/failed-*-first >/dev/null 2>&1; then
+            sudo apt-get install -y strace >/dev/null 2>&1
+            for first in kept/failed-*-first; do
+              rm -rf next
+              cp -a "$first/state" next
+              strace -f -qq -y -s 0 -o "$first/next-pass.strace" \
+                -e trace=write,pwrite64,writev,fsync,fdatasync,rename,renameat2,unlink,unlinkat,mkdir,rmdir,openat \
+                "$GITHUB_WORKSPACE/cases/wasp-backups/target/release/wasp-backups-case" pass next \
+                > "$first/next-pass.txt" 2>&1 || true
+              rm -rf next
+            done
+          fi
+          tar czf kept.tgz kept
+          rm -rf kept
+          openssl rand -hex 32 > kept.key
+          openssl enc -aes-256-cbc -pbkdf2 -pass file:kept.key -in kept.tgz -out kept.enc
+          openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/survey/report-key.pem" \
+            -pkeyopt rsa_padding_mode:oaep -in kept.key -out kept.key.enc
+          rm -f kept.tgz kept.key
+      - name: Keep the sealed states
+        if: always() && env.RUN == 'true' && inputs.keep != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-states-wasp-backups-${{ matrix.fs }}-${{ matrix.store }}-${{ matrix.from }}
+          path: |
+            ${{ runner.temp }}/kept.enc
+            ${{ runner.temp }}/kept.key.enc
+          if-no-files-found: ignore
+          retention-days: 1
       - name: Nothing left mounted or mapped
         if: always() && env.RUN == 'true'
         run: |
