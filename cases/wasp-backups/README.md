@@ -458,6 +458,12 @@ goes to the output. `pass DIR [K]` opens a site, makes a round of items
 from item `K` when given, runs one pass and closes, to run a kept state's
 next pass again by hand.
 
-The workflow takes `only` and `fs` to run one start on one file system,
-and `keep` to keep the states of failing checks as above, sealed like the
-report of a failure, for a day.
+`log FILE` lists every entry of a `dm-log-writes` log: writes, FUA
+writes, flushes, discards and marks, with their offsets and lengths.
+
+The workflow takes `only` and `fs` to run one start on one file system;
+`first` to stop at the first failing state, with the kit's whole report
+(otherwise the upgrade starts check every state and count the failures);
+and `keep` to keep the states of failing checks as above, with the
+device's log listed and the images left in the work folder, sealed like
+the report of a failure, for a day.

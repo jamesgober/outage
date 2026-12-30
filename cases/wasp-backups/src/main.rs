@@ -100,6 +100,7 @@ fn main() -> ExitCode {
         Some("back-restore") => upgrade::back_restore(&args[1..]),
         #[cfg(not(feature = "earlier"))]
         Some("pass") => upgrade::pass_once(&args[1..]),
+        Some("log") => block_log(&args[1..]),
         Some("log-rule") => log_rule(args.get(1).is_some_and(|a| a == "--sealed")),
         _ => Err(USAGE.to_owned()),
     };
@@ -394,6 +395,33 @@ fn append(path: &str, text: &str) -> std::io::Result<()> {
         .append(true)
         .open(path)?
         .write_all(text.as_bytes())
+}
+
+/// `log FILE`: every entry of a `dm-log-writes` log, one a line: its
+/// number, what it is (write, cached write, FUA write, flush, discard,
+/// mark), its byte offset and length on the device, and a mark's label.
+fn block_log(args: &[String]) -> Result<(), String> {
+    use std::io::Write as _;
+    let path = args.first().ok_or("log FILE")?;
+    let log = outage::kernel::Log::open(path).map_err(text)?;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    for (n, e) in log.entries().iter().enumerate() {
+        let what = if let Some(mark) = e.mark() {
+            format!("mark {mark}")
+        } else if e.is_discard() {
+            format!("discard {} +{}", e.offset(), e.len())
+        } else if !e.is_empty() {
+            let kind = if e.is_fua() { "fua write" } else { "write" };
+            let flush = if e.is_flush() { " with flush" } else { "" };
+            format!("{kind}{flush} {} +{}", e.offset(), e.len())
+        } else if e.is_flush() {
+            "flush".to_owned()
+        } else {
+            "empty".to_owned()
+        };
+        writeln!(out, "{n:>8} {what}").map_err(text)?;
+    }
+    out.flush().map_err(text)
 }
 
 /// The workload on a logged device, the check on every crash state.

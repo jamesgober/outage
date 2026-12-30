@@ -45,6 +45,10 @@ on:
         description: "Keep the state of each failing check, sealed, for a closer look (any text: yes)"
         required: false
         default: ""
+      first:
+        description: "Stop at the first failing state, with the kit's whole report (any text: yes)"
+        required: false
+        default: ""
   pull_request:
     paths:
       - "cases/wasp-backups/**"
@@ -437,7 +441,8 @@ jobs:
           if [[ "${{ matrix.from }}" == upgrade* ]]; then
             # Every state is checked: one that fails is noted with where its
             # cut fell, and the job fails at the end.
-            from="$from --earlier $PWD/cases/wasp-backups/earlier/target/release/wasp-backups-earlier --keep-going"
+            from="$from --earlier $PWD/cases/wasp-backups/earlier/target/release/wasp-backups-earlier"
+            [ -z "${{ inputs.first }}" ] && from="$from --keep-going"
             # Each of its checks restores three or four backups and runs a
             # pass that reads the old backup whole: fewer states at each
             # write, so the job ends in its time. Every write is still cut.
@@ -499,6 +504,25 @@ jobs:
           cd "$RUNNER_TEMP"
           [ -d kept ] || exit 0
           sudo chown -R "$(id -u):$(id -g)" kept
+          case_bin="$GITHUB_WORKSPACE/cases/wasp-backups/target/release/wasp-backups-case"
+          # The device's log of the workload's writes, every entry listed,
+          # and the images a failure keeps, with each file's extents.
+          if [ -f wasp/outage-log.img ]; then
+            "$case_bin" log wasp/outage-log.img > kept/block-log.txt 2>&1 || true
+            sudo apt-get install -y xfsprogs >/dev/null 2>&1 || true
+            sudo mkdir -p /mnt/kept-image
+            for image in wasp/outage-*.img; do
+              name=$(basename "$image" .img)
+              [ "$name" = outage-log ] || [ "$name" = outage-recovery-log ] && continue
+              if sudo mount -o ro,norecovery,loop "$image" /mnt/kept-image >/dev/null 2>&1 \
+                || sudo mount -o ro,noload,loop "$image" /mnt/kept-image >/dev/null 2>&1; then
+                sudo find /mnt/kept-image -type f -exec filefrag -v -b512 {} + \
+                  > "kept/extents-$name.txt" 2>&1 || true
+                sudo umount /mnt/kept-image
+              fi
+            done
+            tar --sparse -cf kept/images.tar wasp/outage-*.img
+          fi
           if ls -d kept/failed-*-first >/dev/null 2>&1; then
             sudo apt-get install -y strace >/dev/null 2>&1
             for first in kept/failed-*-first; do
@@ -506,7 +530,7 @@ jobs:
               cp -a "$first/state" next
               strace -f -qq -y -s 0 -o "$first/next-pass.strace" \
                 -e trace=write,pwrite64,writev,fsync,fdatasync,rename,renameat2,unlink,unlinkat,mkdir,rmdir,openat \
-                "$GITHUB_WORKSPACE/cases/wasp-backups/target/release/wasp-backups-case" pass next \
+                "$case_bin" pass next \
                 > "$first/next-pass.txt" 2>&1 || true
               rm -rf next
             done
