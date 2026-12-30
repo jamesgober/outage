@@ -359,13 +359,14 @@ pub(super) fn run_and_stop(
         },
     )?;
     let began = Instant::now();
+    let mut site_exit_ok = true;
     if signals {
         fs::write(
             with_suffix(dir, "ready"),
             format!("{}\n", std::process::id()),
         )
         .map_err(text)?;
-        let _ = system.run();
+        site_exit_ok = system.run() == std::process::ExitCode::SUCCESS;
     } else {
         *HOLD_UNTIL.lock().unwrap_or_else(|p| p.into_inner()) =
             Some(Instant::now() + backups_end() + Duration::from_secs(1));
@@ -382,7 +383,7 @@ pub(super) fn run_and_stop(
             with_suffix(dir, "result"),
             format!(
                 "closed_in_the_stop={closed} running={running} backup_failures={failures} \
-                 backup_restore_cut_short={cut_short}\n"
+                 backup_restore_cut_short={cut_short} site_exit_ok={site_exit_ok}\n"
             ),
         )
         .map_err(text)?;
@@ -502,13 +503,14 @@ pub(super) fn run_after_upgrade(
     // From here only the running site's subsystems hold the database.
     drop(site);
     let began = Instant::now();
+    let mut site_exit_ok = true;
     if signals {
         fs::write(
             with_suffix(dir, "ready"),
             format!("{}\n", std::process::id()),
         )
         .map_err(text)?;
-        let _ = system.run();
+        site_exit_ok = system.run() == std::process::ExitCode::SUCCESS;
     } else {
         let waiting = Instant::now();
         while !READ_HELD.load(Ordering::Relaxed) {
@@ -533,7 +535,7 @@ pub(super) fn run_after_upgrade(
             with_suffix(dir, "result"),
             format!(
                 "closed_in_the_stop={closed} running={running} backup_failures={failures} \
-                 backup_restore_cut_short={cut_short}\n"
+                 backup_restore_cut_short={cut_short} site_exit_ok={site_exit_ok}\n"
             ),
         )
         .map_err(text)?;
@@ -793,7 +795,7 @@ fn restart(dir: &Path, sealed: bool, how: Option<&str>) -> Result<(), String> {
                 format!("{}\n", std::process::id()),
             )
             .map_err(text)?;
-            let _ = system.run();
+            let site_exit_ok = system.run() == std::process::ExitCode::SUCCESS;
             state.after_run();
             let _ = fs::remove_dir_all(&root);
             let running = to.join(wasp::backup::RUNNING).exists();
@@ -803,7 +805,7 @@ fn restart(dir: &Path, sealed: bool, how: Option<&str>) -> Result<(), String> {
                 with_suffix(dir, "result"),
                 format!(
                     "closed_in_the_stop={} running={running} backup_failures={failures} \
-                     backup_restore_cut_short={cut_short}\n",
+                     backup_restore_cut_short={cut_short} site_exit_ok={site_exit_ok}\n",
                     state.closed_in_the_stop()
                 ),
             )
@@ -1120,12 +1122,17 @@ fn judge_stop(dir: &Path, sealed: bool, stop: &Stop, hang: bool) -> Result<Strin
             // an earlier backup here.
             let want: &[&str] = if kill_mode() == KILL_RESTART_STOP {
                 // The next start's pass may finish before its stop comes.
-                &["closed_in_the_stop=true", "backup_failures=0"]
+                &[
+                    "closed_in_the_stop=true",
+                    "backup_failures=0",
+                    "site_exit_ok=true",
+                ]
             } else if kill_mode() == KILL_UPGRADE_STOP {
                 &[
                     "closed_in_the_stop=true",
                     "running=true",
                     "backup_failures=0",
+                    "site_exit_ok=true",
                 ]
             } else {
                 &[
@@ -1133,6 +1140,7 @@ fn judge_stop(dir: &Path, sealed: bool, stop: &Stop, hang: bool) -> Result<Strin
                     "running=true",
                     "backup_failures=0",
                     "backup_restore_cut_short=1",
+                    "site_exit_ok=true",
                 ]
             };
             let missing: Vec<&str> = want
