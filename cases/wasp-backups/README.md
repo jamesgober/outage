@@ -325,7 +325,8 @@ is there. A stop that ends on its own must end with exit code 0, and so must
 the site inside the child, by its own exit code. When the stop makes no pass of
 its own (the status counts a skip, or the log says there was no stop
 backup or no time left for one), the backup folder must be byte for byte
-as it was before the stop, with no running mark and the database closed
+as it was before the stop (bar `sync.probe`, the file a stop and a pass
+time one sync with, which nothing restores from), with no running mark and the database closed
 all the same; the next start's pass must then finish, the restore must
 reach the database's position with everything acknowledged before the
 stop, and the restore's age must fall. With `OUTAGE_STOP_PASS=required`

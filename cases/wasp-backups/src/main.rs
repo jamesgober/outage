@@ -3763,9 +3763,9 @@ fn fingerprint(dir: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for f in files_under(dir) {
-        if f.file_name()
-            .is_some_and(|n| n == wasp::backup::UNSURE || n == "LOCK" || n == "synced")
-        {
+        if f.file_name().is_some_and(|n| {
+            n == wasp::backup::UNSURE || n == "LOCK" || n == "synced" || n == "sync.probe"
+        }) {
             continue;
         }
         f.strip_prefix(dir)
