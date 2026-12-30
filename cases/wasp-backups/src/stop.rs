@@ -23,8 +23,8 @@
 //! `kill --from upgrade-stop`: the same stops, of the site `--from
 //! upgrade-stop` runs: the first SIGTERM comes as soon as the first pass
 //! after the upgrade has begun beside the start, so the kills fall in that
-//! pass, in its database step (which runs to its end once begun) as well
-//! as in its files, and in the close. `kill --from upgrade-step`: no stop,
+//! pass, in its database step as well as in its files, and in the close.
+//! `kill --from upgrade-step`: no stop,
 //! a SIGKILL at each write of `wasp db upgrade --reauthenticate` (or a
 //! spread of them), and the same check as a power cut's after it.
 //! `--first-only`: only the first stop, which runs to its end.
@@ -129,6 +129,10 @@ fn in_db_step(stop: &Stop) -> bool {
 /// With `--after-stop CMD`: a shell command run once each stop has ended,
 /// before what it left is checked (to take a slow disk's delay away, say).
 static AFTER_STOP: Mutex<Option<String>> = Mutex::new(None);
+
+/// With `--term-after MS`: the first SIGTERM comes that long after the site
+/// is ready, to move the stop along the pass.
+static TERM_AFTER: Mutex<Duration> = Mutex::new(Duration::ZERO);
 
 /// The Passenger shim's SIGKILL after its SIGTERM.
 const SHIM_KILL: Duration = Duration::from_secs(20);
@@ -916,6 +920,10 @@ fn one_stop(
     };
     fs::write(with_suffix(dir, "began"), b"").map_err(|e| wasp(text(e)))?;
     if !step {
+        let wait = *TERM_AFTER.lock().unwrap_or_else(|p| p.into_inner());
+        if !wait.is_zero() && kill_at.is_none() && !hang {
+            std::thread::sleep(wait);
+        }
         signal("TERM", &pid);
     }
     let first = Instant::now();
@@ -1127,7 +1135,8 @@ fn judge_stop(dir: &Path, sealed: bool, stop: &Stop, hang: bool) -> Result<Strin
 }
 
 /// Copies the site's folder `from`, as a stop left it, to `to`, with its
-/// acknowledgements.
+/// acknowledgements. A copy elsewhere is for keeping: the record of the
+/// upgrade step's acceptance holds only where it was written.
 fn copy_left(from: &Path, to: &Path) -> Result<(), String> {
     let ran = Command::new("cp").arg("-a").arg(from).arg(to).status();
     if !ran.is_ok_and(|s| s.success()) {
@@ -1145,6 +1154,11 @@ fn restarts(tally: &mut Tally, left: &Path, points: usize) {
     let wrong = tally.wrong.len();
     let nothing = tally.nothing.len();
     let counts = (tally.killed_open, tally.killed_closed, tally.never_came);
+    // A first stop that failed keeps its folder, as its check left it.
+    let first = tally.base.join("no-kill");
+    if first.exists() {
+        let _ = fs::rename(&first, tally.base.join("no-kill.checked"));
+    }
     KILL_MODE.store(KILL_RESTART_STOP, Ordering::Relaxed);
     tally.from = Some(left.to_path_buf());
     tally.one("restart-stop".to_owned(), None, false);
@@ -1191,7 +1205,7 @@ fn short(line: &str) -> String {
 
 /// `kill [--sealed] [--from stop|upgrade-stop|upgrade-step] [--earlier EXE]
 /// [--points N] [--first-only] [--in-db-step] [--after-stop CMD] [--then-restart]
-/// [--failures FILE] [DIR]`.
+/// [--term-after MS] [--failures FILE] [DIR]`.
 pub(super) fn kill(args: &[String]) -> Result<(), String> {
     let sealed = args.iter().any(|a| a == "--sealed");
     let mut points = 60usize;
@@ -1206,6 +1220,13 @@ pub(super) fn kill(args: &[String]) -> Result<(), String> {
             "--sealed" => {}
             "--first-only" => first_only = true,
             "--then-restart" => then_restart = true,
+            "--term-after" => {
+                let ms: u64 = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("--term-after MS")?;
+                *TERM_AFTER.lock().unwrap_or_else(|p| p.into_inner()) = Duration::from_millis(ms);
+            }
             "--in-db-step" => WANT_DB_STEP.store(true, Ordering::Relaxed),
             "--after-stop" => {
                 *AFTER_STOP.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -1339,8 +1360,15 @@ impl Tally {
 
     /// One stop, `name`, judged. Its folder is kept when it fails.
     fn one(&mut self, name: String, kill_at: Option<usize>, hang: bool) -> Option<Stop> {
-        let (dir, store) = (self.base.join(&name), self.store());
+        let store = self.store();
         let from = self.from.clone();
+        // The next start runs where the first stop ran: the record of the
+        // upgrade step's acceptance holds for that folder only.
+        let dir = if from.is_some() {
+            self.base.join("no-kill")
+        } else {
+            self.base.join(&name)
+        };
         let keep = self.keep.clone();
         let outcome =
             one_stop(&dir, self.sealed, kill_at, hang, from.as_deref()).and_then(|stop| {
@@ -1386,6 +1414,13 @@ impl Tally {
             }
             Err(Failed::Wasp(why)) => {
                 println!("kill ({store}, {name}): fails");
+                if from.is_some() {
+                    let to = self.base.join(&name);
+                    let _ = fs::rename(&dir, &to);
+                    for what in ["acks", "ready", "began", "result", "strace", "stderr"] {
+                        let _ = fs::rename(with_suffix(&dir, what), with_suffix(&to, what));
+                    }
+                }
                 self.wrong.push((name, why));
                 None
             }

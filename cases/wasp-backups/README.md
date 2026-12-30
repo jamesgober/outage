@@ -325,19 +325,20 @@ is there. A stop the 20 s SIGKILL ends fails, and the state it left is
 checked all the same. Exit code 2 means a step timed out and the test
 proves nothing. It needs `strace` and runs on Linux.
 
-`kill --from upgrade-stop --earlier EXE` does the same with the
-`--from upgrade-stop` site, and the first SIGTERM comes as soon as the
-first pass after the upgrade has begun. So the SIGKILLs fall in that pass's
-database step too, which runs to its end once begun, and not only in its
-files and the close. `--first-only` runs only the stop that runs to its
-end. With `--in-db-step` that stop must come while the pass is still in
-its database step, where it checks the old backup, or the run proves
-nothing. `--after-stop CMD` runs a shell command once each stop has ended,
-before what it left is checked. `--then-restart` goes on from what the
-first stop left, on copies of it: the next start, stopped once, which must
-close the database in its stop; then that start's open of the database,
-cut by a SIGKILL at each write (or a spread of `--points N` of them), each
-state checked as a power cut's.
+`kill --from upgrade-stop --earlier EXE` does the same with the `--from
+upgrade-stop` site, and the first SIGTERM comes as soon as the first pass
+after the upgrade has begun. So the SIGKILLs fall in that pass's database
+step too, not only in its files and the close. `--first-only` runs only
+the stop that runs to its end. With `--in-db-step` that stop must come
+while the pass is still in its database step, where it checks the old
+backup, or the run proves nothing. `--after- stop CMD` runs a shell
+command once each stop has ended, before what it left is checked.
+`--then-restart` goes on from what the first stop left, on copies of it:
+the next start, stopped once, which must close the database in its stop;
+then that start's open of the database, cut by a SIGKILL at each write (or
+a spread of `--points N` of them), each state checked as a power cut's.
+`--term-after MS` sends the first stop's SIGTERM that long after the site
+is ready, so the stop falls further along the pass.
 
 `kill --from upgrade-step --earlier EXE` sends no stop. The earlier build
 makes the site in the child, then `wasp db upgrade --reauthenticate` runs,
